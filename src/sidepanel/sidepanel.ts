@@ -324,13 +324,29 @@ document.addEventListener('DOMContentLoaded', () => {
   const deniedCaptureOrigins = new Set<string>();
   const seenLeadCardIds = new Set<string>();
   const seenHygieneKeys = new Set<string>();
+  const seenRecentKeys = new Set<string>();
   let seenHygieneOrigin = '';
+  let seenRecentOrigin = '';
   let lastHygieneSig = '';
+  let lastRecentSig = '';
   let lastOverviewGradeKey = '';
   let cancelOverviewGradeReveal: (() => void) | null = null;
   const seenRadarLeadIds = new Set<string>();
   let seenMotionOrigin = '';
   let lastLeadsSig = '';
+  let refreshSpinUntil = 0;
+  let refreshSpinTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function resetOneShotMotionReplay(): void {
+    lastOverviewGradeKey = '';
+    lastHygieneSig = '';
+    lastRecentSig = '';
+    lastLeadsSig = '';
+    seenHygieneKeys.clear();
+    seenRecentKeys.clear();
+    seenLeadCardIds.clear();
+    seenRadarLeadIds.clear();
+  }
 
   let currentLeads: Lead[] = [];
   let activeChains: Array<{ chain: ChainRule; matchedLeads: Lead[] }> = [];
@@ -374,6 +390,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     viewSettings.hidden = true;
     optionsLink.classList.remove('active');
+    updateRadarSweepState();
 
     // Trigger rendering for activated view
     if (resolvedId === 'tab-overview') {
@@ -543,6 +560,7 @@ document.addEventListener('DOMContentLoaded', () => {
     viewSettings.hidden = true;
     optionsLink.classList.remove('active');
     switchTab(lastActiveTabBeforeSettings);
+    updateRadarSweepState();
     if (lastFocusedElementBeforeSettings && typeof lastFocusedElementBeforeSettings.focus === 'function') {
       lastFocusedElementBeforeSettings.focus();
     }
@@ -562,6 +580,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   async function saveInPanelSettings(): Promise<void> {
     const form = getInPanelFormState();
+    const prevReduced = inPanelSettingsSnapshot?.reducedMotion ?? 'system';
     const updated: SettingsV2 = {
       ...currentSettings,
       monitoringMode: form.monitoringMode,
@@ -581,12 +600,17 @@ document.addEventListener('DOMContentLoaded', () => {
       await SettingsService.updateSettings(updated);
       await sendToBackground({ type: 'SETTINGS_CHANGED', settings: updated });
       currentSettings = { ...currentSettings, ...updated };
+      applyAppearance(form.theme, form.density, form.reducedMotion);
+      if (form.reducedMotion !== 'always' && prevReduced !== form.reducedMotion) {
+        resetOneShotMotionReplay();
+      }
       inPanelSettingsSnapshot = form;
       initialAppearanceSnapshot = {
         theme: form.theme,
         density: form.density,
         reducedMotion: form.reducedMotion,
       };
+      updateRadarSweepState();
       void updateSidepanelCaptureControls();
 
       spSettingsStatus.textContent = 'Saved';
@@ -658,6 +682,14 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   refreshBtn.addEventListener('click', () => {
+    resetOneShotMotionReplay();
+    refreshSpinUntil = Date.now() + 550;
+    if (refreshSpinTimer !== null) clearTimeout(refreshSpinTimer);
+    refreshSpinTimer = setTimeout(() => {
+      refreshSpinTimer = null;
+      void updateSidepanelCaptureControls();
+    }, 560);
+    void updateSidepanelCaptureControls();
     if (activeApexDomain.length > 0) {
       void fetchAndRenderGraph(activeApexDomain, activeTabId);
     }
@@ -665,6 +697,11 @@ document.addEventListener('DOMContentLoaded', () => {
     void fetchAndRenderRecon();
     if (activeTabId !== null) {
       port.postMessage({ type: 'REQUEST_STATE', tabId: activeTabId });
+    }
+    renderOverviewView();
+    const activeTabEl = document.querySelector('.nav-tab.active');
+    if (activeTabEl?.id === 'tab-findings') {
+      renderLeadsList();
     }
   });
 
@@ -678,10 +715,15 @@ document.addEventListener('DOMContentLoaded', () => {
     if (typeof msg === 'object' && msg !== null && (msg as { type?: string }).type === 'SETTINGS_CHANGED') {
       const newSettings = (msg as { settings?: SettingsV2 }).settings;
       if (newSettings !== undefined) {
+        const prevReduced = currentSettings.reducedMotion;
         currentSettings = newSettings;
         applyAppearance(newSettings.theme, newSettings.density, newSettings.reducedMotion);
+        if (newSettings.reducedMotion !== 'always' && prevReduced !== newSettings.reducedMotion) {
+          resetOneShotMotionReplay();
+        }
         renderOverviewView();
         renderLeadsList();
+        updateRadarSweepState();
         void updateSidepanelCaptureControls();
       }
       return;
@@ -709,8 +751,10 @@ document.addEventListener('DOMContentLoaded', () => {
   void SettingsService.getSettings()
     .then((s) => {
       currentSettings = s;
+      applyAppearance(s.theme, s.density, s.reducedMotion);
       renderOverviewView();
       renderLeadsList();
+      updateRadarSweepState();
       void updateSidepanelCaptureControls();
     })
     .catch(() => {
@@ -802,6 +846,15 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     const hopsCaptured = currentTabState?.coverage?.hopsCaptured ?? 0;
+    if (Date.now() < refreshSpinUntil) {
+      spCaptureBar.dataset['captureState'] = 'scanning';
+      setShuriken(true);
+      spCaptureStatus.textContent = 'Refreshing telemetry…';
+      spCaptureBtn.hidden = true;
+      spReloadCaptureBtn.hidden = true;
+      return;
+    }
+
     if (hopsCaptured > 0) {
       grantedReloadOrigins.delete(targetOrigin);
       deniedCaptureOrigins.delete(targetOrigin);
@@ -1129,7 +1182,7 @@ document.addEventListener('DOMContentLoaded', () => {
         overviewGradeBadge,
         'motion-grade-reveal',
         'katanaSlashSweep',
-        1000,
+        1150,
       );
     }
 
@@ -1357,6 +1410,19 @@ document.addEventListener('DOMContentLoaded', () => {
     if (container === null || countBadge === null) return;
 
     countBadge.textContent = leads.length.toString();
+
+    if (activeOrigin !== seenRecentOrigin) {
+      seenRecentOrigin = activeOrigin;
+      seenRecentKeys.clear();
+    }
+
+    const recent = [...leads].slice(-3).reverse();
+    const recentSig = `${activeOrigin}|${leadsSignature(recent)}#${leads.length}`;
+    if (recentSig === lastRecentSig && container.childElementCount > 0) {
+      return;
+    }
+    lastRecentSig = recentSig;
+
     while (container.firstChild) container.removeChild(container.firstChild);
 
     if (leads.length === 0) {
@@ -1368,9 +1434,9 @@ document.addEventListener('DOMContentLoaded', () => {
       return;
     }
 
-    const recent = [...leads].slice(-3).reverse();
     const list = document.createElement('div');
     list.className = 'recent-findings-list';
+    let recentAnimated = 0;
 
     for (const lead of recent) {
       const item = document.createElement('div');
@@ -1378,6 +1444,11 @@ document.addEventListener('DOMContentLoaded', () => {
       item.setAttribute('tabindex', '0');
       item.setAttribute('role', 'button');
       item.setAttribute('aria-label', `View finding: ${lead.title}`);
+      if (recordBoundedSeenId(seenRecentKeys, lead.id) && recentAnimated < MAX_SMOKE_ENTRANCES) {
+        item.style.setProperty('--smoke-delay', `${recentAnimated * 55}ms`);
+        recentAnimated++;
+        attachOneShotMotionClass(item, 'motion-smoke-enter', 'smokeCardReveal', recentAnimated * 55 + 900);
+      }
 
       const sevPill = document.createElement('span');
       sevPill.className = `hygiene-sev-pill sev-${lead.potential}`;
@@ -1899,6 +1970,8 @@ document.addEventListener('DOMContentLoaded', () => {
     radarSweepEl.style.animationPlayState = overviewVisible ? 'running' : 'paused';
   }
   document.addEventListener('visibilitychange', updateRadarSweepState);
+  window.addEventListener('focus', updateRadarSweepState);
+  window.addEventListener('pageshow', updateRadarSweepState);
   // Monitor Overview, Settings, and reduced-motion attribute changes
   const radarViewObserver = new MutationObserver(updateRadarSweepState);
   radarViewObserver.observe(viewOverview, { attributes: true, attributeFilter: ['hidden'] });

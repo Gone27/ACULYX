@@ -473,7 +473,6 @@ body {
   background: rgba(76, 175, 125, 0.16);
   color: var(--sc-pass, #4caf7d);
   border-color: rgba(76, 175, 125, 0.45);
-}
   white-space: nowrap;
 }
 

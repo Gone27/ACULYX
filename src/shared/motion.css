@@ -99,7 +99,13 @@
 
 .grade-badge-circle.motion-grade-reveal {
   will-change: transform;
-  animation: gradeCirclePop 460ms var(--sc-ease-snap) both;
+  animation: gradeCirclePop 500ms var(--sc-ease-snap) 80ms both;
+}
+
+.grade-badge-circle.motion-grade-reveal::after {
+  left: 29%;
+  width: 42%;
+  animation-delay: 100ms;
 }
 
 @keyframes gradeCirclePop {

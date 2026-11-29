@@ -501,6 +501,13 @@ test.describe('Appendix E: Branding, Sidepanel Capture CTA, and Ninja Motion', (
       // Verify sidepanel #overview-grade-badge renders valid grade class (not grade-?) and cleans up reveal class
       await expect(sidepanelPage.locator('#overview-grade-badge')).not.toHaveClass(/grade-\?/);
       await expect(sidepanelPage.locator('#overview-grade-badge')).not.toHaveClass(/motion-grade-reveal/, { timeout: 2_000 });
+
+      // Clicking Refresh replays one-shot reveals and shows the scanning shuriken briefly
+      await sidepanelPage.locator('#refresh-btn').click();
+      await expect(sidepanelPage.locator('#overview-grade-badge')).toHaveClass(/motion-grade-reveal/, { timeout: 1_000 });
+      await expect(sidepanelPage.locator('#sp-scan-shuriken')).toHaveAttribute('data-scanning', 'true');
+      await expect(sidepanelPage.locator('#overview-grade-badge')).not.toHaveClass(/motion-grade-reveal/, { timeout: 2_000 });
+      await expect(sidepanelPage.locator('#sp-scan-shuriken')).toHaveAttribute('data-scanning', 'false', { timeout: 2_000 });
       await sidepanelPage.evaluate(() => {
         document.documentElement.setAttribute('data-motion', 'reduce');
         const shuriken = document.getElementById('sp-scan-shuriken');
