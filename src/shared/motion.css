@@ -10,8 +10,8 @@
   --sc-ease-smoke: cubic-bezier(0.16, 1, 0.3, 1);
   /* Near-linear through the middle so the blade is actually visible while it crosses the badge. */
   --sc-ease-slash: cubic-bezier(0.45, 0, 0.35, 1);
-  --sc-duration-katana: 620ms;
-  --sc-duration-smoke: 420ms;
+  --sc-duration-katana: 850ms;
+  --sc-duration-smoke: 560ms;
 }
 
 /* ── 1. Katana Slash / Grade Reveal (one-shot on grade change) ──── */
@@ -99,21 +99,21 @@
 
 .grade-badge-circle.motion-grade-reveal {
   will-change: transform;
-  animation: gradeCirclePop 500ms var(--sc-ease-snap) 80ms both;
+  animation: gradeCirclePop 650ms var(--sc-ease-snap) 80ms both;
 }
 
 .grade-badge-circle.motion-grade-reveal::after {
-  left: 29%;
-  width: 42%;
+  left: 22%;
+  width: 56%;
   animation-delay: 100ms;
 }
 
 @keyframes gradeCirclePop {
   0% {
-    transform: scale(0.7);
+    transform: scale(0.65);
   }
   55% {
-    transform: scale(1.18);
+    transform: scale(1.24);
   }
   100% {
     transform: scale(1);
@@ -124,7 +124,7 @@
 @keyframes smokeCardReveal {
   from {
     opacity: 0;
-    transform: translate3d(0, 18px, 0) scale(0.96);
+    transform: translate3d(0, 26px, 0) scale(0.93);
   }
   to {
     opacity: 1;
@@ -193,7 +193,7 @@
 
 .shuriken-loader[data-scanning='true'] {
   will-change: transform;
-  animation: shurikenSpin 850ms linear infinite;
+  animation: shurikenSpin 700ms linear infinite;
 }
 
 /* ── 4. One-Shot Radar Ping Ring (new lead IDs only) ────────────── */

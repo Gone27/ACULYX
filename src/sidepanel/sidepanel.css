@@ -2122,7 +2122,7 @@ body {
 .radar-sweep-group {
   transform-origin: 0 0;
   will-change: transform;
-  animation: radarSweepAnim 5s linear infinite;
+  animation: radarSweepAnim 3.6s linear infinite;
 }
 
 .radar-sweep-line {
@@ -2133,7 +2133,7 @@ body {
 }
 
 .radar-sweep-arc {
-  fill: rgba(155, 77, 255, 0.15);
+  fill: rgba(155, 77, 255, 0.24);
 }
 
 @keyframes radarSweepAnim {

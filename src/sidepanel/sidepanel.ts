@@ -683,12 +683,12 @@ document.addEventListener('DOMContentLoaded', () => {
 
   refreshBtn.addEventListener('click', () => {
     resetOneShotMotionReplay();
-    refreshSpinUntil = Date.now() + 550;
+    refreshSpinUntil = Date.now() + 1100;
     if (refreshSpinTimer !== null) clearTimeout(refreshSpinTimer);
     refreshSpinTimer = setTimeout(() => {
       refreshSpinTimer = null;
       void updateSidepanelCaptureControls();
-    }, 560);
+    }, 1120);
     void updateSidepanelCaptureControls();
     if (activeApexDomain.length > 0) {
       void fetchAndRenderGraph(activeApexDomain, activeTabId);
@@ -1168,22 +1168,25 @@ document.addEventListener('DOMContentLoaded', () => {
     overviewModePill.className = `posture-mode-pill mode-${mode}`;
 
     // 2. Grade and Scores
+    const overviewVisibleNow = !viewOverview.hidden && viewSettings.hidden;
     const grade = currentTabState?.grade ?? '?';
     overviewGradeBadge.textContent = grade;
     // Swap only the grade-* class: assigning className wiped the running reveal animation on every render.
     setGradeClass(overviewGradeBadge, grade === '?' ? 'unknown' : grade.toLowerCase(), 'grade-badge-circle');
-    const reveal = shouldTriggerGradeReveal(lastOverviewGradeKey, activeOrigin, grade === '?' ? null : grade);
-    if (reveal.trigger) {
-      lastOverviewGradeKey = reveal.nextKey;
-      cancelOverviewGradeReveal?.();
-      overviewGradeBadge.classList.remove('motion-grade-reveal');
-      void overviewGradeBadge.offsetWidth;
-      cancelOverviewGradeReveal = attachOneShotMotionClass(
-        overviewGradeBadge,
-        'motion-grade-reveal',
-        'katanaSlashSweep',
-        1150,
-      );
+    if (overviewVisibleNow) {
+      const reveal = shouldTriggerGradeReveal(lastOverviewGradeKey, activeOrigin, grade === '?' ? null : grade);
+      if (reveal.trigger) {
+        lastOverviewGradeKey = reveal.nextKey;
+        cancelOverviewGradeReveal?.();
+        overviewGradeBadge.classList.remove('motion-grade-reveal');
+        void overviewGradeBadge.offsetWidth;
+        cancelOverviewGradeReveal = attachOneShotMotionClass(
+          overviewGradeBadge,
+          'motion-grade-reveal',
+          'katanaSlashSweep',
+          1350,
+        );
+      }
     }
 
     overviewScoreVal.textContent = currentTabState?.score !== undefined ? `${currentTabState.score}/100` : '—/100';
@@ -1261,9 +1264,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Rebuilding an identical list cancels in-flight entrance animations, so only rebuild on change.
     const hygieneSig = `${activeOrigin}|${findingsSignature(hygieneRules.slice(0, 4))}#${infoHardeningNotes.length}`;
-    const rebuildHygiene = hygieneSig !== lastHygieneSig || overviewHygieneList.childElementCount === 0;
+    const rebuildHygiene = !overviewVisibleNow || hygieneSig !== lastHygieneSig || overviewHygieneList.childElementCount === 0;
     if (rebuildHygiene) {
-      lastHygieneSig = hygieneSig;
+      lastHygieneSig = overviewVisibleNow ? hygieneSig : '';
       while (overviewHygieneList.firstChild) {
         overviewHygieneList.removeChild(overviewHygieneList.firstChild);
       }
@@ -1281,10 +1284,10 @@ document.addEventListener('DOMContentLoaded', () => {
         for (const h of topHygiene) {
           const item = document.createElement('div');
           item.className = 'hygiene-item';
-          if (recordBoundedSeenId(seenHygieneKeys, `${h.ruleId}:${h.severity}`) && hygieneAnimated < MAX_SMOKE_ENTRANCES) {
-            item.style.setProperty('--smoke-delay', `${hygieneAnimated * 55}ms`);
+          if (overviewVisibleNow && recordBoundedSeenId(seenHygieneKeys, `${h.ruleId}:${h.severity}`) && hygieneAnimated < MAX_SMOKE_ENTRANCES) {
+            item.style.setProperty('--smoke-delay', `${hygieneAnimated * 75}ms`);
             hygieneAnimated++;
-            attachOneShotMotionClass(item, 'motion-smoke-enter', 'smokeCardReveal', hygieneAnimated * 55 + 900);
+            attachOneShotMotionClass(item, 'motion-smoke-enter', 'smokeCardReveal', hygieneAnimated * 75 + 900);
           }
 
           const head = document.createElement('div');
@@ -1416,12 +1419,13 @@ document.addEventListener('DOMContentLoaded', () => {
       seenRecentKeys.clear();
     }
 
+    const overviewVisibleNow = !viewOverview.hidden && viewSettings.hidden;
     const recent = [...leads].slice(-3).reverse();
     const recentSig = `${activeOrigin}|${leadsSignature(recent)}#${leads.length}`;
-    if (recentSig === lastRecentSig && container.childElementCount > 0) {
+    if (overviewVisibleNow && recentSig === lastRecentSig && container.childElementCount > 0) {
       return;
     }
-    lastRecentSig = recentSig;
+    lastRecentSig = overviewVisibleNow ? recentSig : '';
 
     while (container.firstChild) container.removeChild(container.firstChild);
 
@@ -1444,10 +1448,10 @@ document.addEventListener('DOMContentLoaded', () => {
       item.setAttribute('tabindex', '0');
       item.setAttribute('role', 'button');
       item.setAttribute('aria-label', `View finding: ${lead.title}`);
-      if (recordBoundedSeenId(seenRecentKeys, lead.id) && recentAnimated < MAX_SMOKE_ENTRANCES) {
-        item.style.setProperty('--smoke-delay', `${recentAnimated * 55}ms`);
+      if (overviewVisibleNow && recordBoundedSeenId(seenRecentKeys, lead.id) && recentAnimated < MAX_SMOKE_ENTRANCES) {
+        item.style.setProperty('--smoke-delay', `${recentAnimated * 75}ms`);
         recentAnimated++;
-        attachOneShotMotionClass(item, 'motion-smoke-enter', 'smokeCardReveal', recentAnimated * 55 + 900);
+        attachOneShotMotionClass(item, 'motion-smoke-enter', 'smokeCardReveal', recentAnimated * 75 + 900);
       }
 
       const sevPill = document.createElement('span');
@@ -2036,10 +2040,10 @@ document.addEventListener('DOMContentLoaded', () => {
     filtered.forEach((lead, index) => {
       const card = renderLeadCard(lead, index);
       if (recordBoundedSeenId(seenLeadCardIds, lead.id) && animatedCount < MAX_SMOKE_ENTRANCES) {
-        card.style.setProperty('--smoke-delay', `${animatedCount * 55}ms`);
+        card.style.setProperty('--smoke-delay', `${animatedCount * 75}ms`);
         animatedCount++;
         const expectedAnim = lead.potential === 'critical' ? 'criticalSmokePoof' : 'smokeCardReveal';
-        attachOneShotMotionClass(card, 'motion-smoke-enter', expectedAnim, animatedCount * 55 + 900);
+        attachOneShotMotionClass(card, 'motion-smoke-enter', expectedAnim, animatedCount * 75 + 900);
       }
       spLeadsList.appendChild(card);
     });
