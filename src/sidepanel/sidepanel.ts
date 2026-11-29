@@ -1924,10 +1924,10 @@ document.addEventListener('DOMContentLoaded', () => {
     filtered.forEach((lead, index) => {
       const card = renderLeadCard(lead, index);
       if (recordBoundedSeenId(seenLeadCardIds, lead.id) && animatedCount < MAX_SMOKE_ENTRANCES) {
-        card.style.setProperty('--smoke-delay', `${animatedCount * 24}ms`);
+        card.style.setProperty('--smoke-delay', `${animatedCount * 55}ms`);
         animatedCount++;
         const expectedAnim = lead.potential === 'critical' ? 'criticalSmokePoof' : 'smokeCardReveal';
-        attachOneShotMotionClass(card, 'motion-smoke-enter', expectedAnim, 520);
+        attachOneShotMotionClass(card, 'motion-smoke-enter', expectedAnim, animatedCount * 55 + 900);
       }
       spLeadsList.appendChild(card);
     });

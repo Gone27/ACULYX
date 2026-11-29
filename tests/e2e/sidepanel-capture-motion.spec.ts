@@ -424,13 +424,12 @@ test.describe('Appendix E: Branding, Sidepanel Capture CTA, and Ninja Motion', (
 
       // Re-load identical /no-headers page (same origin & same grade) -> Katana reveal MUST NOT replay
       await targetPage.goto(`${serverIp.baseUrl}/no-headers`, { waitUntil: 'load' });
-      await popupPage.waitForTimeout(420);
+      // After animation timeout cleanup (~620ms reveal), lingering motion-grade-reveal must be removed
+      await expect(popupPage.locator('#grade-badge')).not.toHaveClass(/motion-grade-reveal/, { timeout: 2_000 });
       const revealsAfterIdenticalGrade = await popupPage.evaluate(
         () => (window as unknown as { __gradeRevealAdds: number }).__gradeRevealAdds,
       );
       expect(revealsAfterIdenticalGrade).toBe(1);
-      // After animation timeout cleanup, lingering motion-grade-reveal must be removed
-      await expect(popupPage.locator('#grade-badge')).not.toHaveClass(/motion-grade-reveal/);
       await expect(popupPage.locator('#popup-scan-shuriken')).toHaveAttribute('data-scanning', 'false');
 
       // Navigate targetPage from /no-headers -> /good-headers -> grade changes -> Katana reveal increments
@@ -492,10 +491,9 @@ test.describe('Appendix E: Branding, Sidepanel Capture CTA, and Ninja Motion', (
       expect(pingCount).toBeGreaterThan(0);
       expect(pingCount).toBeLessThanOrEqual(6);
 
-      // Clean up after ~850ms (smoke <= 520ms + radar ping 700ms)
-      await sidepanelPage.waitForTimeout(850);
-      expect(await sidepanelPage.locator('#sp-leads-list .lead-card.motion-smoke-enter').count()).toBe(0);
-      expect(await sidepanelPage.locator('#sp-radar-blips .radar-blip-ping').count()).toBe(0);
+      // Clean up after stagger + entrance/critical poof + radar ping settle
+      await expect(sidepanelPage.locator('#sp-leads-list .lead-card.motion-smoke-enter')).toHaveCount(0, { timeout: 2_500 });
+      await expect(sidepanelPage.locator('#sp-radar-blips .radar-blip-ping')).toHaveCount(0, { timeout: 1_500 });
       await expect(popupPage.locator('#grade-badge .badge-scan.shuriken-loader')).toBeHidden();
 
       // Overview radar pings & reduced motion disable ALL effects across popup & sidepanel

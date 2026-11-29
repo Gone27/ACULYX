@@ -341,7 +341,7 @@ function renderState(state: TabState): void {
         gradeBadge,
         'motion-grade-reveal',
         'katanaSlashSweep',
-        450,
+        1000, // longest reveal animation is ~620ms; the fallback must outlive it
       );
     }
 
@@ -451,10 +451,10 @@ function renderFindingsTeaser(findings: Finding[]): void {
 
     const fKey = `${finding.ruleId}:${finding.evidence}`;
     if (recordBoundedSeenId(seenFindingKeys, fKey) && animatedCount < MAX_SMOKE_ENTRANCES) {
-      li.style.setProperty('--smoke-delay', `${animatedCount * 24}ms`);
+      li.style.setProperty('--smoke-delay', `${animatedCount * 55}ms`);
       animatedCount++;
       const expectedAnim = finding.severity === 'critical' ? 'criticalSmokePoof' : 'smokeCardReveal';
-      attachOneShotMotionClass(li, 'motion-smoke-enter', expectedAnim, 520);
+      attachOneShotMotionClass(li, 'motion-smoke-enter', expectedAnim, animatedCount * 55 + 900);
     }
 
     const headerRow = document.createElement('div');
