@@ -498,26 +498,37 @@ test.describe('Appendix E: Branding, Sidepanel Capture CTA, and Ninja Motion', (
 
       // Overview radar pings & reduced motion disable ALL effects across popup & sidepanel
       await sidepanelPage.locator('#tab-overview').click();
+      // Verify sidepanel #overview-grade-badge renders valid grade class (not grade-?) and cleans up reveal class
+      await expect(sidepanelPage.locator('#overview-grade-badge')).not.toHaveClass(/grade-\?/);
+      await expect(sidepanelPage.locator('#overview-grade-badge')).not.toHaveClass(/motion-grade-reveal/, { timeout: 2_000 });
       await sidepanelPage.evaluate(() => {
         document.documentElement.setAttribute('data-motion', 'reduce');
         const shuriken = document.getElementById('sp-scan-shuriken');
         if (shuriken) shuriken.setAttribute('data-scanning', 'true');
         const firstCard = document.querySelector('#sp-leads-list .lead-card');
         if (firstCard) firstCard.classList.add('motion-smoke-enter');
+        const circleBadge = document.getElementById('overview-grade-badge');
+        if (circleBadge) circleBadge.classList.add('motion-grade-reveal');
       });
       const reducedSidepanel = await sidepanelPage.evaluate(() => {
         const shuriken = document.getElementById('sp-scan-shuriken');
         const card = document.querySelector('#sp-leads-list .lead-card.motion-smoke-enter');
         const cardAfter = card ? window.getComputedStyle(card, '::after').animationName : 'none';
+        const circleBadge = document.getElementById('overview-grade-badge');
+        const circleAfter = circleBadge ? window.getComputedStyle(circleBadge, '::after').animationName : 'missing';
         return {
           shuriken: shuriken ? window.getComputedStyle(shuriken).animationName : 'missing',
           card: card ? window.getComputedStyle(card).animationName : 'missing',
           cardAfter,
+          circle: circleBadge ? window.getComputedStyle(circleBadge).animationName : 'missing',
+          circleAfter,
         };
       });
       expect(reducedSidepanel.shuriken).toBe('none');
       expect(reducedSidepanel.card).toBe('none');
       expect(reducedSidepanel.cardAfter).toBe('none');
+      expect(reducedSidepanel.circle).toBe('none');
+      expect(reducedSidepanel.circleAfter).toBe('none');
 
       await popupPage.evaluate(() => {
         document.documentElement.setAttribute('data-motion', 'reduce');

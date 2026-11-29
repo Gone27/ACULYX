@@ -121,14 +121,14 @@ export function attachSvgPingCleanup(svgEl: SVGElement, fallbackMs: number = 800
  * Swaps only the `grade-<x>` class, leaving every other class (notably `motion-grade-reveal`) intact.
  * Assigning `el.className = ...` on every render wiped the running reveal animation.
  */
-export function setGradeClass(el: Element, grade: string): void {
+export function setGradeClass(el: Element, grade: string, base: string = 'grade-badge'): void {
   const target = `grade-${grade}`;
   for (const c of Array.from(el.classList)) {
-    if (c.startsWith('grade-') && c !== 'grade-badge' && c !== target) {
+    if (c.startsWith('grade-') && c !== base && c !== target) {
       el.classList.remove(c);
     }
   }
-  if (!el.classList.contains('grade-badge')) el.classList.add('grade-badge');
+  if (!el.classList.contains(base)) el.classList.add(base);
   if (!el.classList.contains(target)) el.classList.add(target);
 }
 

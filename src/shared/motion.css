@@ -68,7 +68,8 @@
   animation: gradeLetterIn 260ms var(--sc-ease-katana) 260ms both;
 }
 
-.grade-badge.motion-grade-reveal::after {
+.grade-badge.motion-grade-reveal::after,
+.grade-badge-circle.motion-grade-reveal::after {
   content: '';
   position: absolute;
   /* A narrow blade (30% of the badge) centred on the badge; keyframes carry it fully across and out. */
@@ -88,6 +89,29 @@
   pointer-events: none;
   will-change: transform, opacity;
   animation: katanaSlashSweep var(--sc-duration-katana) var(--sc-ease-slash) forwards;
+}
+
+/* Side panel (the Chrome toolbar surface) uses a round badge instead of the popup's shield. */
+.grade-badge-circle {
+  position: relative;
+  overflow: hidden;
+}
+
+.grade-badge-circle.motion-grade-reveal {
+  will-change: transform;
+  animation: gradeCirclePop 460ms var(--sc-ease-snap) both;
+}
+
+@keyframes gradeCirclePop {
+  0% {
+    transform: scale(0.7);
+  }
+  55% {
+    transform: scale(1.18);
+  }
+  100% {
+    transform: scale(1);
+  }
 }
 
 /* ── 2. Smoke-Soft Card Entrance + Critical Poof Ring (capped) ──── */
@@ -192,7 +216,9 @@
 /* ── Reduced Motion Overrides (OS + ACULYX Settings) ────────────── */
 @media (prefers-reduced-motion: reduce) {
   :root:not([data-motion='no-reduce']) .grade-badge.motion-grade-reveal,
+  :root:not([data-motion='no-reduce']) .grade-badge-circle.motion-grade-reveal,
   :root:not([data-motion='no-reduce']) .grade-badge.motion-grade-reveal::after,
+  :root:not([data-motion='no-reduce']) .grade-badge-circle.motion-grade-reveal::after,
   :root:not([data-motion='no-reduce']) .grade-badge.motion-grade-reveal .badge-shield,
   :root:not([data-motion='no-reduce']) .grade-badge.motion-grade-reveal .badge-grade,
   :root:not([data-motion='no-reduce']) .motion-smoke-enter,
@@ -206,6 +232,7 @@
     will-change: auto !important;
   }
   :root:not([data-motion='no-reduce']) .grade-badge.motion-grade-reveal::after,
+  :root:not([data-motion='no-reduce']) .grade-badge-circle.motion-grade-reveal::after,
   :root:not([data-motion='no-reduce']) .finding-item.severity-critical.motion-smoke-enter::after,
   :root:not([data-motion='no-reduce']) .lead-card.lead-card-critical.motion-smoke-enter::after {
     display: none !important;
@@ -213,7 +240,9 @@
 }
 
 html.reduced-motion .grade-badge.motion-grade-reveal,
+html.reduced-motion .grade-badge-circle.motion-grade-reveal,
 html.reduced-motion .grade-badge.motion-grade-reveal::after,
+html.reduced-motion .grade-badge-circle.motion-grade-reveal::after,
 html.reduced-motion .grade-badge.motion-grade-reveal .badge-shield,
 html.reduced-motion .grade-badge.motion-grade-reveal .badge-grade,
 html.reduced-motion .motion-smoke-enter,
@@ -223,7 +252,9 @@ html.reduced-motion .shuriken-loader[data-scanning='true'],
 html.reduced-motion .badge-scan.shuriken-loader,
 html.reduced-motion .radar-blip-ping,
 [data-motion='reduce'] .grade-badge.motion-grade-reveal,
+[data-motion='reduce'] .grade-badge-circle.motion-grade-reveal,
 [data-motion='reduce'] .grade-badge.motion-grade-reveal::after,
+[data-motion='reduce'] .grade-badge-circle.motion-grade-reveal::after,
 [data-motion='reduce'] .grade-badge.motion-grade-reveal .badge-shield,
 [data-motion='reduce'] .grade-badge.motion-grade-reveal .badge-grade,
 [data-motion='reduce'] .motion-smoke-enter,
@@ -238,9 +269,11 @@ html.reduced-motion .radar-blip-ping,
 }
 
 html.reduced-motion .grade-badge.motion-grade-reveal::after,
+html.reduced-motion .grade-badge-circle.motion-grade-reveal::after,
 html.reduced-motion .finding-item.severity-critical.motion-smoke-enter::after,
 html.reduced-motion .lead-card.lead-card-critical.motion-smoke-enter::after,
 [data-motion='reduce'] .grade-badge.motion-grade-reveal::after,
+[data-motion='reduce'] .grade-badge-circle.motion-grade-reveal::after,
 [data-motion='reduce'] .finding-item.severity-critical.motion-smoke-enter::after,
 [data-motion='reduce'] .lead-card.lead-card-critical.motion-smoke-enter::after {
   display: none !important;

@@ -50,6 +50,9 @@ import {
   attachOneShotMotionClass,
   attachSvgPingCleanup,
   leadsSignature,
+  setGradeClass,
+  shouldTriggerGradeReveal,
+  findingsSignature,
 } from '../shared/motion';
 import {
   generateNameOnlyWordlist,
@@ -320,6 +323,11 @@ document.addEventListener('DOMContentLoaded', () => {
   const grantedReloadOrigins = new Set<string>();
   const deniedCaptureOrigins = new Set<string>();
   const seenLeadCardIds = new Set<string>();
+  const seenHygieneKeys = new Set<string>();
+  let seenHygieneOrigin = '';
+  let lastHygieneSig = '';
+  let lastOverviewGradeKey = '';
+  let cancelOverviewGradeReveal: (() => void) | null = null;
   const seenRadarLeadIds = new Set<string>();
   let seenMotionOrigin = '';
   let lastLeadsSig = '';
@@ -1109,7 +1117,21 @@ document.addEventListener('DOMContentLoaded', () => {
     // 2. Grade and Scores
     const grade = currentTabState?.grade ?? '?';
     overviewGradeBadge.textContent = grade;
-    overviewGradeBadge.className = `grade-badge-circle grade-${grade.toLowerCase()}`;
+    // Swap only the grade-* class: assigning className wiped the running reveal animation on every render.
+    setGradeClass(overviewGradeBadge, grade === '?' ? 'unknown' : grade.toLowerCase(), 'grade-badge-circle');
+    const reveal = shouldTriggerGradeReveal(lastOverviewGradeKey, activeOrigin, grade === '?' ? null : grade);
+    if (reveal.trigger) {
+      lastOverviewGradeKey = reveal.nextKey;
+      cancelOverviewGradeReveal?.();
+      overviewGradeBadge.classList.remove('motion-grade-reveal');
+      void overviewGradeBadge.offsetWidth;
+      cancelOverviewGradeReveal = attachOneShotMotionClass(
+        overviewGradeBadge,
+        'motion-grade-reveal',
+        'katanaSlashSweep',
+        1000,
+      );
+    }
 
     overviewScoreVal.textContent = currentTabState?.score !== undefined ? `${currentTabState.score}/100` : '—/100';
     overviewQualityVal.textContent =
@@ -1163,10 +1185,6 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     // 4. Key Hygiene Findings (CSP, HSTS, Cookie security)
-    while (overviewHygieneList.firstChild) {
-      overviewHygieneList.removeChild(overviewHygieneList.firstChild);
-    }
-
     const findings = currentTabState?.findings ?? [];
     const hygieneRules = findings.filter(
       (f) =>
@@ -1183,47 +1201,68 @@ document.addEventListener('DOMContentLoaded', () => {
 
     overviewHygieneCount.textContent = hygieneRules.length.toString();
 
-    if (hygieneRules.length === 0) {
-      overviewHygieneEmpty.textContent = infoHardeningNotes.length > 0
-        ? `No actionable header/cookie issues (${infoHardeningNotes.length} optional hardening suggestion(s) recorded).`
-        : 'No critical hygiene violations detected.';
-      overviewHygieneEmpty.hidden = false;
-      overviewHygieneList.appendChild(overviewHygieneEmpty);
-    } else {
-      overviewHygieneEmpty.hidden = true;
-      const topHygiene = hygieneRules.slice(0, 4);
-      for (const h of topHygiene) {
-        const item = document.createElement('div');
-        item.className = 'hygiene-item';
+    if (activeOrigin !== seenHygieneOrigin) {
+      seenHygieneOrigin = activeOrigin;
+      seenHygieneKeys.clear();
+    }
 
-        const head = document.createElement('div');
-        head.className = 'hygiene-item-head';
+    // Rebuilding an identical list cancels in-flight entrance animations, so only rebuild on change.
+    const hygieneSig = `${activeOrigin}|${findingsSignature(hygieneRules.slice(0, 4))}#${infoHardeningNotes.length}`;
+    const rebuildHygiene = hygieneSig !== lastHygieneSig || overviewHygieneList.childElementCount === 0;
+    if (rebuildHygiene) {
+      lastHygieneSig = hygieneSig;
+      while (overviewHygieneList.firstChild) {
+        overviewHygieneList.removeChild(overviewHygieneList.firstChild);
+      }
+      let hygieneAnimated = 0;
 
-        const sev = document.createElement('span');
-        sev.className = `hygiene-sev-pill sev-${h.severity}`;
-        sev.textContent = h.severity.toUpperCase();
-        head.appendChild(sev);
+      if (hygieneRules.length === 0) {
+        overviewHygieneEmpty.textContent = infoHardeningNotes.length > 0
+          ? `No actionable header/cookie issues (${infoHardeningNotes.length} optional hardening suggestion(s) recorded).`
+          : 'No critical hygiene violations detected.';
+        overviewHygieneEmpty.hidden = false;
+        overviewHygieneList.appendChild(overviewHygieneEmpty);
+      } else {
+        overviewHygieneEmpty.hidden = true;
+        const topHygiene = hygieneRules.slice(0, 4);
+        for (const h of topHygiene) {
+          const item = document.createElement('div');
+          item.className = 'hygiene-item';
+          if (recordBoundedSeenId(seenHygieneKeys, `${h.ruleId}:${h.severity}`) && hygieneAnimated < MAX_SMOKE_ENTRANCES) {
+            item.style.setProperty('--smoke-delay', `${hygieneAnimated * 55}ms`);
+            hygieneAnimated++;
+            attachOneShotMotionClass(item, 'motion-smoke-enter', 'smokeCardReveal', hygieneAnimated * 55 + 900);
+          }
 
-        const ruleSpan = document.createElement('span');
-        ruleSpan.className = 'hygiene-rule-id';
-        ruleSpan.textContent = h.ruleId;
-        head.appendChild(ruleSpan);
+          const head = document.createElement('div');
+          head.className = 'hygiene-item-head';
 
-        item.appendChild(head);
+          const sev = document.createElement('span');
+          sev.className = `hygiene-sev-pill sev-${h.severity}`;
+          sev.textContent = h.severity.toUpperCase();
+          head.appendChild(sev);
 
-        const title = document.createElement('div');
-        title.className = 'hygiene-item-title';
-        title.textContent = h.title;
-        item.appendChild(title);
+          const ruleSpan = document.createElement('span');
+          ruleSpan.className = 'hygiene-rule-id';
+          ruleSpan.textContent = h.ruleId;
+          head.appendChild(ruleSpan);
 
-        if (h.recommendation && h.recommendation.length > 0) {
-          const rec = document.createElement('div');
-          rec.className = 'hygiene-item-rec';
-          rec.textContent = h.recommendation;
-          item.appendChild(rec);
+          item.appendChild(head);
+
+          const title = document.createElement('div');
+          title.className = 'hygiene-item-title';
+          title.textContent = h.title;
+          item.appendChild(title);
+
+          if (h.recommendation && h.recommendation.length > 0) {
+            const rec = document.createElement('div');
+            rec.className = 'hygiene-item-rec';
+            rec.textContent = h.recommendation;
+            item.appendChild(rec);
+          }
+
+          overviewHygieneList.appendChild(item);
         }
-
-        overviewHygieneList.appendChild(item);
       }
     }
 

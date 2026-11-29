@@ -42,6 +42,17 @@ describe('setGradeClass keeps the running reveal animation alive', () => {
   });
 });
 
+describe('setGradeClass with the side panel circle badge', () => {
+  it('keeps the base class and the running reveal while swapping the grade', () => {
+    const el = fakeEl(['grade-badge-circle', 'grade-b', 'motion-grade-reveal']);
+    setGradeClass(el, 'a', 'grade-badge-circle');
+    expect(has(el, 'grade-badge-circle')).toBe(true);
+    expect(has(el, 'grade-a')).toBe(true);
+    expect(has(el, 'grade-b')).toBe(false);
+    expect(has(el, 'motion-grade-reveal')).toBe(true);
+  });
+});
+
 describe('findingsSignature and leadsSignature skip identical re-renders', () => {
   const f = (ruleId: string, severity: string, evidence = 'e') => ({ ruleId, severity, outcome: 'fail', evidence });
   it('is stable for identical lists and changes when content changes', () => {
