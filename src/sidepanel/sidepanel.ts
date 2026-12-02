@@ -329,11 +329,13 @@ document.addEventListener('DOMContentLoaded', () => {
   let seenRecentOrigin = '';
   let lastHygieneSig = '';
   let lastRecentSig = '';
+  const INITIAL_FINDINGS_SMOKE_CAP = 5;
   let lastOverviewGradeKey = '';
   let cancelOverviewGradeReveal: (() => void) | null = null;
   const seenRadarLeadIds = new Set<string>();
   let seenMotionOrigin = '';
   let lastLeadsSig = '';
+  let initialFindingsRevealDone = false;
   let refreshSpinUntil = 0;
   let refreshSpinTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -342,6 +344,7 @@ document.addEventListener('DOMContentLoaded', () => {
     lastHygieneSig = '';
     lastRecentSig = '';
     lastLeadsSig = '';
+    initialFindingsRevealDone = false;
     seenHygieneKeys.clear();
     seenRecentKeys.clear();
     seenLeadCardIds.clear();
@@ -1184,7 +1187,7 @@ document.addEventListener('DOMContentLoaded', () => {
           overviewGradeBadge,
           'motion-grade-reveal',
           'katanaSlashSweep',
-          1350,
+          1050,
         );
       }
     }
@@ -2047,16 +2050,22 @@ document.addEventListener('DOMContentLoaded', () => {
     const animateUnseenVisibleCards = (): void => {
       if (viewFindings.hidden || !viewSettings.hidden || isReducedMotionActive()) return;
       const cards = spLeadsList.querySelectorAll<HTMLElement>('.lead-card');
+      const batchCap = initialFindingsRevealDone
+        ? MAX_SMOKE_ENTRANCES
+        : Math.min(INITIAL_FINDINGS_SMOKE_CAP, MAX_SMOKE_ENTRANCES);
       let animatedCount = 0;
       filtered.forEach((lead, index) => {
         const card = cards[index];
         if (card === undefined || !recordBoundedSeenId(seenLeadCardIds, lead.id)) return;
-        if (animatedCount >= MAX_SMOKE_ENTRANCES) return;
+        if (animatedCount >= batchCap) return;
         card.style.setProperty('--smoke-delay', `${animatedCount * 75}ms`);
         animatedCount++;
         const expectedAnim = lead.potential === 'critical' ? 'criticalSmokePoof' : 'smokeCardReveal';
         attachOneShotMotionClass(card, 'motion-smoke-enter', expectedAnim, animatedCount * 75 + 900);
       });
+      if (filtered.length > 0) {
+        initialFindingsRevealDone = true;
+      }
     };
 
     if (sig === lastLeadsSig && (spLeadsList.childElementCount > 0 || (filtered.length === 0 && !spLeadsEmpty.hidden))) {
@@ -2097,6 +2106,11 @@ document.addEventListener('DOMContentLoaded', () => {
     card.className = `lead-card lead-card-${lead.potential}`;
     card.id = `sp-lead-card-${lead.id}`;
     if (lead.pinned === true) card.classList.add('lead-pinned');
+
+    const mistVeil = document.createElement('span');
+    mistVeil.className = 'lead-mist-veil';
+    mistVeil.setAttribute('aria-hidden', 'true');
+    card.appendChild(mistVeil);
 
     // Header line
     const header = document.createElement('div');

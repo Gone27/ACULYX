@@ -10,8 +10,8 @@
   --sc-ease-smoke: cubic-bezier(0.16, 1, 0.3, 1);
   /* Near-linear through the middle so the blade is actually visible while it crosses the badge. */
   --sc-ease-slash: cubic-bezier(0.45, 0, 0.35, 1);
-  --sc-duration-katana: 850ms;
-  --sc-duration-smoke: 560ms;
+  --sc-duration-katana: 640ms;
+  --sc-duration-smoke: 520ms;
 }
 
 /* ── 1. Katana Slash / Grade Reveal (one-shot on grade change) ──── */
@@ -99,36 +99,77 @@
 
 .grade-badge-circle.motion-grade-reveal {
   will-change: transform;
-  animation: gradeCirclePop 650ms var(--sc-ease-snap) 80ms both;
+  animation: gradeCirclePop 540ms var(--sc-ease-katana) 60ms both;
+}
+
+.grade-badge-circle.motion-grade-reveal::before {
+  content: '';
+  position: absolute;
+  inset: 1px;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.88);
+  pointer-events: none;
+  will-change: transform, opacity;
+  animation: gradeImpactRing 500ms var(--sc-ease-katana) 160ms both;
 }
 
 .grade-badge-circle.motion-grade-reveal::after {
-  left: 22%;
-  width: 56%;
-  animation-delay: 100ms;
+  left: 24%;
+  width: 52%;
+  clip-path: polygon(42% 0%, 64% 0%, 54% 100%, 34% 100%);
+  animation-delay: 80ms;
 }
 
 @keyframes gradeCirclePop {
   0% {
-    transform: scale(0.65);
+    transform: scale(0.96);
   }
-  55% {
-    transform: scale(1.24);
+  50% {
+    transform: scale(1.04);
   }
   100% {
     transform: scale(1);
   }
 }
 
-/* ── 2. Smoke-Soft Card Entrance + Critical Poof Ring (capped) ──── */
+@keyframes gradeImpactRing {
+  0% {
+    opacity: 0;
+    transform: scale(0.84);
+  }
+  35% {
+    opacity: 0.85;
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.02);
+  }
+}
+
+/* ── 2. Smoke-Soft Card Entrance + Mist Veil + Critical Poof Ring (capped) ──── */
 @keyframes smokeCardReveal {
   from {
     opacity: 0;
-    transform: translate3d(0, 26px, 0) scale(0.93);
+    transform: translate3d(0, 22px, 0) scale(0.95);
   }
   to {
     opacity: 1;
     transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes mistVeilDisperse {
+  0% {
+    opacity: 0.92;
+    transform: translate3d(-16%, 10%, 0) scale(0.95);
+  }
+  42% {
+    opacity: 0.72;
+    transform: translate3d(2%, 0, 0) scale(1.03);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(18%, -6%, 0) scale(1.08);
   }
 }
 
@@ -147,6 +188,64 @@
   will-change: transform, opacity;
   animation: smokeCardReveal var(--sc-duration-smoke) var(--sc-ease-smoke) both;
   animation-delay: var(--smoke-delay, 0ms);
+}
+
+.lead-card > :not(.lead-mist-veil),
+.hygiene-item.motion-smoke-enter > *,
+.recent-finding-item.motion-smoke-enter > * {
+  position: relative;
+  z-index: 1;
+}
+
+.lead-mist-veil {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 0;
+  opacity: 0;
+}
+
+.lead-mist-veil::before {
+  content: '';
+  position: absolute;
+  inset: -12% -24%;
+  background:
+    radial-gradient(ellipse 68% 85% at 22% 55%, rgba(155, 77, 255, 0.24), transparent 70%),
+    radial-gradient(ellipse 60% 75% at 78% 40%, rgba(213, 107, 255, 0.16), transparent 72%),
+    linear-gradient(110deg, rgba(255, 255, 255, 0.08) 0%, rgba(155, 77, 255, 0.14) 48%, transparent 100%);
+  transform: translate3d(-16%, 10%, 0) scale(0.95);
+  opacity: 0;
+}
+
+.lead-card.motion-smoke-enter .lead-mist-veil {
+  opacity: 1;
+}
+
+.lead-card.motion-smoke-enter .lead-mist-veil::before {
+  will-change: transform, opacity;
+  animation: mistVeilDisperse 620ms var(--sc-ease-smoke) var(--smoke-delay, 0ms) both;
+}
+
+.hygiene-item.motion-smoke-enter,
+.recent-finding-item.motion-smoke-enter {
+  position: relative;
+  overflow: hidden;
+}
+
+.hygiene-item.motion-smoke-enter::before,
+.recent-finding-item.motion-smoke-enter::before {
+  content: '';
+  position: absolute;
+  inset: -12% -24%;
+  background:
+    radial-gradient(ellipse 68% 85% at 22% 55%, rgba(155, 77, 255, 0.2), transparent 70%),
+    linear-gradient(110deg, rgba(255, 255, 255, 0.06) 0%, rgba(155, 77, 255, 0.12) 48%, transparent 100%);
+  pointer-events: none;
+  z-index: 0;
+  will-change: transform, opacity;
+  animation: mistVeilDisperse 620ms var(--sc-ease-smoke) var(--smoke-delay, 0ms) both;
 }
 
 .finding-item.severity-critical.motion-smoke-enter,
@@ -180,11 +279,49 @@
   }
 }
 
+@keyframes shurikenHaloPulse {
+  0%, 100% {
+    opacity: 0.3;
+  }
+  50% {
+    opacity: 0.9;
+  }
+}
+
+@keyframes mastheadReveal {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.sidepanel-header .header-wordmark {
+  animation: mastheadReveal 280ms var(--sc-ease-smoke) both;
+}
+
+.shuriken-halo {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  border: 1.5px solid rgba(155, 77, 255, 0.55);
+  background: radial-gradient(circle, rgba(155, 77, 255, 0.22) 0%, transparent 72%);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.posture-capture-bar[data-capture-state='scanning'] .shuriken-halo {
+  animation: shurikenHaloPulse 1.4s ease-in-out infinite;
+}
+
 .shuriken-loader {
   display: inline-block;
   flex-shrink: 0;
   color: var(--sc-magenta, #d56bff);
   transform-origin: center;
+  position: relative;
+  z-index: 1;
 }
 
 .shuriken-loader[hidden] {
@@ -193,7 +330,7 @@
 
 .shuriken-loader[data-scanning='true'] {
   will-change: transform;
-  animation: shurikenSpin 700ms linear infinite;
+  animation: shurikenSpin 900ms linear infinite;
 }
 
 /* ── 4. One-Shot Radar Ping Ring (new lead IDs only) ────────────── */
@@ -223,22 +360,32 @@
 @media (prefers-reduced-motion: reduce) {
   :root:not([data-motion='no-reduce']) .grade-badge.motion-grade-reveal,
   :root:not([data-motion='no-reduce']) .grade-badge-circle.motion-grade-reveal,
+  :root:not([data-motion='no-reduce']) .grade-badge-circle.motion-grade-reveal::before,
   :root:not([data-motion='no-reduce']) .grade-badge.motion-grade-reveal::after,
   :root:not([data-motion='no-reduce']) .grade-badge-circle.motion-grade-reveal::after,
   :root:not([data-motion='no-reduce']) .grade-badge.motion-grade-reveal .badge-shield,
   :root:not([data-motion='no-reduce']) .grade-badge.motion-grade-reveal .badge-grade,
   :root:not([data-motion='no-reduce']) .motion-smoke-enter,
+  :root:not([data-motion='no-reduce']) .lead-card.motion-smoke-enter .lead-mist-veil::before,
+  :root:not([data-motion='no-reduce']) .hygiene-item.motion-smoke-enter::before,
+  :root:not([data-motion='no-reduce']) .recent-finding-item.motion-smoke-enter::before,
   :root:not([data-motion='no-reduce']) .finding-item.severity-critical.motion-smoke-enter::after,
   :root:not([data-motion='no-reduce']) .lead-card.lead-card-critical.motion-smoke-enter::after,
   :root:not([data-motion='no-reduce']) .shuriken-loader[data-scanning='true'],
   :root:not([data-motion='no-reduce']) .badge-scan.shuriken-loader,
+  :root:not([data-motion='no-reduce']) .shuriken-halo,
+  :root:not([data-motion='no-reduce']) .sidepanel-header .header-wordmark,
   :root:not([data-motion='no-reduce']) .radar-blip-ping {
     animation: none !important;
     transition: none !important;
     will-change: auto !important;
   }
   :root:not([data-motion='no-reduce']) .grade-badge.motion-grade-reveal::after,
+  :root:not([data-motion='no-reduce']) .grade-badge-circle.motion-grade-reveal::before,
   :root:not([data-motion='no-reduce']) .grade-badge-circle.motion-grade-reveal::after,
+  :root:not([data-motion='no-reduce']) .lead-mist-veil,
+  :root:not([data-motion='no-reduce']) .hygiene-item.motion-smoke-enter::before,
+  :root:not([data-motion='no-reduce']) .recent-finding-item.motion-smoke-enter::before,
   :root:not([data-motion='no-reduce']) .finding-item.severity-critical.motion-smoke-enter::after,
   :root:not([data-motion='no-reduce']) .lead-card.lead-card-critical.motion-smoke-enter::after {
     display: none !important;
@@ -247,27 +394,39 @@
 
 html.reduced-motion .grade-badge.motion-grade-reveal,
 html.reduced-motion .grade-badge-circle.motion-grade-reveal,
+html.reduced-motion .grade-badge-circle.motion-grade-reveal::before,
 html.reduced-motion .grade-badge.motion-grade-reveal::after,
 html.reduced-motion .grade-badge-circle.motion-grade-reveal::after,
 html.reduced-motion .grade-badge.motion-grade-reveal .badge-shield,
 html.reduced-motion .grade-badge.motion-grade-reveal .badge-grade,
 html.reduced-motion .motion-smoke-enter,
+html.reduced-motion .lead-card.motion-smoke-enter .lead-mist-veil::before,
+html.reduced-motion .hygiene-item.motion-smoke-enter::before,
+html.reduced-motion .recent-finding-item.motion-smoke-enter::before,
 html.reduced-motion .finding-item.severity-critical.motion-smoke-enter::after,
 html.reduced-motion .lead-card.lead-card-critical.motion-smoke-enter::after,
 html.reduced-motion .shuriken-loader[data-scanning='true'],
 html.reduced-motion .badge-scan.shuriken-loader,
+html.reduced-motion .shuriken-halo,
+html.reduced-motion .sidepanel-header .header-wordmark,
 html.reduced-motion .radar-blip-ping,
 [data-motion='reduce'] .grade-badge.motion-grade-reveal,
 [data-motion='reduce'] .grade-badge-circle.motion-grade-reveal,
+[data-motion='reduce'] .grade-badge-circle.motion-grade-reveal::before,
 [data-motion='reduce'] .grade-badge.motion-grade-reveal::after,
 [data-motion='reduce'] .grade-badge-circle.motion-grade-reveal::after,
 [data-motion='reduce'] .grade-badge.motion-grade-reveal .badge-shield,
 [data-motion='reduce'] .grade-badge.motion-grade-reveal .badge-grade,
 [data-motion='reduce'] .motion-smoke-enter,
+[data-motion='reduce'] .lead-card.motion-smoke-enter .lead-mist-veil::before,
+[data-motion='reduce'] .hygiene-item.motion-smoke-enter::before,
+[data-motion='reduce'] .recent-finding-item.motion-smoke-enter::before,
 [data-motion='reduce'] .finding-item.severity-critical.motion-smoke-enter::after,
 [data-motion='reduce'] .lead-card.lead-card-critical.motion-smoke-enter::after,
 [data-motion='reduce'] .shuriken-loader[data-scanning='true'],
 [data-motion='reduce'] .badge-scan.shuriken-loader,
+[data-motion='reduce'] .shuriken-halo,
+[data-motion='reduce'] .sidepanel-header .header-wordmark,
 [data-motion='reduce'] .radar-blip-ping {
   animation: none !important;
   transition: none !important;
@@ -275,11 +434,19 @@ html.reduced-motion .radar-blip-ping,
 }
 
 html.reduced-motion .grade-badge.motion-grade-reveal::after,
+html.reduced-motion .grade-badge-circle.motion-grade-reveal::before,
 html.reduced-motion .grade-badge-circle.motion-grade-reveal::after,
+html.reduced-motion .lead-mist-veil,
+html.reduced-motion .hygiene-item.motion-smoke-enter::before,
+html.reduced-motion .recent-finding-item.motion-smoke-enter::before,
 html.reduced-motion .finding-item.severity-critical.motion-smoke-enter::after,
 html.reduced-motion .lead-card.lead-card-critical.motion-smoke-enter::after,
 [data-motion='reduce'] .grade-badge.motion-grade-reveal::after,
+[data-motion='reduce'] .grade-badge-circle.motion-grade-reveal::before,
 [data-motion='reduce'] .grade-badge-circle.motion-grade-reveal::after,
+[data-motion='reduce'] .lead-mist-veil,
+[data-motion='reduce'] .hygiene-item.motion-smoke-enter::before,
+[data-motion='reduce'] .recent-finding-item.motion-smoke-enter::before,
 [data-motion='reduce'] .finding-item.severity-critical.motion-smoke-enter::after,
 [data-motion='reduce'] .lead-card.lead-card-critical.motion-smoke-enter::after {
   display: none !important;

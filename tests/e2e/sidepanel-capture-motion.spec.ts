@@ -484,7 +484,26 @@ test.describe('Appendix E: Branding, Sidepanel Capture CTA, and Ninja Motion', (
       await expect(sidepanelPage.locator('#sp-leads-list .lead-card').first()).toBeVisible({ timeout: 5_000 });
       const animatedCardCount = await sidepanelPage.locator('#sp-leads-list .lead-card.motion-smoke-enter').count();
       expect(animatedCardCount).toBeGreaterThan(0);
-      expect(animatedCardCount).toBeLessThanOrEqual(8);
+      expect(animatedCardCount).toBeLessThanOrEqual(5);
+
+      const mistCheck = await sidepanelPage.locator('#sp-leads-list .lead-card.motion-smoke-enter').first().evaluate((card) => {
+        const veil = card.querySelector('.lead-mist-veil');
+        const veilStyle = veil ? getComputedStyle(veil) : null;
+        const veilBefore = veil ? getComputedStyle(veil, '::before') : null;
+        const header = card.querySelector('.lead-card-header');
+        const headerZ = header ? Number(getComputedStyle(header).zIndex || 0) : 0;
+        const veilZ = veilStyle ? Number(veilStyle.zIndex || 0) : -1;
+        return {
+          hasVeil: veil !== null,
+          pointerEvents: veilStyle?.pointerEvents ?? null,
+          beforeAnim: veilBefore?.animationName ?? null,
+          behindContent: veil !== null && headerZ > veilZ,
+        };
+      });
+      expect(mistCheck.hasVeil).toBe(true);
+      expect(mistCheck.pointerEvents).toBe('none');
+      expect(mistCheck.beforeAnim).toBe('mistVeilDisperse');
+      expect(mistCheck.behindContent).toBe(true);
 
       // Radar pings for 120 new leads must be capped (<= 6), not 120 simultaneous pings
       const pingCount = await sidepanelPage.locator('#sp-radar-blips .radar-blip-ping').count();
@@ -495,6 +514,14 @@ test.describe('Appendix E: Branding, Sidepanel Capture CTA, and Ninja Motion', (
       await expect(sidepanelPage.locator('#sp-leads-list .lead-card.motion-smoke-enter')).toHaveCount(0, { timeout: 2_500 });
       await expect(sidepanelPage.locator('#sp-radar-blips .radar-blip-ping')).toHaveCount(0, { timeout: 1_500 });
       await expect(popupPage.locator('#grade-badge .badge-scan.shuriken-loader')).toBeHidden();
+
+      // Filtering and clearing search on persisted leads must NOT replay already-seen cards
+      await sidepanelPage.locator('#leads-search-input').fill('#100');
+      await expect(sidepanelPage.locator('#sp-leads-list .lead-card')).toHaveCount(1);
+      await expect(sidepanelPage.locator('#sp-leads-list .lead-card.motion-smoke-enter')).toHaveCount(0);
+      await sidepanelPage.locator('#leads-search-input').fill('');
+      await expect(sidepanelPage.locator('#sp-leads-list .lead-card')).toHaveCount(120);
+      await expect(sidepanelPage.locator('#sp-leads-list .lead-card.motion-smoke-enter')).toHaveCount(0);
 
       // Leads rendered by a settings update while Findings is hidden must wait
       // until the user opens Findings before starting their one-shot animation.
@@ -574,21 +601,45 @@ test.describe('Appendix E: Branding, Sidepanel Capture CTA, and Ninja Motion', (
       await sidepanelPage.emulateMedia({ reducedMotion: 'no-preference' });
       await expect.poll(() => radarSweep.evaluate((el) => getComputedStyle(el).animationPlayState)).toBe('running');
 
-      // Clicking Refresh replays one-shot reveals and shows the scanning shuriken briefly
+      // Clicking Refresh replays one-shot reveals and shows the enlarged scanning shuriken in a fixed slot
+      const preRefreshSlot = await sidepanelPage.locator('#sp-capture-slot').boundingBox();
       await sidepanelPage.locator('#refresh-btn').click();
       await expect(sidepanelPage.locator('#overview-grade-badge')).toHaveClass(/motion-grade-reveal/, { timeout: 1_000 });
       const gradeMotion = await sidepanelPage.locator('#overview-grade-badge').evaluate((el) => ({
         badge: getComputedStyle(el).animationName,
+        ring: getComputedStyle(el, '::before').animationName,
         slash: getComputedStyle(el, '::after').animationName,
       }));
       expect(gradeMotion.badge).toBe('gradeCirclePop');
+      expect(gradeMotion.ring).toBe('gradeImpactRing');
       expect(gradeMotion.slash).toBe('katanaSlashSweep');
       await expect(sidepanelPage.locator('#sp-scan-shuriken')).toHaveAttribute('data-scanning', 'true');
-      await expect.poll(() => sidepanelPage.locator('#sp-scan-shuriken').evaluate((el) => getComputedStyle(el).animationName)).toBe('shurikenSpin');
+      const scanningShurikenMetrics = await sidepanelPage.evaluate(() => {
+        const slot = document.getElementById('sp-capture-slot')?.getBoundingClientRect();
+        const shuriken = document.getElementById('sp-scan-shuriken');
+        const shRect = shuriken?.getBoundingClientRect();
+        const halo = document.getElementById('sp-shuriken-halo');
+        return {
+          slotWidth: slot?.width ?? 0,
+          slotHeight: slot?.height ?? 0,
+          shWidth: shRect?.width ?? 0,
+          shHeight: shRect?.height ?? 0,
+          shAnim: shuriken ? getComputedStyle(shuriken).animationName : 'missing',
+          haloAnim: halo ? getComputedStyle(halo).animationName : 'missing',
+        };
+      });
+      expect(scanningShurikenMetrics.slotWidth).toBe(preRefreshSlot?.width ?? 30);
+      expect(scanningShurikenMetrics.slotHeight).toBe(preRefreshSlot?.height ?? 30);
+      expect(scanningShurikenMetrics.shWidth).toBeGreaterThanOrEqual(26);
+      expect(scanningShurikenMetrics.shHeight).toBeGreaterThanOrEqual(26);
+      expect(scanningShurikenMetrics.shAnim).toBe('shurikenSpin');
+      expect(scanningShurikenMetrics.haloAnim).toBe('shurikenHaloPulse');
       await expect(sidepanelPage.locator('#overview-grade-badge')).not.toHaveClass(/motion-grade-reveal/, { timeout: 2_000 });
       await expect(sidepanelPage.locator('#sp-scan-shuriken')).toHaveAttribute('data-scanning', 'false', { timeout: 2_000 });
       await sidepanelPage.evaluate(() => {
         document.documentElement.setAttribute('data-motion', 'reduce');
+        const bar = document.getElementById('sp-capture-bar');
+        if (bar) bar.setAttribute('data-capture-state', 'scanning');
         const shuriken = document.getElementById('sp-scan-shuriken');
         if (shuriken) shuriken.setAttribute('data-scanning', 'true');
         const firstCard = document.querySelector('#sp-leads-list .lead-card');
@@ -598,22 +649,31 @@ test.describe('Appendix E: Branding, Sidepanel Capture CTA, and Ninja Motion', (
       });
       const reducedSidepanel = await sidepanelPage.evaluate(() => {
         const shuriken = document.getElementById('sp-scan-shuriken');
+        const halo = document.getElementById('sp-shuriken-halo');
         const card = document.querySelector('#sp-leads-list .lead-card.motion-smoke-enter');
+        const veilBefore = card?.querySelector('.lead-mist-veil');
         const cardAfter = card ? window.getComputedStyle(card, '::after').animationName : 'none';
         const circleBadge = document.getElementById('overview-grade-badge');
+        const circleBefore = circleBadge ? window.getComputedStyle(circleBadge, '::before').animationName : 'missing';
         const circleAfter = circleBadge ? window.getComputedStyle(circleBadge, '::after').animationName : 'missing';
         return {
           shuriken: shuriken ? window.getComputedStyle(shuriken).animationName : 'missing',
+          halo: halo ? window.getComputedStyle(halo).animationName : 'missing',
           card: card ? window.getComputedStyle(card).animationName : 'missing',
+          mistVeil: veilBefore ? window.getComputedStyle(veilBefore, '::before').animationName : 'missing',
           cardAfter,
           circle: circleBadge ? window.getComputedStyle(circleBadge).animationName : 'missing',
+          circleBefore,
           circleAfter,
         };
       });
       expect(reducedSidepanel.shuriken).toBe('none');
+      expect(reducedSidepanel.halo).toBe('none');
       expect(reducedSidepanel.card).toBe('none');
+      expect(reducedSidepanel.mistVeil).toBe('none');
       expect(reducedSidepanel.cardAfter).toBe('none');
       expect(reducedSidepanel.circle).toBe('none');
+      expect(reducedSidepanel.circleBefore).toBe('none');
       expect(reducedSidepanel.circleAfter).toBe('none');
 
       await popupPage.evaluate(() => {

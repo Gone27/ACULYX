@@ -63,11 +63,14 @@
         </div>
         <div class="posture-capture-bar" id="sp-capture-bar">
           <div class="posture-capture-info">
-            <span class="capture-dot-indicator" id="sp-capture-dot" aria-hidden="true"></span>
-            <svg class="shuriken-loader" id="sp-scan-shuriken" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" hidden>
-              <path d="M12 1l2.8 7.2L22 11l-7.2 2.8L12 21l-2.8-7.2L2 11l7.2-2.8Z" fill="currentColor"/>
-              <circle cx="12" cy="11" r="2.2" fill="var(--bg, #070611)"/>
-            </svg>
+            <span class="capture-indicator-slot" id="sp-capture-slot" aria-hidden="true">
+              <span class="capture-dot-indicator" id="sp-capture-dot"></span>
+              <span class="shuriken-halo" id="sp-shuriken-halo"></span>
+              <svg class="shuriken-loader" id="sp-scan-shuriken" viewBox="0 0 24 24" width="30" height="30" aria-hidden="true" hidden>
+                <path d="M12 1.5L14.9 9.1L22.5 12L14.9 14.9L12 22.5L9.1 14.9L1.5 12L9.1 9.1Z" fill="currentColor"/>
+                <circle cx="12" cy="12" r="2.4" fill="var(--bg, #070611)"/>
+              </svg>
+            </span>
             <span class="capture-status-text" id="sp-capture-status" role="status" aria-live="polite">Checking capture permission…</span>
           </div>
           <div class="posture-capture-actions">

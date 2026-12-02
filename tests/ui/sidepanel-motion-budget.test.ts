@@ -93,6 +93,33 @@ describe('Sidepanel CSS & Motion Performance Budget', () => {
     expect(fnSlice).toContain('!viewSettings.hidden');
     expect(fnSlice).toContain('animateUnseenVisibleCards');
     expect(fnSlice).toContain('isReducedMotionActive()');
+    expect(fnSlice).toContain('INITIAL_FINDINGS_SMOKE_CAP');
+    expect(fnSlice).toContain('initialFindingsRevealDone');
+  });
+
+  it('keeps redesigned shuriken slot, blade strike, mist veil, and masthead motion compositor-only with reduced-motion suppression', () => {
+    const motionCss = fs.readFileSync(path.join(repoRoot, 'src/shared/motion.css'), 'utf8');
+    const slotBlock = extractCssBlock(css, '.capture-indicator-slot {');
+    expect(slotBlock).toContain('width: 30px;');
+    expect(slotBlock).toContain('height: 30px;');
+
+    for (const kf of ['@keyframes gradeCirclePop', '@keyframes gradeImpactRing', '@keyframes mistVeilDisperse', '@keyframes shurikenHaloPulse', '@keyframes mastheadReveal']) {
+      const start = motionCss.indexOf(kf);
+      expect(start).toBeGreaterThan(-1);
+      const end = motionCss.indexOf('\n}', start);
+      const body = motionCss.slice(start, end);
+      expect(body).not.toContain('width:');
+      expect(body).not.toContain('height:');
+      expect(body).not.toContain('filter:');
+      expect(body).not.toContain('box-shadow:');
+    }
+
+    expect(motionCss).toContain('.grade-badge-circle.motion-grade-reveal::before');
+    expect(motionCss).toContain('.lead-mist-veil');
+    expect(motionCss).toContain('.shuriken-halo');
+    expect(motionCss).toContain('.sidepanel-header .header-wordmark');
+    expect(motionCss).toContain("[data-motion='reduce'] .lead-mist-veil");
+    expect(motionCss).toContain("[data-motion='reduce'] .shuriken-halo");
   });
 });
 
