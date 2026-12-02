@@ -941,6 +941,10 @@ body {
   margin: 12px 0;
 }
 
+.leads-empty-state[hidden] {
+  display: none !important;
+}
+
 .empty-icon {
   font-size: 28px;
   margin-bottom: 8px;

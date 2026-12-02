@@ -482,6 +482,7 @@ test.describe('Appendix E: Branding, Sidepanel Capture CTA, and Ninja Motion', (
       );
 
       await expect(sidepanelPage.locator('#sp-leads-list .lead-card').first()).toBeVisible({ timeout: 5_000 });
+      await expect(sidepanelPage.locator('#sp-leads-empty')).toBeHidden();
       const animatedCardCount = await sidepanelPage.locator('#sp-leads-list .lead-card.motion-smoke-enter').count();
       expect(animatedCardCount).toBeGreaterThan(0);
       expect(animatedCardCount).toBeLessThanOrEqual(5);
@@ -602,7 +603,11 @@ test.describe('Appendix E: Branding, Sidepanel Capture CTA, and Ninja Motion', (
       await expect.poll(() => radarSweep.evaluate((el) => getComputedStyle(el).animationPlayState)).toBe('running');
 
       // Clicking Refresh replays one-shot reveals and shows the enlarged scanning shuriken in a fixed slot
-      const preRefreshSlot = await sidepanelPage.locator('#sp-capture-slot').boundingBox();
+      const preRefreshSlot = await sidepanelPage.locator('#sp-capture-slot').evaluate((el) => {
+        const rect = el.getBoundingClientRect();
+        const style = getComputedStyle(el);
+        return { width: rect.width, height: rect.height, cssWidth: style.width, cssHeight: style.height };
+      });
       await sidepanelPage.locator('#refresh-btn').click();
       await expect(sidepanelPage.locator('#overview-grade-badge')).toHaveClass(/motion-grade-reveal/, { timeout: 1_000 });
       const gradeMotion = await sidepanelPage.locator('#overview-grade-badge').evaluate((el) => ({
@@ -628,8 +633,10 @@ test.describe('Appendix E: Branding, Sidepanel Capture CTA, and Ninja Motion', (
           haloAnim: halo ? getComputedStyle(halo).animationName : 'missing',
         };
       });
-      expect(scanningShurikenMetrics.slotWidth).toBe(preRefreshSlot?.width ?? 30);
-      expect(scanningShurikenMetrics.slotHeight).toBe(preRefreshSlot?.height ?? 30);
+      expect(preRefreshSlot.cssWidth).toBe('30px');
+      expect(preRefreshSlot.cssHeight).toBe('30px');
+      expect(Math.abs(scanningShurikenMetrics.slotWidth - preRefreshSlot.width)).toBeLessThan(0.1);
+      expect(Math.abs(scanningShurikenMetrics.slotHeight - preRefreshSlot.height)).toBeLessThan(0.1);
       expect(scanningShurikenMetrics.shWidth).toBeGreaterThanOrEqual(26);
       expect(scanningShurikenMetrics.shHeight).toBeGreaterThanOrEqual(26);
       expect(scanningShurikenMetrics.shAnim).toBe('shurikenSpin');
