@@ -496,16 +496,95 @@ test.describe('Appendix E: Branding, Sidepanel Capture CTA, and Ninja Motion', (
       await expect(sidepanelPage.locator('#sp-radar-blips .radar-blip-ping')).toHaveCount(0, { timeout: 1_500 });
       await expect(popupPage.locator('#grade-badge .badge-scan.shuriken-loader')).toBeHidden();
 
+      // Leads rendered by a settings update while Findings is hidden must wait
+      // until the user opens Findings before starting their one-shot animation.
+      await sidepanelPage.locator('#tab-overview').click();
+      const deferredLeads = Array.from({ length: 12 }, (_, i) => ({
+        id: `LD-HIDDEN-${i + 1}`,
+        ruleId: 'SEC-001',
+        family: 'F1',
+        tier: 'observed',
+        potential: 'medium',
+        confidence: 0.85,
+        title: `Hidden-render regression #${i + 1}`,
+        needs: ['Inspect'],
+        doesNotProve: ['Exploit'],
+        evidence: { preview: `token_${i + 1}`, location: `${origin}/bundle.js:${i + 1}` },
+        tags: ['test'],
+        scopeStatus: 'in-scope',
+        timestamp: 1_700_100_000_000 + i,
+        origin,
+        url: `${origin}/bundle.js`,
+        sourceSensor: 'S1',
+      }));
+      await popupPage.evaluate(
+        async ({ o, tid, leads }) => {
+          await chrome.runtime.sendMessage({ type: 'LEAD_STATE_UPDATE', origin: o, tabId: tid, leads });
+        },
+        { o: origin, tid: tabId, leads: deferredLeads },
+      );
+      const settingsSnapshot = await background.evaluate(async () => {
+        const svc = (self as unknown as BackgroundGlobals).__SettingsService;
+        if (!svc) throw new Error('SettingsService not exposed on background');
+        return svc.getSettings();
+      });
+      await popupPage.evaluate(async (settings) => {
+        await chrome.runtime.sendMessage({ type: 'SETTINGS_CHANGED', settings });
+      }, settingsSnapshot);
+      const deferredCards = sidepanelPage.locator('#sp-leads-list .lead-card[id^="sp-lead-card-LD-HIDDEN-"]');
+      await expect(deferredCards).toHaveCount(12, { timeout: 5_000 });
+      await expect(sidepanelPage.locator('#view-findings')).toBeHidden();
+      await sidepanelPage.waitForTimeout(1_100);
+      const deferredAnimatedCards = sidepanelPage.locator('#sp-leads-list .lead-card[id^="sp-lead-card-LD-HIDDEN-"].motion-smoke-enter');
+      await expect(deferredAnimatedCards).toHaveCount(0);
+      await sidepanelPage.locator('#tab-findings').click();
+      await expect.poll(async () => deferredAnimatedCards.count()).toBeGreaterThan(0);
+      expect(await deferredAnimatedCards.count()).toBeLessThanOrEqual(8);
+
       // Overview radar pings & reduced motion disable ALL effects across popup & sidepanel
       await sidepanelPage.locator('#tab-overview').click();
       // Verify sidepanel #overview-grade-badge renders valid grade class (not grade-?) and cleans up reveal class
       await expect(sidepanelPage.locator('#overview-grade-badge')).not.toHaveClass(/grade-\?/);
       await expect(sidepanelPage.locator('#overview-grade-badge')).not.toHaveClass(/motion-grade-reveal/, { timeout: 2_000 });
 
+      // The sweep starts only when the radar SVG enters the scroll viewport.
+      const radarView = sidepanelPage.locator('#view-overview');
+      const radarSweep = sidepanelPage.locator('#sp-radar-sweep');
+      await radarView.evaluate((el) => { (el as HTMLElement).scrollTop = 0; });
+      await expect.poll(() => radarSweep.evaluate((el) => getComputedStyle(el).animationPlayState)).toBe('paused');
+      await sidepanelPage.locator('#sidepanel-radar-svg').scrollIntoViewIfNeeded();
+      await expect.poll(() => radarSweep.evaluate((el) => getComputedStyle(el).animationPlayState)).toBe('running');
+      const radarAnimation = await radarSweep.evaluate((el) => {
+        const style = getComputedStyle(el);
+        return { name: style.animationName, duration: style.animationDuration };
+      });
+      expect(radarAnimation.name).toBe('radarSweepAnim');
+      expect(radarAnimation.duration).toBe('3.6s');
+      await radarView.evaluate((el) => { (el as HTMLElement).scrollTop = 0; });
+      await expect.poll(() => radarSweep.evaluate((el) => getComputedStyle(el).animationPlayState)).toBe('paused');
+
+      // System reduced motion pauses the sweep; explicit ACULYX "Never" overrides OS reduction.
+      await sidepanelPage.locator('#sidepanel-radar-svg').scrollIntoViewIfNeeded();
+      await sidepanelPage.emulateMedia({ reducedMotion: 'reduce' });
+      await expect.poll(() => radarSweep.evaluate((el) => getComputedStyle(el).animationName)).toBe('none');
+      await sidepanelPage.evaluate(() => document.documentElement.setAttribute('data-motion', 'no-reduce'));
+      await expect.poll(() => radarSweep.evaluate((el) => getComputedStyle(el).animationPlayState)).toBe('running');
+      await expect.poll(() => radarSweep.evaluate((el) => getComputedStyle(el).animationName)).toBe('radarSweepAnim');
+      await sidepanelPage.evaluate(() => document.documentElement.removeAttribute('data-motion'));
+      await sidepanelPage.emulateMedia({ reducedMotion: 'no-preference' });
+      await expect.poll(() => radarSweep.evaluate((el) => getComputedStyle(el).animationPlayState)).toBe('running');
+
       // Clicking Refresh replays one-shot reveals and shows the scanning shuriken briefly
       await sidepanelPage.locator('#refresh-btn').click();
       await expect(sidepanelPage.locator('#overview-grade-badge')).toHaveClass(/motion-grade-reveal/, { timeout: 1_000 });
+      const gradeMotion = await sidepanelPage.locator('#overview-grade-badge').evaluate((el) => ({
+        badge: getComputedStyle(el).animationName,
+        slash: getComputedStyle(el, '::after').animationName,
+      }));
+      expect(gradeMotion.badge).toBe('gradeCirclePop');
+      expect(gradeMotion.slash).toBe('katanaSlashSweep');
       await expect(sidepanelPage.locator('#sp-scan-shuriken')).toHaveAttribute('data-scanning', 'true');
+      await expect.poll(() => sidepanelPage.locator('#sp-scan-shuriken').evaluate((el) => getComputedStyle(el).animationName)).toBe('shurikenSpin');
       await expect(sidepanelPage.locator('#overview-grade-badge')).not.toHaveClass(/motion-grade-reveal/, { timeout: 2_000 });
       await expect(sidepanelPage.locator('#sp-scan-shuriken')).toHaveAttribute('data-scanning', 'false', { timeout: 2_000 });
       await sidepanelPage.evaluate(() => {

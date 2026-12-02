@@ -1961,26 +1961,48 @@ document.addEventListener('DOMContentLoaded', () => {
 
   radarSeverityFilter.addEventListener('change', renderSidepanelRadar);
 
-  // ── Radar sweep pause when hidden, in settings, or reduced motion ──
+  // ── Radar sweep: run only when its SVG is visible and motion is allowed ──
   const radarSweepEl = document.getElementById('sp-radar-sweep');
+  const radarSvgEl = document.getElementById('sidepanel-radar-svg');
+  const systemReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+  let radarInView = radarSvgEl === null || typeof IntersectionObserver === 'undefined';
+
+  function isReducedMotionActive(): boolean {
+    const root = document.documentElement;
+    const preference = root.getAttribute('data-motion');
+    return root.classList.contains('reduced-motion') ||
+      preference === 'reduce' ||
+      (preference !== 'no-reduce' && systemReducedMotion.matches);
+  }
+
   function updateRadarSweepState(): void {
     if (!radarSweepEl) return;
-    const motionReduced = document.documentElement.getAttribute('data-motion') === 'reduce';
     const overviewVisible =
       !viewOverview.hidden &&
       viewSettings.hidden &&
-      document.visibilityState === 'visible' &&
-      !motionReduced;
-    radarSweepEl.style.animationPlayState = overviewVisible ? 'running' : 'paused';
+      document.visibilityState === 'visible';
+    const shouldRun = overviewVisible && radarInView && !isReducedMotionActive();
+    radarSweepEl.style.animationPlayState = shouldRun ? 'running' : 'paused';
+    radarSweepEl.classList.toggle('sweep-active', shouldRun);
+  }
+
+  if (radarSvgEl && typeof IntersectionObserver !== 'undefined') {
+    const radarIntersectionObserver = new IntersectionObserver((entries) => {
+      const entry = entries.find((candidate) => candidate.target === radarSvgEl);
+      radarInView = entry?.isIntersecting === true && entry.intersectionRatio >= 0.12;
+      updateRadarSweepState();
+    }, { threshold: [0, 0.12] });
+    radarIntersectionObserver.observe(radarSvgEl);
   }
   document.addEventListener('visibilitychange', updateRadarSweepState);
   window.addEventListener('focus', updateRadarSweepState);
   window.addEventListener('pageshow', updateRadarSweepState);
-  // Monitor Overview, Settings, and reduced-motion attribute changes
+  systemReducedMotion.addEventListener('change', updateRadarSweepState);
+  // Monitor Overview, Settings, and ACULYX reduced-motion preference changes.
   const radarViewObserver = new MutationObserver(updateRadarSweepState);
   radarViewObserver.observe(viewOverview, { attributes: true, attributeFilter: ['hidden'] });
   radarViewObserver.observe(viewSettings, { attributes: true, attributeFilter: ['hidden'] });
-  radarViewObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-motion'] });
+  radarViewObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'data-motion'] });
   updateRadarSweepState();
 
   // ── Leads View Filtering & Rendering ─────────────────────────
@@ -2021,7 +2043,26 @@ document.addEventListener('DOMContentLoaded', () => {
   function renderLeadsList(): void {
     const filtered = getFilteredLeads();
     const sig = leadsSignature(filtered);
+
+    const animateUnseenVisibleCards = (): void => {
+      if (viewFindings.hidden || !viewSettings.hidden || isReducedMotionActive()) return;
+      const cards = spLeadsList.querySelectorAll<HTMLElement>('.lead-card');
+      let animatedCount = 0;
+      filtered.forEach((lead, index) => {
+        const card = cards[index];
+        if (card === undefined || !recordBoundedSeenId(seenLeadCardIds, lead.id)) return;
+        if (animatedCount >= MAX_SMOKE_ENTRANCES) return;
+        card.style.setProperty('--smoke-delay', `${animatedCount * 75}ms`);
+        animatedCount++;
+        const expectedAnim = lead.potential === 'critical' ? 'criticalSmokePoof' : 'smokeCardReveal';
+        attachOneShotMotionClass(card, 'motion-smoke-enter', expectedAnim, animatedCount * 75 + 900);
+      });
+    };
+
     if (sig === lastLeadsSig && (spLeadsList.childElementCount > 0 || (filtered.length === 0 && !spLeadsEmpty.hidden))) {
+      // A list can be built during settings bootstrap while its tab is hidden.
+      // Animate pending, unseen IDs when the user first reveals that same list.
+      animateUnseenVisibleCards();
       return;
     }
     lastLeadsSig = sig;
@@ -2036,17 +2077,12 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     spLeadsEmpty.hidden = true;
 
-    let animatedCount = 0;
     filtered.forEach((lead, index) => {
       const card = renderLeadCard(lead, index);
-      if (recordBoundedSeenId(seenLeadCardIds, lead.id) && animatedCount < MAX_SMOKE_ENTRANCES) {
-        card.style.setProperty('--smoke-delay', `${animatedCount * 75}ms`);
-        animatedCount++;
-        const expectedAnim = lead.potential === 'critical' ? 'criticalSmokePoof' : 'smokeCardReveal';
-        attachOneShotMotionClass(card, 'motion-smoke-enter', expectedAnim, animatedCount * 75 + 900);
-      }
       spLeadsList.appendChild(card);
     });
+    // Do not start the one-shot timeout or mark IDs seen while this panel is hidden.
+    animateUnseenVisibleCards();
   }
 
   leadsSearchInput.addEventListener('input', renderLeadsList);

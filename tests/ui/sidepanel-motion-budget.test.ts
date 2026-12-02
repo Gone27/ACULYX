@@ -33,8 +33,9 @@ describe('Sidepanel CSS & Motion Performance Budget', () => {
 
   it('promotes rotating radar sweep onto compositor layer without per-frame drop-shadow filter', () => {
     const sweepGroup = extractCssBlock(css, '.radar-sweep-group {');
-    expect(sweepGroup).toContain('will-change: transform;');
+    expect(sweepGroup).not.toContain('will-change: transform;');
     expect(sweepGroup).toContain('animation: radarSweepAnim');
+    expect(extractCssBlock(css, '.radar-sweep-group.sweep-active {')).toContain('will-change: transform;');
 
     const sweepLine = extractCssBlock(css, '.radar-sweep-line {');
     expect(sweepLine).not.toContain('filter:');
@@ -64,15 +65,34 @@ describe('Sidepanel CSS & Motion Performance Budget', () => {
     expect(css).toContain('[data-motion="reduce"] *');
   });
 
-  it('pauses radar sweep when overview is hidden, settings is open, page is hidden, or motion is reduced', () => {
+  it('pauses radar sweep when overview is hidden, settings is open, page is hidden, outside the viewport, or motion is reduced', () => {
     const fnStart = ts.indexOf('function updateRadarSweepState()');
     expect(fnStart).toBeGreaterThan(-1);
     const fnSlice = ts.slice(fnStart, fnStart + 600);
     expect(fnSlice).toContain('!viewOverview.hidden');
     expect(fnSlice).toContain('viewSettings.hidden');
     expect(fnSlice).toContain("document.visibilityState === 'visible'");
-    expect(fnSlice).toContain('data-motion');
+    expect(fnSlice).toContain('radarInView');
+    expect(fnSlice).toContain('isReducedMotionActive()');
     expect(fnSlice).toContain('animationPlayState');
+
+    expect(ts).toContain('new IntersectionObserver');
+    expect(ts).toContain("window.matchMedia('(prefers-reduced-motion: reduce)')");
+    const reducedMotionStart = ts.indexOf('function isReducedMotionActive()');
+    const reducedMotionFn = ts.slice(reducedMotionStart, reducedMotionStart + 500);
+    expect(reducedMotionFn).toContain("preference === 'reduce'");
+    expect(reducedMotionFn).toContain("preference !== 'no-reduce'");
+    expect(reducedMotionFn).toContain('systemReducedMotion.matches');
+  });
+
+  it('defers unseen lead-card entrance bookkeeping until the Findings view is visible', () => {
+    const fnStart = ts.indexOf('function renderLeadsList()');
+    expect(fnStart).toBeGreaterThan(-1);
+    const fnSlice = ts.slice(fnStart, fnStart + 2_200);
+    expect(fnSlice).toContain('viewFindings.hidden');
+    expect(fnSlice).toContain('!viewSettings.hidden');
+    expect(fnSlice).toContain('animateUnseenVisibleCards');
+    expect(fnSlice).toContain('isReducedMotionActive()');
   });
 });
 

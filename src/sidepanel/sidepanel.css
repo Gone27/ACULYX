@@ -68,7 +68,7 @@ body {
 }
 
 .header-wordmark {
-  width: 224px;
+  width: clamp(176px, 46vw, 224px);
   height: auto;
   max-height: 96px;
   aspect-ratio: 1024 / 395;
@@ -90,7 +90,7 @@ body {
     width: 100%;
   }
   .header-wordmark {
-    width: 204px;
+    width: clamp(160px, 54vw, 204px);
     height: auto;
   }
   .header-actions {
@@ -101,7 +101,7 @@ body {
 
 @media (max-width: 340px) {
   .header-wordmark {
-    width: 176px;
+    width: clamp(148px, 52vw, 176px);
     height: auto;
   }
 }
@@ -212,6 +212,7 @@ body {
   font-size: 11px;
   font-weight: 600;
   padding: 8px 10px;
+  min-height: 40px;
   cursor: pointer;
   white-space: nowrap;
   display: inline-flex;
@@ -239,6 +240,8 @@ body {
 
 .nav-tab.active {
   color: var(--sc-accent);
+  background: var(--sc-accent-subtle, rgba(155, 77, 255, 0.12));
+  border-radius: 5px 5px 0 0;
 }
 
 .nav-tab.active::after {
@@ -2121,19 +2124,22 @@ body {
 
 .radar-sweep-group {
   transform-origin: 0 0;
-  will-change: transform;
   animation: radarSweepAnim 3.6s linear infinite;
+}
+
+.radar-sweep-group.sweep-active {
+  will-change: transform;
 }
 
 .radar-sweep-line {
   stroke: var(--sc-magenta, #D56BFF);
-  stroke-width: 1.75;
+  stroke-width: 2.25;
   stroke-linecap: round;
-  opacity: 0.92;
+  opacity: 1;
 }
 
 .radar-sweep-arc {
-  fill: rgba(155, 77, 255, 0.24);
+  fill: rgba(155, 77, 255, 0.34);
 }
 
 @keyframes radarSweepAnim {
@@ -2850,4 +2856,3 @@ html.reduced-motion *,
 .settings-open-options-link:hover {
   color: var(--sc-magenta, #D56BFF);
 }
-
