@@ -1,4 +1,5 @@
 :root {
+  --sp-zoom: 1;
   --bg:             var(--sc-bg, #070611);
   --bg-card:        var(--sc-bg-card, #100E1C);
   --bg-raised:      var(--sc-bg-raised, #191629);
@@ -27,17 +28,24 @@
   padding: 0;
 }
 
+html {
+  zoom: var(--sp-zoom, 1);
+  width: 100%;
+  height: 100%;
+}
+
 body {
   font-family: var(--sc-font, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif);
   background-color: var(--bg);
   color: var(--text);
   font-size: 13px;
   line-height: 1.4;
-  height: 100vh;
+  height: calc(100vh / var(--sp-zoom, 1));
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  max-width: 100vw;
+  width: 100%;
+  max-width: calc(100vw / var(--sp-zoom, 1));
 }
 
 /* ── Header Masthead ── */
@@ -165,6 +173,70 @@ body {
   background: #141122;
   border-color: #2f294a;
   color: #cbd5e1;
+}
+
+.zoom-controls {
+  display: inline-flex;
+  align-items: center;
+  background: #141122;
+  border: 1px solid #2f294a;
+  border-radius: var(--radius);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.zoom-btn,
+.zoom-level-btn {
+  background: transparent;
+  border: none;
+  color: #cbd5e1;
+  cursor: pointer;
+  font-family: var(--sc-font-mono, monospace);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color var(--sc-duration-fast, 140ms) ease, color var(--sc-duration-fast, 140ms) ease;
+}
+
+.zoom-btn {
+  width: 20px;
+  font-size: 12px;
+}
+
+.zoom-level-btn {
+  padding: 0 5px;
+  min-width: 38px;
+  border-left: 1px solid #2f294a;
+  border-right: 1px solid #2f294a;
+}
+
+.zoom-btn:hover:not(:disabled),
+.zoom-level-btn:hover:not(:disabled) {
+  background: #1a162d;
+  color: #ffffff;
+}
+
+.zoom-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+html[data-zoom-state='in'] .panel-view {
+  overflow-x: auto;
+}
+
+.graph-svg,
+.sidepanel-radar-svg,
+.shuriken-loader {
+  shape-rendering: geometricPrecision;
+}
+
+.header-wordmark {
+  image-rendering: auto;
 }
 
 .icon-btn {

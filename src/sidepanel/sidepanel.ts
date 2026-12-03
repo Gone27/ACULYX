@@ -76,6 +76,18 @@ import {
   EVIDENCE_DETAILS_HIDE_LABEL,
   type EvidenceDetailsViewModel,
 } from '../leads/sieve/evidence-details';
+import {
+  DEFAULT_SIDEPANEL_ZOOM,
+  MIN_SIDEPANEL_ZOOM,
+  MAX_SIDEPANEL_ZOOM,
+  SIDEPANEL_ZOOM_STORAGE_KEY,
+  clampSidepanelZoom,
+  computeWheelZoom,
+  computePinchZoom,
+  stepSidepanelZoom,
+  formatZoomPercent,
+  applyRootZoomStyles,
+} from '../shared/zoom';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const WIDTH = 600;
@@ -146,9 +158,152 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // Header controls
   const tierBadge = getEl<HTMLSpanElement>('tier-badge');
+  const zoomOutBtn = getEl<HTMLButtonElement>('zoom-out-btn');
+  const zoomResetBtn = getEl<HTMLButtonElement>('zoom-reset-btn');
+  const zoomInBtn = getEl<HTMLButtonElement>('zoom-in-btn');
   const refreshBtn = getEl<HTMLButtonElement>('refresh-btn');
   const optionsLink = getEl<HTMLAnchorElement>('options-link');
   const paletteOpenBtn = getEl<HTMLButtonElement>('palette-open-btn');
+
+  // ── Lossless Sidepanel Pinch & Mouse Zoom ─────────────────────
+  let currentZoom = DEFAULT_SIDEPANEL_ZOOM;
+  let zoomSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let activePinchStartDist: number | null = null;
+  let activePinchStartZoom = DEFAULT_SIDEPANEL_ZOOM;
+
+  function persistZoomSoon(zoomVal: number): void {
+    if (zoomSaveTimer !== null) {
+      clearTimeout(zoomSaveTimer);
+    }
+    zoomSaveTimer = setTimeout(() => {
+      zoomSaveTimer = null;
+      try {
+        chrome.storage?.local?.set({ [SIDEPANEL_ZOOM_STORAGE_KEY]: zoomVal }, () => {
+          void chrome.runtime?.lastError;
+        });
+      } catch {
+        // Safe fallback when storage API is restricted
+      }
+      try {
+        localStorage.setItem(SIDEPANEL_ZOOM_STORAGE_KEY, String(zoomVal));
+      } catch {
+        // Ignore storage errors
+      }
+    }, 150);
+  }
+
+  function applySidepanelZoom(nextZoom: number, persist = true): number {
+    const normalized = applyRootZoomStyles(document.documentElement, nextZoom);
+    currentZoom = normalized;
+
+    const pct = formatZoomPercent(normalized);
+    zoomResetBtn.textContent = pct;
+    zoomResetBtn.setAttribute('aria-label', `Reset zoom, current ${pct}`);
+    zoomOutBtn.disabled = normalized <= MIN_SIDEPANEL_ZOOM;
+    zoomInBtn.disabled = normalized >= MAX_SIDEPANEL_ZOOM;
+
+    if (normalized > DEFAULT_SIDEPANEL_ZOOM) {
+      document.documentElement.setAttribute('data-zoom-state', 'in');
+    } else if (normalized < DEFAULT_SIDEPANEL_ZOOM) {
+      document.documentElement.setAttribute('data-zoom-state', 'out');
+    } else {
+      document.documentElement.removeAttribute('data-zoom-state');
+    }
+
+    if (persist) {
+      persistZoomSoon(normalized);
+    }
+    return normalized;
+  }
+
+  function getTouchDistance(touches: TouchList): number | null {
+    if (touches.length !== 2) return null;
+    const t0 = touches[0];
+    const t1 = touches[1];
+    if (t0 === undefined || t1 === undefined) return null;
+    return Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+  }
+
+  applySidepanelZoom(DEFAULT_SIDEPANEL_ZOOM, false);
+
+  try {
+    const lsRaw = localStorage.getItem(SIDEPANEL_ZOOM_STORAGE_KEY);
+    if (lsRaw !== null && lsRaw.length > 0) {
+      const parsed = Number(lsRaw);
+      if (Number.isFinite(parsed)) {
+        applySidepanelZoom(clampSidepanelZoom(parsed), false);
+      }
+    }
+  } catch {
+    // Ignore localStorage failures
+  }
+
+  try {
+    chrome.storage?.local?.get(SIDEPANEL_ZOOM_STORAGE_KEY, (items) => {
+      if (chrome.runtime?.lastError) return;
+      const record = items as Record<string, unknown> | undefined;
+      const saved = record?.[SIDEPANEL_ZOOM_STORAGE_KEY];
+      if (typeof saved === 'number' && Number.isFinite(saved)) {
+        applySidepanelZoom(saved, false);
+      }
+    });
+  } catch {
+    // Ignore storage API unavailability
+  }
+
+  zoomOutBtn.addEventListener('click', () => {
+    applySidepanelZoom(stepSidepanelZoom(currentZoom, -1));
+  });
+
+  zoomInBtn.addEventListener('click', () => {
+    applySidepanelZoom(stepSidepanelZoom(currentZoom, 1));
+  });
+
+  zoomResetBtn.addEventListener('click', () => {
+    applySidepanelZoom(DEFAULT_SIDEPANEL_ZOOM);
+  });
+
+  window.addEventListener(
+    'wheel',
+    (e: WheelEvent) => {
+      if (!e.ctrlKey) return;
+      e.preventDefault();
+      applySidepanelZoom(computeWheelZoom(currentZoom, e.deltaY, e.deltaMode));
+    },
+    { passive: false },
+  );
+
+  window.addEventListener(
+    'touchstart',
+    (e: TouchEvent) => {
+      const dist = getTouchDistance(e.touches);
+      if (dist !== null) {
+        activePinchStartDist = dist;
+        activePinchStartZoom = currentZoom;
+      }
+    },
+    { passive: true },
+  );
+
+  window.addEventListener(
+    'touchmove',
+    (e: TouchEvent) => {
+      if (e.touches.length !== 2 || activePinchStartDist === null) return;
+      const dist = getTouchDistance(e.touches);
+      if (dist === null) return;
+      e.preventDefault();
+      applySidepanelZoom(computePinchZoom(activePinchStartZoom, activePinchStartDist, dist));
+    },
+    { passive: false },
+  );
+
+  const resetActivePinch = (e: TouchEvent) => {
+    if (e.touches.length < 2) {
+      activePinchStartDist = null;
+    }
+  };
+  window.addEventListener('touchend', resetActivePinch, { passive: true });
+  window.addEventListener('touchcancel', resetActivePinch, { passive: true });
 
   // Overview elements
   const overviewOriginVal = getEl<HTMLSpanElement>('overview-origin-val');
@@ -3933,6 +4088,24 @@ document.addEventListener('DOMContentLoaded', () => {
       e.preventDefault();
       openCommandPalette();
       return;
+    }
+
+    if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+      if (e.key === '=' || e.key === '+') {
+        e.preventDefault();
+        applySidepanelZoom(stepSidepanelZoom(currentZoom, 1));
+        return;
+      }
+      if (e.key === '-' || e.key === '_') {
+        e.preventDefault();
+        applySidepanelZoom(stepSidepanelZoom(currentZoom, -1));
+        return;
+      }
+      if (e.key === '0') {
+        e.preventDefault();
+        applySidepanelZoom(DEFAULT_SIDEPANEL_ZOOM);
+        return;
+      }
     }
 
     const activeEl = document.activeElement;
