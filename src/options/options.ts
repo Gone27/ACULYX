@@ -57,6 +57,9 @@ let hunterUserAgent: HTMLInputElement;
 let hunterMaxRps: HTMLInputElement;
 let hunterCustomHeaders: HTMLTextAreaElement;
 let credentialLivenessToggle: HTMLInputElement;
+let mediaDetectionEnabledToggle: HTMLInputElement;
+let btnClearMediaDismissals: HTMLButtonElement;
+let mediaDismissalsStatus: HTMLSpanElement;
 let currentMode: Settings['monitoringMode'] = 'per-site';
 let pendingNavSection: string | null = null;
 let pendingFocusId: string | null = null;
@@ -116,6 +119,9 @@ document.addEventListener('DOMContentLoaded', () => {
   hunterMaxRps               = getEl<HTMLInputElement>('hunter-max-rps');
   hunterCustomHeaders        = getEl<HTMLTextAreaElement>('hunter-custom-headers');
   credentialLivenessToggle   = getEl<HTMLInputElement>('credential-liveness-toggle');
+  mediaDetectionEnabledToggle = getEl<HTMLInputElement>('media-detection-enabled-toggle');
+  btnClearMediaDismissals    = getEl<HTMLButtonElement>('btn-clear-media-dismissals');
+  mediaDismissalsStatus      = getEl<HTMLSpanElement>('media-dismissals-status');
 
   wireNav();
   wireNavCards();
@@ -448,6 +454,7 @@ async function loadAndPopulate(): Promise<void> {
   deepModeToggle.checked = Boolean(settings.deepModeEnabled);
   hunterEnabledToggle.checked = Boolean(settings.hunterConfig?.enabled);
   credentialLivenessToggle.checked = Boolean(settings.credentialLivenessEnabled);
+  mediaDetectionEnabledToggle.checked = settings.mediaDetectionEnabled !== false;
   hunterUserAgent.value = settings.hunterConfig?.customUserAgent ?? '';
   hunterMaxRps.value = String(settings.hunterConfig?.maxRequestsPerSecond ?? 1);
   if (settings.hunterConfig?.customHeaders) {
@@ -645,6 +652,7 @@ function readFormValues(): Settings {
     scopeProfiles: [...workingScopeProfiles],
     activeScopeProfileId: workingActiveScopeProfileId,
     leadsEnabled: leadsEnabledToggle.checked,
+    mediaDetectionEnabled: mediaDetectionEnabledToggle.checked,
     deepModeEnabled: deepModeToggle.checked,
     credentialLivenessEnabled: credentialLivenessToggle.checked,
     hunterConfig: {
@@ -912,6 +920,7 @@ function getFormStateString(): string {
     activeScopeProfileId: current.activeScopeProfileId ?? null,
     scopeProfiles: current.scopeProfiles ?? [],
     leadsEnabled: current.leadsEnabled,
+    mediaDetectionEnabled: current.mediaDetectionEnabled !== false,
     deepModeEnabled: current.deepModeEnabled,
     credentialLivenessEnabled: Boolean(current.credentialLivenessEnabled),
     hunterConfig: current.hunterConfig,
@@ -962,6 +971,7 @@ function wireDirtyTracking(): void {
   deepModeToggle.addEventListener('change', updateDirtyState);
   hunterEnabledToggle.addEventListener('change', updateDirtyState);
   credentialLivenessToggle.addEventListener('change', updateDirtyState);
+  mediaDetectionEnabledToggle.addEventListener('change', updateDirtyState);
   hunterUserAgent.addEventListener('input', updateDirtyState);
   hunterMaxRps.addEventListener('input', updateDirtyState);
   hunterCustomHeaders.addEventListener('input', updateDirtyState);
@@ -1319,6 +1329,26 @@ function wireLeadsAndReconManagement(): void {
         setTimeout(() => {
           reconResetStatus.textContent = '';
           reconResetStatus.className = 'status-message';
+        }, 3000);
+      });
+  });
+
+  btnClearMediaDismissals.addEventListener('click', () => {
+    btnClearMediaDismissals.disabled = true;
+    void sendToBackground({ type: 'MEDIA_DISMISS_ACTION', action: 'clear_all' })
+      .then(() => {
+        mediaDismissalsStatus.textContent = 'Media dismissals cleared ✓';
+        mediaDismissalsStatus.className = 'status-message status-success';
+      })
+      .catch((err: unknown) => {
+        mediaDismissalsStatus.textContent = `Failed to clear: ${String(err)}`;
+        mediaDismissalsStatus.className = 'status-message status-error';
+      })
+      .finally(() => {
+        btnClearMediaDismissals.disabled = false;
+        setTimeout(() => {
+          mediaDismissalsStatus.textContent = '';
+          mediaDismissalsStatus.className = 'status-message';
         }, 3000);
       });
   });

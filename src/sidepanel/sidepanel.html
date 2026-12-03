@@ -251,6 +251,35 @@
             <p class="empty-desc">Inspect pages on active origins to accumulate leads.</p>
           </div>
           <div id="sp-leads-list" class="leads-card-list"></div>
+
+          <!-- Media & Documents Passive Inventory Subsection (F8 subtype: media-resource) -->
+          <section id="sp-media-section" class="media-exposure-section" aria-label="Media & Documents Exposure Inventory">
+            <div class="media-section-header">
+              <div class="media-section-title-group">
+                <h3 class="overview-card-title">Media &amp; Documents</h3>
+                <span class="subtab-count" id="media-count-badge">0</span>
+              </div>
+              <div class="media-section-controls">
+                <select id="media-filter-class" class="panel-select" aria-label="Filter media class">
+                  <option value="all">All Classes</option>
+                  <option value="pdf">PDF</option>
+                  <option value="office">Office</option>
+                  <option value="manifest">Manifests (HLS/DASH)</option>
+                  <option value="video">Video</option>
+                  <option value="audio">Audio</option>
+                  <option value="sidecar">Sidecars</option>
+                  <option value="archive">Archives</option>
+                  <option value="image">Images</option>
+                  <option value="unknown">Unknown</option>
+                </select>
+                <label class="check-label"><input type="checkbox" id="media-show-all-toggle"> All observed resources</label>
+                <label class="check-label"><input type="checkbox" id="media-show-dismissed-toggle"> Show dismissed</label>
+              </div>
+            </div>
+            <div id="sp-media-coverage-banner" class="media-coverage-banner" hidden></div>
+            <div id="sp-media-empty" class="empty-hint" hidden>No media or document references match current filters.</div>
+            <div id="sp-media-list" class="leads-card-list"></div>
+          </section>
         </div>
       </div>
     </div>

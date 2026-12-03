@@ -3,6 +3,7 @@ import { maskSecret, maskLocation, sha256Hex } from '../sieve/mask';
 import { redactAllSecrets } from '../../shared/reporting/report-builder';
 import { calculateLeadPriority } from '../ranking/ranking';
 import { sanitizeFacts, sanitizeVerdict } from '../verify/sanitize';
+import { sanitizeMediaObservation } from './media-store';
 import type { LeadVerdict } from '../types';
 
 const VALID_CRED_STATUSES = new Set<CredentialCheckStatus>([
@@ -254,6 +255,13 @@ export class LeadStore {
     const facts = sanitizeFacts(lead.facts);
     const verdict = sanitizeVerdict(lead.verdict);
     const credentialCheck = sanitizeCredentialCheck(lead.credentialCheck);
+    const subtype = typeof lead.subtype === 'string' && lead.subtype.length > 0
+      ? redactAllSecrets(lead.subtype.slice(0, 64))
+      : undefined;
+    const resourceClass = typeof lead.resourceClass === 'string' && lead.resourceClass.length > 0
+      ? redactAllSecrets(lead.resourceClass.slice(0, 64))
+      : undefined;
+    const mediaObservation = sanitizeMediaObservation(lead.mediaObservation, { includeIdentity: true });
 
     return {
       id,
@@ -286,6 +294,9 @@ export class LeadStore {
       ...(facts !== undefined ? { facts } : {}),
       ...(verdict !== undefined ? { verdict } : {}),
       ...(credentialCheck !== undefined ? { credentialCheck } : {}),
+      ...(subtype !== undefined ? { subtype } : {}),
+      ...(resourceClass !== undefined ? { resourceClass } : {}),
+      ...(mediaObservation !== undefined ? { mediaObservation } : {}),
     };
   }
 

@@ -4,6 +4,7 @@ import { maskSecret, maskLocation } from '../sieve/mask';
 import { redactAllSecrets } from '../../shared/reporting/report-builder';
 import { sanitizeFacts, sanitizeVerdict } from '../verify/sanitize';
 import { sanitizeCredentialCheck } from '../store/lead-store';
+import { sanitizeMediaObservation } from '../store/media-store';
 
 const VALID_FAMILIES = new Set<string>(['F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8']);
 const VALID_TIERS = new Set<string>(['observed', 'strong', 'weak', 'whisper']);
@@ -274,6 +275,14 @@ function sanitizeReportLead(lead: Lead): Lead {
   const verdict = sanitizeVerdict(lead.verdict);
   const facts = sanitizeFacts(lead.facts);
   const credentialCheck = sanitizeCredentialCheck(lead.credentialCheck);
+  const subtype = typeof lead.subtype === 'string' && lead.subtype.length > 0
+    ? sanitizeExportString(lead.subtype.slice(0, 64))
+    : undefined;
+  const resourceClass = typeof lead.resourceClass === 'string' && lead.resourceClass.length > 0
+    ? sanitizeExportString(lead.resourceClass.slice(0, 64))
+    : undefined;
+  // Privacy gate (§16.8/16.9): omit pseudonymous `identity` digest from external exports by default
+  const mediaObservation = sanitizeMediaObservation(lead.mediaObservation, { includeIdentity: false });
 
   return {
     id,
@@ -306,6 +315,9 @@ function sanitizeReportLead(lead: Lead): Lead {
     ...(verdict !== undefined ? { verdict } : {}),
     ...(facts !== undefined ? { facts } : {}),
     ...(credentialCheck !== undefined ? { credentialCheck } : {}),
+    ...(subtype !== undefined ? { subtype } : {}),
+    ...(resourceClass !== undefined ? { resourceClass } : {}),
+    ...(mediaObservation !== undefined ? { mediaObservation } : {}),
   };
 }
 
@@ -345,6 +357,19 @@ export function formatLeadsReportMarkdown(leads: Lead[]): string {
         lines.push(`  - Notice: This reports only what the provider accepted at the time of the check. It does not establish the credential's full permissions, exploitability, or authorization to use it.`);
       } else {
         lines.push(`- **Credential Liveness Check**: Not checked; no vendor API request was sent.`);
+      }
+    }
+    if (lead.mediaObservation !== undefined) {
+      const mo = lead.mediaObservation;
+      lines.push(`- **Media Resource Class**: \`${mo.resourceClass}\` (spec \`v${mo.mediaSpecVersion}\`) | **Observed via**: \`${mo.observedVia}\` (${mo.observationKind})`);
+      if (mo.mimeType !== undefined) {
+        lines.push(`- **Observed MIME**: \`${mo.mimeType}\`${mo.classificationConflict === true ? ' (CONFLICT with path suffix)' : ''}`);
+      }
+      if (mo.relationType !== undefined && mo.relatedSanitizedUrl !== undefined) {
+        lines.push(`- **Sidecar Correlation**: \`${mo.relationType}\` (${mo.relationStrength ?? 'unknown'}) -> \`${mo.relatedSanitizedUrl}\``);
+      }
+      if (mo.sensitiveQueryKeyPresent || mo.signedUrlFamily !== 'none') {
+        lines.push(`- **Token/Query Clues**: \`${mo.signedUrlFamily}\` (query values redacted; signature/authorization unverified)`);
       }
     }
     lines.push(`- **Observed Location**: \`${lead.evidence.location}\``);
@@ -444,6 +469,19 @@ export function formatLeadsReportSarif(leads: Lead[]): string {
             needs: lead.needs ?? [],
             doesNotProve: lead.doesNotProve ?? [],
             corroborationStatus: 'unconfirmed',
+            ...(lead.subtype !== undefined ? { subtype: lead.subtype } : {}),
+            ...(lead.resourceClass !== undefined ? { resourceClass: lead.resourceClass } : {}),
+            ...(lead.mediaObservation !== undefined
+              ? {
+                  mediaSpecVersion: lead.mediaObservation.mediaSpecVersion,
+                  observedVia: lead.mediaObservation.observedVia,
+                  observationKind: lead.mediaObservation.observationKind,
+                  sanitizedUrl: lead.mediaObservation.sanitizedUrl,
+                  classificationConflict: lead.mediaObservation.classificationConflict ?? false,
+                  relationType: lead.mediaObservation.relationType,
+                  relationStrength: lead.mediaObservation.relationStrength,
+                }
+              : {}),
             ...(lead.credentialCheck !== undefined ? { credentialCheck: lead.credentialCheck } : {}),
           },
         })),

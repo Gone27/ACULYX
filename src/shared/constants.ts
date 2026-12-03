@@ -105,6 +105,7 @@ export const DEFAULT_SETTINGS: SettingsV2 = {
   density: 'comfortable',
   reducedMotion: 'system',
   leadsEnabled: true,
+  mediaDetectionEnabled: true,
   deepModeEnabled: false,
   hunterConfig: {
     enabled: false,

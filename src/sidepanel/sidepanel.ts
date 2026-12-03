@@ -30,7 +30,13 @@ import type {
   SettingsV2,
   ApiEndpointState,
 } from '../shared/types';
-import type { Lead, ChainRule, ReconMemory } from '../leads/types';
+import type {
+  Lead,
+  ChainRule,
+  ReconMemory,
+  MediaCoverageSummary,
+  MediaDismissalRecord,
+} from '../leads/types';
 import { sendToBackground } from '../shared/messaging';
 import type {
   LeadStateUpdateMessage,
@@ -222,6 +228,14 @@ document.addEventListener('DOMContentLoaded', () => {
   const exportLeadsSarifBtn = getEl<HTMLButtonElement>('export-leads-sarif-btn');
   const spLeadsEmpty = getEl<HTMLDivElement>('sp-leads-empty');
   const spLeadsList = getEl<HTMLDivElement>('sp-leads-list');
+  const mediaSection = getEl<HTMLElement>('sp-media-section');
+  const mediaCountBadge = getEl<HTMLSpanElement>('media-count-badge');
+  const mediaFilterClass = getEl<HTMLSelectElement>('media-filter-class');
+  const mediaShowAllToggle = getEl<HTMLInputElement>('media-show-all-toggle');
+  const mediaShowDismissedToggle = getEl<HTMLInputElement>('media-show-dismissed-toggle');
+  const mediaCoverageBanner = getEl<HTMLDivElement>('sp-media-coverage-banner');
+  const mediaEmpty = getEl<HTMLDivElement>('sp-media-empty');
+  const mediaList = getEl<HTMLDivElement>('sp-media-list');
 
   // Chains elements
   const chainsActiveBadge = getEl<HTMLSpanElement>('chains-active-badge');
@@ -353,6 +367,9 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   let currentLeads: Lead[] = [];
+  let currentMediaLeads: Lead[] = [];
+  let currentMediaCoverage: MediaCoverageSummary | null = null;
+  let currentMediaDismissals: MediaDismissalRecord[] = [];
   let activeChains: Array<{ chain: ChainRule; matchedLeads: Lead[] }> = [];
   let currentRecon: ReconMemory = { hosts: [], params: [], endpoints: [], buckets: [] };
   let selectedLeadIndex = -1;
@@ -1107,16 +1124,23 @@ document.addEventListener('DOMContentLoaded', () => {
 
   function handleLeadStateUpdate(msg: LeadStateUpdateMessage): void {
     currentLeads = msg.leads ?? [];
+    currentMediaLeads = msg.mediaLeads ?? [];
+    currentMediaCoverage = msg.mediaCoverage ?? null;
+    currentMediaDismissals = msg.mediaDismissals ?? [];
     activeChains = msg.activeChains ?? [];
 
-    if (currentLeads.length > 0) {
-      tabLeadsBadge.textContent = currentLeads.length.toString();
+    const totalFindingCount = currentLeads.length + (currentMediaCoverage?.actionableCount ?? currentMediaLeads.length);
+    if (totalFindingCount > 0) {
+      tabLeadsBadge.textContent = totalFindingCount.toString();
       tabLeadsBadge.hidden = false;
+    } else {
+      tabLeadsBadge.hidden = true;
+    }
+    if (currentLeads.length > 0) {
       tabActivityBadge.textContent = currentLeads.length.toString();
       tabActivityBadge.hidden = false;
       timelineCountBadge.textContent = currentLeads.length.toString();
     } else {
-      tabLeadsBadge.hidden = true;
       tabActivityBadge.hidden = true;
       timelineCountBadge.textContent = '0';
     }
@@ -2051,6 +2075,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function renderLeadsList(): void {
+    renderMediaSection();
     const filtered = getFilteredLeads();
     const sig = leadsSignature(filtered);
 
@@ -2101,12 +2126,217 @@ document.addEventListener('DOMContentLoaded', () => {
     animateUnseenVisibleCards();
   }
 
+  function isMediaLeadDismissed(lead: Lead): boolean {
+    const obs = lead.mediaObservation;
+    if (obs === undefined || typeof obs.identity !== 'string' || obs.identity.length === 0) return false;
+    const now = Date.now();
+    return currentMediaDismissals.some(
+      (d) =>
+        d.identity === obs.identity &&
+        d.resourceClass === obs.resourceClass &&
+        d.topOrigin === lead.origin &&
+        d.expiresAt > now,
+    );
+  }
+
+  function getFilteredMediaLeads(excludeDismissedForExport = false): Lead[] {
+    const q = leadsSearchInput.value.toLowerCase().trim();
+    const cls = mediaFilterClass.value;
+    const scope = leadsFilterScope.value;
+    const showAllResources = mediaShowAllToggle.checked;
+    const showDismissed = !excludeDismissedForExport && mediaShowDismissedToggle.checked;
+
+    return currentMediaLeads.filter((lead) => {
+      const obs = lead.mediaObservation;
+      if (!obs) return false;
+      const dismissed = isMediaLeadDismissed(lead);
+      if (dismissed && !showDismissed) return false;
+
+      if (!showAllResources && obs.isBareImage === true && obs.hasSensitiveContextClue !== true && obs.relationType === undefined) {
+        return false;
+      }
+      if (cls !== 'all' && String(obs.resourceClass) !== cls) return false;
+      if (scope !== 'all' && lead.scopeStatus !== scope) return false;
+      if (q.length > 0) {
+        const hay = `${lead.title} ${obs.sanitizedUrl} ${obs.resourceClass} ${obs.observedVia} ${lead.tags.join(' ')}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }
+
+  function formatEvidenceStateLabel(state: string): string {
+    if (state === 'observed-in-page') return 'observed in page';
+    if (state === 'declared-reference') return 'declared reference';
+    if (state === 'browser-resource-entry') return 'browser resource entry observed';
+    if (state === 'response-metadata-observed') return 'response metadata observed';
+    if (state === 'relationship-inferred') return 'relationship inferred';
+    if (state === 'access-not-checked') return 'access not checked';
+    return state;
+  }
+
+  function renderMediaSection(): void {
+    const cov = currentMediaCoverage;
+    if (cov !== null && cov.enabled === false) {
+      mediaSection.hidden = true;
+      return;
+    }
+    mediaSection.hidden = false;
+
+    const visible = getFilteredMediaLeads(false);
+    mediaCountBadge.textContent = String(visible.length);
+
+    // Coverage / Overflow / V1 Blind-Spot disclosure banner
+    while (mediaCoverageBanner.firstChild) {
+      mediaCoverageBanner.removeChild(mediaCoverageBanner.firstChild);
+    }
+    if (cov !== null) {
+      const bareNote = cov.bareImageCount > 0 && !mediaShowAllToggle.checked
+        ? ` · ${cov.bareImageCount} bare image reference(s) hidden under actionable view (enable "All observed resources" to inspect)`
+        : '';
+      const overflowNote = cov.overflow.incomplete
+        ? ` · Overflow: dropped ${cov.overflow.droppedTotal} of ${cov.overflow.rawObserved} raw candidates by deterministic quota (retained ${cov.overflow.retainedTotal})`
+        : ` · Retained ${cov.overflow.retainedTotal} (raw ${cov.overflow.rawObserved}) · doc gen ${cov.documentGeneration}, route gen ${cov.routeGeneration}`;
+      const unsupportedNote = cov.unsupportedSources.length > 0
+        ? ` · Unsupported in V1: ${cov.unsupportedSources.join('; ')}`
+        : '';
+      mediaCoverageBanner.textContent = `Inventory v${cov.mediaSpecVersion}${overflowNote}${bareNote}${unsupportedNote}`;
+      mediaCoverageBanner.hidden = false;
+    } else {
+      mediaCoverageBanner.hidden = true;
+    }
+
+    while (mediaList.firstChild) {
+      mediaList.removeChild(mediaList.firstChild);
+    }
+
+    if (visible.length === 0) {
+      mediaEmpty.hidden = false;
+      return;
+    }
+    mediaEmpty.hidden = true;
+
+    for (const lead of visible) {
+      const obs = lead.mediaObservation;
+      if (!obs) continue;
+      const dismissed = isMediaLeadDismissed(lead);
+
+      const card = document.createElement('div');
+      card.className = `lead-card lead-card-${lead.potential}`;
+      if (dismissed) card.style.opacity = '0.68';
+
+      const header = document.createElement('div');
+      header.className = 'lead-card-header';
+
+      const badges = document.createElement('div');
+      badges.className = 'lead-badges-left';
+
+      const clsBadge = document.createElement('span');
+      clsBadge.className = 'lead-family-icon';
+      clsBadge.textContent = String(obs.resourceClass).toUpperCase();
+      badges.appendChild(clsBadge);
+
+      const viaBadge = document.createElement('span');
+      viaBadge.className = 'lead-tier-badge tier-observed';
+      viaBadge.textContent = obs.observedVia;
+      badges.appendChild(viaBadge);
+
+      const scopeBadge = document.createElement('span');
+      scopeBadge.className = `lead-scope-badge scope-${lead.scopeStatus}`;
+      scopeBadge.textContent = lead.scopeStatus;
+      badges.appendChild(scopeBadge);
+
+      header.appendChild(badges);
+
+      const statusBadge = document.createElement('span');
+      statusBadge.className = `lead-verdict-badge verdict-${lead.verdict?.status ?? 'informational'}`;
+      statusBadge.textContent = lead.verdict?.status === 'uncertain' ? '? Uncertain' : 'Info only';
+      header.appendChild(statusBadge);
+      card.appendChild(header);
+
+      const title = document.createElement('h4');
+      title.className = 'lead-title';
+      title.textContent = lead.title;
+      card.appendChild(title);
+
+      const urlBox = document.createElement('pre');
+      urlBox.className = 'lead-evidence-preview';
+      urlBox.textContent = obs.sanitizedUrl;
+      card.appendChild(urlBox);
+
+      const provRow = document.createElement('div');
+      provRow.className = 'media-provenance-row';
+      for (const st of obs.evidenceStates) {
+        const chip = document.createElement('span');
+        chip.className = 'media-chip';
+        chip.textContent = formatEvidenceStateLabel(st);
+        provRow.appendChild(chip);
+      }
+      const hasConflict = obs.classificationConflict === true;
+      const mimeChip = document.createElement('span');
+      mimeChip.className = `media-chip${hasConflict ? ' media-chip-conflict' : ''}`;
+      mimeChip.textContent = typeof obs.mimeType === 'string' && obs.mimeType.length > 0
+        ? `MIME: ${obs.mimeType}${hasConflict ? ' (CONFLICT)' : ''}`
+        : 'MIME: unknown';
+      provRow.appendChild(mimeChip);
+      if (typeof obs.initiatorType === 'string' && obs.initiatorType.length > 0) {
+        const initChip = document.createElement('span');
+        initChip.className = 'media-chip';
+        initChip.textContent = `initiator: ${obs.initiatorType}`;
+        provRow.appendChild(initChip);
+      }
+      card.appendChild(provRow);
+
+      if (obs.relationType !== undefined && typeof obs.relatedSanitizedUrl === 'string' && obs.relatedSanitizedUrl.length > 0) {
+        const relLine = document.createElement('div');
+        relLine.className = 'lead-detail-line';
+        relLine.textContent = `Sidecar relation: ${obs.relationType} (${obs.relationStrength ?? 'unknown'}) -> ${obs.relatedSanitizedUrl}`;
+        card.appendChild(relLine);
+      }
+
+      const noteLine = document.createElement('div');
+      noteLine.className = 'lead-detail-line';
+      noteLine.textContent = obs.sensitiveQueryKeyPresent
+        ? 'This URL may contain an access token (redacted); copying or sharing raw tokenized URLs is disabled in V1. Confirm intended audience and access policy.'
+        : 'Reference observed passively. ACULYX has not determined whether it is confidential or improperly exposed; confirm intended audience and access policy.';
+      card.appendChild(noteLine);
+
+      const actions = document.createElement('div');
+      actions.className = 'lead-actions-row';
+      if (typeof obs.identity === 'string' && obs.identity.length > 0) {
+        const dismissIdentity = obs.identity;
+        const dismissBtn = document.createElement('button');
+        dismissBtn.className = 'lead-btn';
+        dismissBtn.textContent = dismissed ? 'Restore' : 'Dismiss (7d)';
+        dismissBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          void sendToBackground({
+            type: 'MEDIA_DISMISS_ACTION',
+            action: dismissed ? 'restore' : 'dismiss',
+            tabId: activeTabId ?? undefined,
+            topOrigin: lead.origin,
+            resourceClass: String(obs.resourceClass),
+            identity: dismissIdentity,
+            sanitizedUrl: obs.sanitizedUrl,
+          });
+        });
+        actions.appendChild(dismissBtn);
+      }
+      card.appendChild(actions);
+
+      mediaList.appendChild(card);
+    }
+  }
+
   leadsSearchInput.addEventListener('input', renderLeadsList);
   leadsFilterFamily.addEventListener('change', renderLeadsList);
   leadsFilterTier.addEventListener('change', renderLeadsList);
   leadsFilterScope.addEventListener('change', renderLeadsList);
   leadsFilterNewOnly.addEventListener('change', renderLeadsList);
   leadsFilterChainOnly.addEventListener('change', renderLeadsList);
+  mediaFilterClass.addEventListener('change', renderMediaSection);
+  mediaShowAllToggle.addEventListener('change', renderMediaSection);
+  mediaShowDismissedToggle.addEventListener('change', renderMediaSection);
 
   function renderLeadCard(lead: Lead, index: number): HTMLElement {
     const card = document.createElement('div');
@@ -2830,20 +3060,20 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // ── Leads Exports ────────────────────────────────────────────
   exportLeadsMdBtn.addEventListener('click', () => {
-    const filtered = getFilteredLeads();
-    const md = formatLeadsReportMarkdown(filtered);
+    const combined = [...getFilteredLeads(), ...getFilteredMediaLeads(true)];
+    const md = formatLeadsReportMarkdown(combined);
     downloadBlob(md, `aculyx-leads-${Date.now()}.md`, 'text/markdown');
   });
 
   exportLeadsJsonBtn.addEventListener('click', () => {
-    const filtered = getFilteredLeads();
-    const json = formatLeadsReportJson(filtered);
+    const combined = [...getFilteredLeads(), ...getFilteredMediaLeads(true)];
+    const json = formatLeadsReportJson(combined);
     downloadBlob(json, `aculyx-leads-${Date.now()}.json`, 'application/json');
   });
 
   exportLeadsSarifBtn.addEventListener('click', () => {
-    const filtered = getFilteredLeads();
-    const sarif = formatLeadsReportSarif(filtered);
+    const combined = [...getFilteredLeads(), ...getFilteredMediaLeads(true)];
+    const sarif = formatLeadsReportSarif(combined);
     downloadBlob(sarif, `aculyx-leads-${Date.now()}.sarif`, 'application/sarif+json');
   });
 

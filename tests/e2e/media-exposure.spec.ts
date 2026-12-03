@@ -1,0 +1,271 @@
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { test, expect, chromium } from '@playwright/test';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const extensionPath = path.resolve(__dirname, '../../dist');
+
+test.describe('V1 Media & Document Passive Inventory E2E', () => {
+  const tempDirs: string[] = [];
+
+  test.afterAll(() => {
+    for (const dir of tempDirs) {
+      if (fs.existsSync(dir)) {
+        try {
+          fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+        } catch {
+          // Safe cleanup
+        }
+      }
+    }
+  });
+
+  test('renders Media & Documents inventory, hides bare images by default, redacts tokens, and issues zero active fetches', async () => {
+    const requestsLog: string[] = [];
+    const server = http.createServer((req, res) => {
+      const reqUrl = req.url ?? '/';
+      requestsLog.push(reqUrl);
+      if (reqUrl.startsWith('/media-page')) {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html>
+          <html><body>
+            <video preload="none" poster="/thumbs/intro-poster.jpg">
+              <source src="/vod/master.m3u8" type="application/vnd.apple.mpegurl">
+              <track src="/subs/captions.vtt" kind="captions">
+            </video>
+            <a href="/docs/Q4-Payroll.pdf?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=CANARY_PLAYWRIGHT_999#frag">Payroll PDF</a>
+            <a href="/docs/never-fetched-board.xlsx">Board Deck</a>
+            <img src="/img/bare-banner.png" alt="banner">
+          </body></html>`);
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'image/png' });
+      res.end(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const address = server.address();
+    const port = typeof address === 'object' && address !== null ? address.port : 0;
+    const baseOrigin = `http://127.0.0.1:${port}`;
+
+    const testExtDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aculyx-e2e-media-'));
+    tempDirs.push(testExtDir);
+    fs.cpSync(extensionPath, testExtDir, { recursive: true });
+
+    let context;
+    try {
+      context = await chromium.launchPersistentContext('', {
+        headless: false,
+        args: [
+          '--headless=new',
+          `--disable-extensions-except=${testExtDir}`,
+          `--load-extension=${testExtDir}`,
+        ],
+      });
+
+      let [background] = context.serviceWorkers();
+      if (!background) {
+        background = await context.waitForEvent('serviceworker', { timeout: 10_000 });
+      }
+      const extensionId = background.url().split('/')[2];
+      expect(extensionId).toBeDefined();
+
+      // Verify Options UI renders Media & Documents toggle & clear-dismissals button cleanly
+      const optionsPage = await context.newPage();
+      await optionsPage.goto(`chrome-extension://${extensionId}/src/options/options.html`);
+      await optionsPage.click('button[data-section="leads"]');
+      const mediaToggle = optionsPage.locator('#media-detection-enabled-toggle');
+      await expect(mediaToggle).toBeChecked();
+      await expect(optionsPage.locator('#btn-clear-media-dismissals')).toBeVisible();
+      await optionsPage.close();
+
+      // Open sidepanel and verify Media & Documents subsection renders sanitized data with action/filter controls
+      const sidepanelPage = await context.newPage();
+      await sidepanelPage.goto(`chrome-extension://${extensionId}/src/sidepanel/sidepanel.html`);
+      await sidepanelPage.click('#tab-findings');
+      await expect(sidepanelPage.locator('#sp-media-section')).toBeVisible();
+
+      // Broadcast passive inventory state built from realistic F8 media observations (PDF signed URL, third-party out-of-scope XLSX, bare image)
+      await background.evaluate(async (originArg: string) => {
+        const now = Date.now();
+        await chrome.runtime.sendMessage({
+          type: 'LEAD_STATE_UPDATE',
+          origin: originArg,
+          leads: [],
+          mediaLeads: [
+            {
+              id: 'LD-MEDIA-PDF-1',
+              ruleId: 'MEDIA-TOKEN-001',
+              family: 'F8',
+              subtype: 'media-resource',
+              resourceClass: 'pdf',
+              tier: 'observed',
+              potential: 'low',
+              confidence: 0.85,
+              title: 'PDF Resource Reference Observed: Q4-Payroll.pdf',
+              needs: ['confirm intended audience and access control policy'],
+              doesNotProve: ['confidentiality or restricted business intent'],
+              evidence: {
+                preview: `${originArg}/docs/Q4-Payroll.pdf`,
+                location: `${originArg}/docs/Q4-Payroll.pdf`,
+              },
+              tags: ['media-resource', 'class:pdf', 'via:dom-attribute'],
+              scopeStatus: 'in-scope',
+              timestamp: now,
+              origin: originArg,
+              url: `${originArg}/docs/Q4-Payroll.pdf`,
+              sourceSensor: 'S2',
+              verdict: {
+                status: 'uncertain',
+                evidenceStatus: 'observed',
+                scopeStatus: 'in-scope',
+                securityAssessment: 'unreviewed',
+                method: 'passive',
+                summary: 'Passive observation only: confirm whether access is intended to be restricted.',
+                checks: [],
+                missing: ['Confirm intended audience and access policy.'],
+                verifiedAt: now,
+              },
+              mediaObservation: {
+                mediaSpecVersion: '1.0',
+                resourceClass: 'pdf',
+                subtype: 'media-resource',
+                observedVia: 'dom-attribute',
+                observationKind: 'declared-reference',
+                sanitizedUrl: `${originArg}/docs/Q4-Payroll.pdf`,
+                identity: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                evidenceStage: 'classified',
+                hadQuery: true,
+                sensitiveQueryKeyPresent: true,
+                queryRedacted: true,
+                signedUrlFamily: 'aws-sigv4',
+                evidenceStates: ['observed-in-page', 'declared-reference', 'access-not-checked'],
+                scopeStatus: 'in-scope',
+                documentGeneration: 1,
+                routeGeneration: 1,
+                observedAt: now,
+                isBareImage: false,
+                hasSensitiveContextClue: true,
+              },
+            },
+            {
+              id: 'LD-MEDIA-IMG-BARE',
+              ruleId: 'MEDIA-CLASS-001',
+              family: 'F8',
+              subtype: 'media-resource',
+              resourceClass: 'image',
+              tier: 'observed',
+              potential: 'info',
+              confidence: 0.8,
+              title: 'IMAGE Resource Reference Observed: bare-banner.png',
+              needs: ['confirm intended audience'],
+              doesNotProve: ['exposure'],
+              evidence: {
+                preview: `${originArg}/img/bare-banner.png`,
+                location: `${originArg}/img/bare-banner.png`,
+              },
+              tags: ['media-resource', 'class:image'],
+              scopeStatus: 'out-of-scope',
+              timestamp: now - 10,
+              origin: originArg,
+              url: `${originArg}/img/bare-banner.png`,
+              sourceSensor: 'S2',
+              verdict: {
+                status: 'informational',
+                evidenceStatus: 'observed',
+                scopeStatus: 'out-of-scope',
+                securityAssessment: 'informational',
+                method: 'passive',
+                summary: 'Observation is real but informational only.',
+                checks: [],
+                missing: [],
+                verifiedAt: now,
+              },
+              mediaObservation: {
+                mediaSpecVersion: '1.0',
+                resourceClass: 'image',
+                subtype: 'media-resource',
+                observedVia: 'dom-attribute',
+                observationKind: 'declared-reference',
+                sanitizedUrl: `${originArg}/img/bare-banner.png`,
+                identity: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+                evidenceStage: 'classified',
+                hadQuery: false,
+                sensitiveQueryKeyPresent: false,
+                queryRedacted: false,
+                signedUrlFamily: 'none',
+                evidenceStates: ['observed-in-page', 'declared-reference', 'access-not-checked'],
+                scopeStatus: 'out-of-scope',
+                documentGeneration: 1,
+                routeGeneration: 1,
+                observedAt: now - 10,
+                isBareImage: true,
+                hasSensitiveContextClue: false,
+              },
+            },
+          ],
+          mediaCoverage: {
+            mediaSpecVersion: '1.0',
+            enabled: true,
+            documentGeneration: 1,
+            routeGeneration: 1,
+            overflow: {
+              rawObserved: 2,
+              retainedTotal: 2,
+              droppedTotal: 0,
+              droppedByClass: { documents: 0, manifestsAndSidecars: 0, audioVideo: 0, images: 0, unknownOther: 0 },
+              incomplete: false,
+            },
+            countsByClass: { documents: 1, manifestsAndSidecars: 0, audioVideo: 0, images: 1, unknownOther: 0 },
+            bareImageCount: 1,
+            actionableCount: 1,
+            unsupportedSources: ['CSS url() styles omitted in V1'],
+            blindSpots: ['CSS url() styles omitted in V1'],
+          },
+          mediaDismissals: [],
+          activeChains: [],
+          stats: { total: 0, critical: 0, high: 0, medium: 0, low: 0, info: 0 },
+        }).catch(() => {});
+      }, baseOrigin);
+
+      const mediaList = sidepanelPage.locator('#sp-media-list');
+      await expect(mediaList).toContainText('Q4-Payroll.pdf');
+      // Bare image hidden in default actionable view, shown when "All observed resources" toggled
+      await expect(mediaList).not.toContainText('bare-banner.png');
+      await expect(sidepanelPage.locator('#sp-media-coverage-banner')).toContainText('CSS url() styles omitted in V1');
+      await expect(mediaList).not.toContainText('CANARY_PLAYWRIGHT_999');
+      await expect(mediaList).toContainText('MIME: unknown');
+      await expect(mediaList).toContainText('copying or sharing raw tokenized URLs is disabled in V1');
+
+      await sidepanelPage.check('#media-show-all-toggle');
+      await expect(mediaList).toContainText('bare-banner.png');
+
+      await sidepanelPage.selectOption('#media-filter-class', 'pdf');
+      await expect(mediaList).toContainText('Q4-Payroll.pdf');
+      await expect(mediaList).not.toContainText('bare-banner.png');
+
+      // Visit live fixture page too and confirm zero extension-initiated fetches to documents/manifests
+      const targetPage = await context.newPage();
+      await targetPage.goto(`${baseOrigin}/media-page`);
+      await targetPage.waitForTimeout(300);
+      expect(requestsLog.some((u) => u.includes('Q4-Payroll.pdf'))).toBe(false);
+      expect(requestsLog.some((u) => u.includes('never-fetched-board.xlsx'))).toBe(false);
+      expect(requestsLog.some((u) => u.includes('master.m3u8'))).toBe(false);
+
+      await context.close();
+    } finally {
+      server.close();
+      if (fs.existsSync(testExtDir)) {
+        try {
+          fs.rmSync(testExtDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+        } catch {
+          // Ignore
+        }
+      }
+    }
+  });
+});

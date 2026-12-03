@@ -18,6 +18,8 @@
 
 import { normalizeHeaders, headersDiffer, sanitizeUrlForStorage, redactUrlPath, redactHeaderValue } from '../rules/utils';
 import type { Hop, ApiHop } from '../shared/types';
+import type { MediaResponseMetadataHint } from '../leads/media-contracts';
+import { extractMediaResponseHint } from '../leads/detectors/media-correlation';
 import { getTabGeneration } from './generations';
 
 // ---------------------------------------------------------------------------
@@ -203,6 +205,7 @@ export function registerCaptureListeners(
   onHopComplete: (tabId: number, hop: Hop, isIncognito: boolean | undefined) => void,
   onApiHopComplete?: (apiHop: ApiHop, isIncognito: boolean | undefined) => void,
   onThirdPartyBlocked?: (tabId: number, url: string) => void,
+  onMediaResponseMetadata?: (tabId: number, hint: MediaResponseMetadataHint) => void,
 ): void {
   const filter: chrome.webRequest.RequestFilter = { urls: ['<all_urls>'] };
   const extraInfoSpec: string[] = ['responseHeaders', 'extraHeaders'];
@@ -311,6 +314,30 @@ export function registerCaptureListeners(
   addListenerSafe(
     chrome.webRequest.onResponseStarted,
     (details: chrome.webRequest.WebResponseCacheDetails): void => {
+      if (
+        onMediaResponseMetadata !== undefined &&
+        details.tabId >= 0 &&
+        isCaptureActiveForUrl(details.url) &&
+        (
+          details.type === 'main_frame' ||
+          details.type === 'sub_frame' ||
+          details.type === 'image' ||
+          details.type === 'media' ||
+          details.type === 'object' ||
+          details.type === 'other' ||
+          details.type === 'xmlhttprequest'
+        )
+      ) {
+        try {
+          const mediaHeaders = normalizeHeaders(details.responseHeaders ?? []);
+          const cleanMediaUrl = sanitizeUrlForStorage(details.url);
+          const hint = extractMediaResponseHint(cleanMediaUrl, details.statusCode, mediaHeaders);
+          onMediaResponseMetadata(details.tabId, hint);
+        } catch {
+          // Ignore malformed metadata extraction safely
+        }
+      }
+
       // Route XHR/Fetch responses to the API callback, if registered.
       if (details.type === 'xmlhttprequest' && details.tabId >= 0) {
         const reqMeta = inFlightRequests.get(details.requestId);

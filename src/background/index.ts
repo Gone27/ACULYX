@@ -30,7 +30,11 @@ import {
   handleHunterProbe,
   handleVerifyLead,
   resolveScopeStatus,
+  recordMediaResponseHint,
+  clearMediaResponseHintsForTab,
+  clearAllMediaResponseHints,
 } from './leads-handler';
+import { globalMediaStore } from '../leads/store/media-store';
 import {
   handlePlanCredentialCheck,
   handleConfirmCredentialCheck,
@@ -965,6 +969,10 @@ chrome.webNavigation.onBeforeNavigate.addListener(
     incrementTabGeneration(tabId);
     tabActionQueue.clearTab(tabId);
     globalLeadStore.clearTabAssociations(tabId);
+  globalMediaStore.clearTab(tabId);
+  clearMediaResponseHintsForTab(tabId);
+    globalMediaStore.clearTab(tabId);
+    clearMediaResponseHintsForTab(tabId);
 
     broadcastCoalescer.clear(tabId);
     writeBatcher.clear(tabId);
@@ -1164,6 +1172,8 @@ chrome.tabs.onRemoved.addListener((tabId: number): void => {
   tabGenerations.delete(tabId);
   tabActionQueue.clearTab(tabId);
   globalLeadStore.clearTabAssociations(tabId);
+  globalMediaStore.clearTab(tabId);
+  clearMediaResponseHintsForTab(tabId);
   const tabOrigin = tabStates.get(tabId)?.origin;
   tabStates.delete(tabId);
   pendingServiceWorkerReports.delete(tabId);
@@ -1330,6 +1340,9 @@ export async function executeResetAllData(): Promise<void> {
 
   // Clear Lead Radar in-memory caches and persistent session/local stores
   globalLeadStore.clearAll();
+  globalMediaStore.clearAll();
+  await globalMediaStore.clearAllDismissals();
+  clearAllMediaResponseHints();
   await clearReconMemory();
   clearHunterLedger();
   await TriageStore.clearAll();
@@ -2011,9 +2024,12 @@ chrome.runtime.onMessage.addListener(
       }
 
       // Internal sender (popup, devtools, sidepanel, options)
-      const leadState = getLeadsState(message.tabId, message.origin);
-      sendResponse(leadState);
-      return false;
+      void (async () => {
+        await globalMediaStore.ensureDismissalsLoaded();
+        const leadState = getLeadsState(message.tabId, message.origin, currentSettings);
+        sendResponse(leadState);
+      })();
+      return true;
     }
 
     if (message.type === 'LEAD_ACTION') {
@@ -2022,10 +2038,58 @@ chrome.runtime.onMessage.addListener(
         return false;
       }
       const success = handleLeadAction(message.leadId, message.action, message.triageState, message.pinned);
-      const updated = getLeadsState(undefined, message.origin);
+      const updated = getLeadsState(undefined, message.origin, currentSettings);
       portRegistry.broadcastAll(updated);
       sendResponse({ type: 'LEAD_ACTION_RESPONSE', success, leadId: message.leadId });
       return false;
+    }
+
+    if (message.type === 'MEDIA_DISMISS_ACTION') {
+      if (!isExtensionInternalSender(_sender) || _sender.tab !== undefined) {
+        sendResponse({ type: 'MEDIA_DISMISS_ACTION_RESPONSE', success: false, error: 'Unauthorized sender' });
+        return false;
+      }
+      void (async () => {
+        try {
+          if (message.action === 'clear_all') {
+            await globalMediaStore.clearAllDismissals();
+          } else if (
+            message.action === 'dismiss' &&
+            typeof message.topOrigin === 'string' &&
+            message.topOrigin.length > 0 &&
+            typeof message.resourceClass === 'string' &&
+            message.resourceClass.length > 0 &&
+            typeof message.identity === 'string' &&
+            message.identity.length > 0 &&
+            typeof message.sanitizedUrl === 'string' &&
+            message.sanitizedUrl.length > 0
+          ) {
+            await globalMediaStore.dismissMedia({
+              topOrigin: message.topOrigin,
+              resourceClass: message.resourceClass,
+              identity: message.identity,
+              sanitizedUrl: message.sanitizedUrl,
+              tabId: message.tabId,
+            });
+          } else if (
+            message.action === 'restore' &&
+            typeof message.topOrigin === 'string' &&
+            message.topOrigin.length > 0 &&
+            typeof message.resourceClass === 'string' &&
+            message.resourceClass.length > 0 &&
+            typeof message.identity === 'string' &&
+            message.identity.length > 0
+          ) {
+            await globalMediaStore.restoreMedia(message.topOrigin, message.resourceClass, message.identity);
+          }
+          const updated = getLeadsState(message.tabId, message.topOrigin, currentSettings);
+          portRegistry.broadcastAll(updated);
+          sendResponse({ type: 'MEDIA_DISMISS_ACTION_RESPONSE', success: true });
+        } catch (err) {
+          sendResponse({ type: 'MEDIA_DISMISS_ACTION_RESPONSE', success: false, error: String(err) });
+        }
+      })();
+      return true;
     }
 
     if (message.type === 'TRIGGER_LEADS_SCAN') {
@@ -2291,6 +2355,9 @@ registerCaptureListeners(
   },
   (tabId: number, url: string): void => {
     recordThirdPartyBlocked(tabId, url);
+  },
+  (tabId: number, hint): void => {
+    recordMediaResponseHint(tabId, hint);
   },
 );
 

@@ -2894,3 +2894,63 @@ html.reduced-motion *,
 .settings-open-options-link:hover {
   color: var(--sc-magenta, #D56BFF);
 }
+
+/* ── Media & Documents Passive Inventory (F8) ── */
+.media-exposure-section {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.media-section-header {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.media-section-title-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.media-section-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.media-coverage-banner {
+  font-size: 11px;
+  color: var(--text-muted);
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 6px 8px;
+  line-height: 1.4;
+}
+
+.media-provenance-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.media-chip {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+}
+
+.media-chip-conflict {
+  border-color: var(--sc-medium, #f39c12);
+  color: var(--sc-medium, #f39c12);
+}

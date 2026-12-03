@@ -1,3 +1,19 @@
+import type {
+  MediaObservationMetadata,
+  MediaCoverageSummary,
+  MediaDismissalRecord,
+  MediaOverflowSummary,
+  DomResourceCollectionPayload,
+} from './media-contracts';
+
+export type {
+  MediaObservationMetadata,
+  MediaCoverageSummary,
+  MediaDismissalRecord,
+  MediaOverflowSummary,
+  DomResourceCollectionPayload,
+};
+
 export type EvidenceTier = 'observed' | 'strong' | 'weak' | 'whisper';
 
 export type LeadPotential = 'critical' | 'high' | 'medium' | 'low' | 'info';
@@ -99,6 +115,12 @@ export interface Lead {
   facts?: LeadFacts | undefined;
   verdict?: LeadVerdict | undefined;
   credentialCheck?: CredentialCheckResult | undefined;
+  /** Additive F8 media/document subtype ('media-resource' in V1); unknown values are preserved untouched. */
+  subtype?: string | undefined;
+  /** Additive resource classification for media/document candidates; unknown values are preserved untouched. */
+  resourceClass?: string | undefined;
+  /** Bounded sanitized ResourceObservationV1 evidence metadata. */
+  mediaObservation?: MediaObservationMetadata | undefined;
 }
 
 export type CredentialCheckStatus =

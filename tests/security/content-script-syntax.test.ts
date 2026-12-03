@@ -11,16 +11,36 @@ import {
   ALLOWED_SINKS,
   ALLOWED_SOURCE_CATEGORIES,
   ALLOWED_EVENT_TYPES,
+  MEDIA_DATA_ATTR_TOKENS_S2,
+  MEDIA_ALLOWED_LINK_RELS_S2,
+  MEDIA_ALLOWED_LINK_AS_S2,
+  MEDIA_ALLOWED_META_NAMES_S2,
+  MEDIA_REPRESENTATION_FLAGS_S2,
+  MEDIA_HOSTED_DOC_HOSTS_S2,
 } from '../../src/content/dom-collector';
+import {
+  MEDIA_DATA_ATTR_TOKENS,
+  MEDIA_ALLOWED_LINK_RELS,
+  MEDIA_ALLOWED_LINK_AS,
+  MEDIA_ALLOWED_META_NAMES,
+  MEDIA_REPRESENTATION_FLAGS,
+  MEDIA_HOSTED_DOC_HOSTS,
+} from '../../src/leads/media-contracts';
 
 const PROJECT_ROOT = path.resolve(__dirname, '../..');
 const REQUIRE_ARTIFACTS = process.env['TEST_ARTIFACTS'] === '1';
 
 describe('P0 Content Script Standalone Packaging & Classic Syntax', () => {
-  it('keeps dom-collector S3 allowed sets strictly synchronized with messaging definitions', () => {
+  it('keeps dom-collector S3 and S2 allowed sets strictly synchronized with messaging & media-contracts definitions', () => {
     expect(Array.from(ALLOWED_SINKS).sort()).toEqual(Array.from(S3_ALLOWED_SINKS).sort());
     expect(Array.from(ALLOWED_SOURCE_CATEGORIES).sort()).toEqual(Array.from(S3_ALLOWED_SOURCE_CATEGORIES).sort());
     expect(Array.from(ALLOWED_EVENT_TYPES).sort()).toEqual(Array.from(S3_ALLOWED_EVENT_TYPES).sort());
+    expect(Array.from(MEDIA_DATA_ATTR_TOKENS_S2).sort()).toEqual(Array.from(MEDIA_DATA_ATTR_TOKENS).sort());
+    expect(Array.from(MEDIA_ALLOWED_LINK_RELS_S2).sort()).toEqual(Array.from(MEDIA_ALLOWED_LINK_RELS).sort());
+    expect(Array.from(MEDIA_ALLOWED_LINK_AS_S2).sort()).toEqual(Array.from(MEDIA_ALLOWED_LINK_AS).sort());
+    expect(Array.from(MEDIA_ALLOWED_META_NAMES_S2).sort()).toEqual(Array.from(MEDIA_ALLOWED_META_NAMES).sort());
+    expect(Array.from(MEDIA_REPRESENTATION_FLAGS_S2).sort()).toEqual(Array.from(MEDIA_REPRESENTATION_FLAGS).sort());
+    expect(Array.from(MEDIA_HOSTED_DOC_HOSTS_S2).sort()).toEqual(Array.from(MEDIA_HOSTED_DOC_HOSTS).sort());
   });
 
   const artifactPaths = [

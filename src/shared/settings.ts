@@ -312,6 +312,9 @@ export function migrateSettings(raw: unknown): SettingsV2 {
     density,
     reducedMotion,
     leadsEnabled,
+    mediaDetectionEnabled: typeof obj.mediaDetectionEnabled === 'boolean'
+      ? obj.mediaDetectionEnabled
+      : (DEFAULT_SETTINGS.mediaDetectionEnabled ?? true),
     deepModeEnabled,
     hunterConfig,
     credentialLivenessEnabled: typeof obj.credentialLivenessEnabled === 'boolean'

@@ -112,6 +112,8 @@ export interface DomLeadsCollectedMessage {
   url: string;
   origin: string;
   generation?: number;
+  documentGeneration?: number;
+  routeGeneration?: number;
   data: {
     forms: Array<{
       action: string;
@@ -136,6 +138,7 @@ export interface DomLeadsCollectedMessage {
       localStorage: string[];
       sessionStorage: string[];
     };
+    mediaObservations?: import('../leads/media-contracts').DomResourceCollectionPayload | undefined;
   };
 }
 
@@ -197,6 +200,9 @@ export interface LeadStateUpdateMessage {
   tabId?: number | undefined;
   origin: string;
   leads: import('../leads/types').Lead[];
+  mediaLeads?: import('../leads/types').Lead[] | undefined;
+  mediaCoverage?: import('../leads/media-contracts').MediaCoverageSummary | undefined;
+  mediaDismissals?: import('../leads/media-contracts').MediaDismissalRecord[] | undefined;
   activeChains?: Array<{ chain: import('../leads/types').ChainRule; matchedLeads: import('../leads/types').Lead[] }> | undefined;
   stats?: {
     total: number;
@@ -206,6 +212,22 @@ export interface LeadStateUpdateMessage {
     low: number;
     info: number;
   } | undefined;
+}
+
+export interface MediaDismissActionMessage {
+  type: 'MEDIA_DISMISS_ACTION';
+  action: 'dismiss' | 'restore' | 'clear_all';
+  tabId?: number | undefined;
+  topOrigin?: string | undefined;
+  resourceClass?: string | undefined;
+  identity?: string | undefined;
+  sanitizedUrl?: string | undefined;
+}
+
+export interface MediaDismissActionResponse {
+  type: 'MEDIA_DISMISS_ACTION_RESPONSE';
+  success: boolean;
+  error?: string | undefined;
 }
 
 export interface LeadActionMessage {
@@ -353,6 +375,8 @@ export type ExtensionMessage =
   | LeadStateUpdateMessage
   | LeadActionMessage
   | LeadActionResponse
+  | MediaDismissActionMessage
+  | MediaDismissActionResponse
   | ReconGetMessage
   | ReconGetResponse
   | ReconResetMessage

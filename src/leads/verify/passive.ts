@@ -246,6 +246,21 @@ export function verifyLeadPassive(lead: Lead, now: number = Date.now()): LeadVer
     return finish('informational', 'informational', 'Observation is real but informational only (not a vulnerability by itself).');
   }
 
+  // Passive V1 boundary for media/document candidates: accessible or contextual clues never imply confirmed leakage.
+  if (lead.subtype === 'media-resource') {
+    add(
+      'media-exposure-boundary',
+      'inconclusive',
+      'Media/document reference is a passive observation only; intended confidentiality and access control require human review.',
+    );
+    missing.push('Confirm intended audience and access policy before treating as unintended exposure.');
+    return finish(
+      'uncertain',
+      'unreviewed',
+      'Passive observation only: ACULYX cannot infer confidentiality or intended restriction for referenced media/documents.',
+    );
+  }
+
   // Scope constraints:
   if (scope === 'out-of-scope') {
     return finish(

@@ -285,6 +285,8 @@ export interface SettingsV2 {
   /** Appearance: motion preference override. 'system' follows prefers-reduced-motion. */
   reducedMotion?: 'system' | 'always' | 'never';
   leadsEnabled?: boolean;
+  /** Enable passive Media & Documents discovery when Lead Radar is enabled (default true). */
+  mediaDetectionEnabled?: boolean;
   deepModeEnabled?: boolean;
   hunterConfig?: import('../leads/types').HunterConfig;
   legacyAllowedOrigins?: string[];

@@ -64,6 +64,7 @@ export interface DomCollectionResult {
     localStorage: string[];
     sessionStorage: string[];
   };
+  mediaObservations?: DomResourceCollectionPayload | undefined;
 }
 
 const INLINE_SCRIPT_BUDGET_BYTES = 2 * 1024 * 1024; // 2 MB budget
@@ -285,6 +286,491 @@ export function collectDomLeads(): DomCollectionResult {
       localStorage: localStorageKeys,
       sessionStorage: sessionStorageKeys,
     },
+    mediaObservations: collectMediaObservations(),
+  };
+}
+
+const COLLECTOR_DOC_PATH_SUFFIX_RE = /\.(?:m3u8|mpd|pdf|docx?|docm|dotx?|dotm|xlsx?|xlsm|xlsb|xltx?|pptx?|pptm|ppsx?|potx?|odt|ott|ods|ots|odp|otp|rtf|vtt|srt|ttml|dfxp|mp4|webm|mov|m4v|mkv|mp3|wav|ogg|m4a|aac|flac|zip|tar|gz|tgz|7z|bak|sql)$/i;
+
+/**
+ * HTML Living Standard srcset parser: extracts URL + descriptor pairs without naive comma splitting.
+ */
+export function parseSrcsetAttribute(srcset: string): Array<{ url: string; descriptor?: string }> {
+  if (typeof srcset !== 'string' || srcset.length === 0 || srcset.length > 16384) return [];
+  const results: Array<{ url: string; descriptor?: string }> = [];
+  let pos = 0;
+  const len = srcset.length;
+
+  while (pos < len && results.length < 32) {
+    while (pos < len && (srcset[pos] === ' ' || srcset[pos] === '\t' || srcset[pos] === '\n' || srcset[pos] === '\r' || srcset[pos] === ',')) {
+      pos += 1;
+    }
+    if (pos >= len) break;
+
+    const urlStart = pos;
+    while (pos < len && srcset[pos] !== ' ' && srcset[pos] !== '\t' && srcset[pos] !== '\n' && srcset[pos] !== '\r') {
+      pos += 1;
+    }
+    let url = srcset.slice(urlStart, pos);
+    if (url.endsWith(',')) {
+      // Wait for descriptor-less entry ending with comma unless embedded commas inside URL
+      let trailingCommas = 0;
+      while (trailingCommas < url.length && url[url.length - 1 - trailingCommas] === ',') {
+        trailingCommas += 1;
+      }
+      if (trailingCommas > 0) {
+        url = url.slice(0, url.length - trailingCommas);
+        if (url.length > 0) results.push({ url });
+        continue;
+      }
+    }
+
+    while (pos < len && (srcset[pos] === ' ' || srcset[pos] === '\t' || srcset[pos] === '\n' || srcset[pos] === '\r')) {
+      pos += 1;
+    }
+
+    let descriptor = '';
+    if (pos < len && srcset[pos] !== ',') {
+      const descStart = pos;
+      let inParens = false;
+      while (pos < len) {
+        const ch = srcset[pos];
+        if (ch === '(') inParens = true;
+        else if (ch === ')') inParens = false;
+        else if (ch === ',' && !inParens) break;
+        pos += 1;
+      }
+      descriptor = srcset.slice(descStart, pos).trim();
+      if (pos < len && srcset[pos] === ',') pos += 1;
+    } else if (pos < len && srcset[pos] === ',') {
+      pos += 1;
+    }
+
+    if (url.length > 0) {
+      results.push(descriptor.length > 0 ? { url, descriptor: descriptor.slice(0, 24) } : { url });
+    }
+  }
+
+  return results;
+}
+
+function sanitizeMediaCandidateUrlForIpc(rawRef: string, baseUri: string): {
+  sanitizedForIpc: string;
+  isOpaqueBlob?: boolean;
+} | null {
+  if (typeof rawRef !== 'string') return null;
+  const trimmed = rawRef.trim();
+  if (trimmed.length === 0 || trimmed.length > MEDIA_LIMITS.maxUrlCodeUnits) return null;
+  if (/^(?:javascript|data|file|chrome|chrome-extension|about):/i.test(trimmed)) return null;
+  if (/^blob:/i.test(trimmed)) {
+    return { sanitizedForIpc: 'blob:[opaque]', isOpaqueBlob: true };
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed, baseUri);
+  } catch {
+    return null;
+  }
+
+  const proto = parsed.protocol.toLowerCase();
+  if (proto !== 'http:' && proto !== 'https:') return null;
+
+  parsed.username = '';
+  parsed.password = '';
+  parsed.hash = '';
+
+  const safeParams = new URLSearchParams();
+  let paramCount = 0;
+  for (const [k, v] of parsed.searchParams.entries()) {
+    paramCount += 1;
+    if (paramCount > 48) break;
+    const kl = k.toLowerCase();
+    const vl = v.trim().toLowerCase();
+    const kv = `${kl}=${vl}`;
+    if (MEDIA_REPRESENTATION_FLAGS.has(kv)) {
+      safeParams.append(k, v);
+    } else if (kl === 'format' && (vl === 'pdf' || vl === 'docx' || vl === 'zip')) {
+      safeParams.append(k, vl);
+    } else if ((kl === 'w' || kl === 'h' || kl === 'width' || kl === 'height') && /^\d{1,5}$/.test(v.trim())) {
+      safeParams.append(k, v.trim());
+    } else {
+      // Mask ALL other query values cleanly at S2 collector boundary so raw tokens/signatures never cross IPC
+      safeParams.append(k, '***');
+    }
+  }
+
+  const queryStr = safeParams.toString();
+  return {
+    sanitizedForIpc: `${parsed.origin}${parsed.pathname}${queryStr.length > 0 ? `?${queryStr}` : ''}`,
+  };
+}
+
+function isMediaOrDocAnchorUrl(sanitizedUrl: string): boolean {
+  try {
+    const parsed = new URL(sanitizedUrl);
+    if (MEDIA_HOSTED_DOC_HOSTS.has(parsed.hostname.toLowerCase())) return true;
+    const seg = parsed.pathname.slice(parsed.pathname.lastIndexOf('/') + 1);
+    let decoded = seg;
+    try {
+      decoded = decodeURIComponent(seg);
+    } catch {
+      decoded = seg;
+    }
+    return COLLECTOR_DOC_PATH_SUFFIX_RE.test(decoded);
+  } catch {
+    return false;
+  }
+}
+
+function resolveElementBaseUri(el: Element): string {
+  try {
+    if (typeof el.baseURI === 'string' && el.baseURI.length > 0) return el.baseURI;
+  } catch {
+    // Ignore
+  }
+  try {
+    if (typeof document.baseURI === 'string' && document.baseURI.length > 0) return document.baseURI;
+  } catch {
+    // Ignore
+  }
+  return typeof location !== 'undefined' && typeof location.href === 'string' ? location.href : 'https://unknown';
+}
+
+export function collectMediaObservations(
+  documentGeneration = 1,
+  routeGeneration = 1,
+): DomResourceCollectionPayload {
+  const candidates: RawDomResourceCandidate[] = [];
+  let rawCandidateCount = 0;
+  let droppedAtCollector = 0;
+
+  const pushCandidate = (
+    rawRef: string | null | undefined,
+    baseUri: string,
+    meta: Omit<RawDomResourceCandidate, 'rawUrl' | 'isOpaqueBlob'>,
+  ): void => {
+    if (typeof rawRef !== 'string' || rawRef.trim().length === 0) return;
+    rawCandidateCount += 1;
+    if (candidates.length >= MEDIA_LIMITS.maxRawPerDocument) {
+      droppedAtCollector += 1;
+      return;
+    }
+    const clean = sanitizeMediaCandidateUrlForIpc(rawRef, baseUri);
+    if (!clean) return;
+    candidates.push({
+      ...meta,
+      rawUrl: clean.sanitizedForIpc,
+      ...(clean.isOpaqueBlob === true ? { isOpaqueBlob: true } : {}),
+    });
+  };
+
+  const inspectCuratedDataAttrs = (el: Element, baseUri: string, groupId?: string): void => {
+    const attrs = el.attributes as NamedNodeMap | undefined;
+    if (attrs === undefined) return;
+    const limit = Math.min(attrs.length, 24);
+    for (let i = 0; i < limit; i++) {
+      const attr = attrs[i];
+      if (!attr || !attr.name.startsWith('data-')) continue;
+      const tokens = attr.name.slice(5).toLowerCase().split(/[^a-z0-9]+/);
+      const matchedToken = tokens.find((t) => MEDIA_DATA_ATTR_TOKENS.has(t));
+      if (matchedToken === undefined) continue;
+      const hint =
+        matchedToken === 'original' || matchedToken === 'full' || matchedToken === 'master' ? 'original'
+        : matchedToken === 'download' ? 'download'
+        : matchedToken === 'poster' ? 'poster'
+        : matchedToken === 'preview' ? 'preview'
+        : matchedToken === 'thumbnail' || matchedToken === 'thumb' ? 'thumbnail'
+        : matchedToken === 'caption' || matchedToken === 'subtitle' || matchedToken === 'transcript' ? 'track'
+        : 'source';
+      pushCandidate(attr.value, baseUri, {
+        observedVia: 'dom-attribute',
+        observationKind: 'declared-reference',
+        sourceName: attr.name.slice(0, MEDIA_LIMITS.maxSourceNameLen),
+        groupId,
+        relationHint: hint,
+      });
+    }
+  };
+
+  try {
+    let groupCounter = 0;
+    const nextGroup = (prefix: string): string => {
+      groupCounter += 1;
+      return `${prefix}-${groupCounter}`;
+    };
+
+    // 1. Video / Audio elements with poster, nested <source>, nested <track>, and curated data-* attrs
+    const mediaEls = Array.from(document.querySelectorAll?.('video, audio') ?? []);
+    for (const mediaEl of mediaEls) {
+      const baseUri = resolveElementBaseUri(mediaEl);
+      const gid = nextGroup('media');
+      const tag = mediaEl.tagName.toLowerCase();
+      pushCandidate(mediaEl.getAttribute('src'), baseUri, {
+        observedVia: 'dom-attribute',
+        observationKind: 'declared-reference',
+        sourceName: `${tag}.src`,
+        groupId: gid,
+        relationHint: 'source',
+      });
+      if (tag === 'video') {
+        pushCandidate(mediaEl.getAttribute('poster'), baseUri, {
+          observedVia: 'dom-attribute',
+          observationKind: 'declared-reference',
+          sourceName: 'video.poster',
+          groupId: gid,
+          relationHint: 'poster',
+        });
+      }
+      for (const srcEl of Array.from(mediaEl.querySelectorAll?.('source') ?? [])) {
+        pushCandidate(srcEl.getAttribute('src'), resolveElementBaseUri(srcEl), {
+          observedVia: 'dom-attribute',
+          observationKind: 'declared-reference',
+          sourceName: `${tag}.source`,
+          declaredMime: srcEl.getAttribute('type') ?? undefined,
+          groupId: gid,
+          relationHint: 'source',
+        });
+      }
+      for (const trEl of Array.from(mediaEl.querySelectorAll?.('track') ?? [])) {
+        const kindVal = trEl.getAttribute('kind');
+        pushCandidate(trEl.getAttribute('src'), resolveElementBaseUri(trEl), {
+          observedVia: 'dom-attribute',
+          observationKind: 'declared-reference',
+          sourceName: `track.${kindVal !== null && kindVal.length > 0 ? kindVal : 'subtitles'}`,
+          groupId: gid,
+          relationHint: 'track',
+        });
+      }
+      inspectCuratedDataAttrs(mediaEl, baseUri, gid);
+    }
+
+    // 2. Picture elements & responsive srcset / img
+    const pictures = Array.from(document.querySelectorAll?.('picture') ?? []);
+    for (const pic of pictures) {
+      const gid = nextGroup('pic');
+      for (const srcEl of Array.from(pic.querySelectorAll?.('source[srcset]') ?? [])) {
+        const b = resolveElementBaseUri(srcEl);
+        for (const item of parseSrcsetAttribute(srcEl.getAttribute('srcset') ?? '')) {
+          pushCandidate(item.url, b, {
+            observedVia: 'srcset',
+            observationKind: 'declared-reference',
+            sourceName: 'picture.source.srcset',
+            descriptor: item.descriptor,
+            declaredMime: srcEl.getAttribute('type') ?? undefined,
+            groupId: gid,
+          });
+        }
+      }
+      const img = pic.querySelector?.('img');
+      if (img) {
+        const b = resolveElementBaseUri(img);
+        pushCandidate(img.getAttribute('src'), b, {
+          observedVia: 'dom-attribute',
+          observationKind: 'declared-reference',
+          sourceName: 'img.src',
+          groupId: gid,
+        });
+        inspectCuratedDataAttrs(img, b, gid);
+      }
+    }
+
+    const imgs = Array.from(document.querySelectorAll?.('img') ?? []);
+    for (const img of imgs) {
+      if (img.closest?.('picture')) continue;
+      const b = resolveElementBaseUri(img);
+      const hasSrcset = img.getAttribute('srcset');
+      const gid = (hasSrcset !== null && hasSrcset.length > 0) || img.hasAttribute('data-original') || img.hasAttribute('data-full')
+        ? nextGroup('img')
+        : undefined;
+      pushCandidate(img.getAttribute('src'), b, {
+        observedVia: 'dom-attribute',
+        observationKind: 'declared-reference',
+        sourceName: 'img.src',
+        groupId: gid,
+      });
+      for (const item of parseSrcsetAttribute(img.getAttribute('srcset') ?? '')) {
+        pushCandidate(item.url, b, {
+          observedVia: 'srcset',
+          observationKind: 'declared-reference',
+          sourceName: 'srcset',
+          descriptor: item.descriptor,
+          groupId: gid,
+        });
+      }
+      inspectCuratedDataAttrs(img, b, gid);
+    }
+
+    // 3. SVG <image>, <object data>, <embed src>, <iframe src>
+    for (const svgImg of Array.from(document.querySelectorAll?.('svg image') ?? [])) {
+      const b = resolveElementBaseUri(svgImg);
+      const href = svgImg.getAttribute('href') ?? svgImg.getAttribute('xlink:href');
+      pushCandidate(href, b, {
+        observedVia: 'dom-attribute',
+        observationKind: 'declared-reference',
+        sourceName: 'svg:image',
+      });
+    }
+    for (const obj of Array.from(document.querySelectorAll?.('object[data], embed[src], iframe[src]') ?? [])) {
+      const b = resolveElementBaseUri(obj);
+      const tag = obj.tagName.toLowerCase();
+      const attrVal = tag === 'object' ? obj.getAttribute('data') : obj.getAttribute('src');
+      pushCandidate(attrVal, b, {
+        observedVia: 'dom-attribute',
+        observationKind: 'declared-reference',
+        sourceName: `${tag}.${tag === 'object' ? 'data' : 'src'}`,
+        declaredMime: obj.getAttribute('type') ?? undefined,
+      });
+    }
+
+    // 4. Ordinary document/media anchors (<a href>, <a download>, curated data-*)
+    for (const a of Array.from(document.querySelectorAll?.('a[href]') ?? [])) {
+      const b = resolveElementBaseUri(a);
+      const rawHref = a.getAttribute('href') ?? '';
+      const hasDownload = a.hasAttribute('download');
+      const clean = sanitizeMediaCandidateUrlForIpc(rawHref, b);
+      const nestedThumb = a.querySelector?.('img[src]');
+      const gid = (hasDownload || nestedThumb) ? nextGroup('anchor') : undefined;
+      if (clean !== null && (hasDownload || isMediaOrDocAnchorUrl(clean.sanitizedForIpc))) {
+        pushCandidate(rawHref, b, {
+          observedVia: 'dom-attribute',
+          observationKind: 'declared-reference',
+          sourceName: hasDownload ? 'a[download]' : 'a.href',
+          groupId: gid,
+          relationHint: hasDownload ? 'download' : undefined,
+        });
+        if (nestedThumb !== null && nestedThumb !== undefined && gid !== undefined) {
+          pushCandidate(nestedThumb.getAttribute('src'), resolveElementBaseUri(nestedThumb), {
+            observedVia: 'dom-attribute',
+            observationKind: 'declared-reference',
+            sourceName: 'a.img.src',
+            groupId: gid,
+            relationHint: 'thumbnail',
+          });
+        }
+      }
+      inspectCuratedDataAttrs(a, b, gid);
+    }
+
+    // 5. <link rel> preload/prefetch/alternate/enclosure & active RSS/Atom <enclosure>
+    for (const link of Array.from(document.querySelectorAll?.('link[rel][href]') ?? [])) {
+      const relTokens = (link.getAttribute('rel') ?? '').toLowerCase().split(/\s+/).filter(Boolean);
+      const matchedRel = relTokens.find((t) => MEDIA_ALLOWED_LINK_RELS.has(t));
+      if (matchedRel === undefined) continue;
+      if (matchedRel === 'preload' || matchedRel === 'prefetch') {
+        const asVal = (link.getAttribute('as') ?? '').toLowerCase().trim();
+        if (asVal.length > 0 && !MEDIA_ALLOWED_LINK_AS.has(asVal)) continue;
+      }
+      pushCandidate(link.getAttribute('href'), resolveElementBaseUri(link), {
+        observedVia: 'link-element',
+        observationKind: 'declared-reference',
+        sourceName: `link.${matchedRel}`,
+        declaredMime: link.getAttribute('type') ?? undefined,
+      });
+    }
+    for (const enc of Array.from(document.querySelectorAll?.('enclosure[url]') ?? [])) {
+      pushCandidate(enc.getAttribute('url'), resolveElementBaseUri(enc), {
+        observedVia: 'rss-atom',
+        observationKind: 'declared-reference',
+        sourceName: 'rss.enclosure',
+        declaredMime: enc.getAttribute('type') ?? undefined,
+      });
+    }
+
+    // 6. Selected social metadata tags
+    for (const meta of Array.from(document.querySelectorAll?.('meta[content]') ?? [])) {
+      const key = (meta.getAttribute('property') ?? meta.getAttribute('name') ?? '').toLowerCase().trim();
+      if (!MEDIA_ALLOWED_META_NAMES.has(key)) continue;
+      pushCandidate(meta.getAttribute('content'), resolveElementBaseUri(meta), {
+        observedVia: 'metadata-tag',
+        observationKind: 'declared-reference',
+        sourceName: key,
+      });
+    }
+
+    // 7. Bounded JSON-LD allowed fields & Microdata itemprop
+    const jsonLdScripts = Array.from(document.querySelectorAll?.('script[type="application/ld+json"]') ?? []).slice(0, 12);
+    for (const sc of jsonLdScripts) {
+      const rawJson = sc.textContent ?? '';
+      if (rawJson.length === 0 || rawJson.length > 32768) continue;
+      try {
+        const parsedJson: unknown = JSON.parse(rawJson);
+        const gid = nextGroup('jsonld');
+        let nodesVisited = 0;
+        const walkJsonLd = (node: unknown, depth: number): void => {
+          if (node === null || typeof node !== 'object' || depth > 5 || nodesVisited >= MEDIA_LIMITS.maxJsonLdNodes) return;
+          nodesVisited += 1;
+          if (Array.isArray(node)) {
+            for (const item of node.slice(0, 16)) walkJsonLd(item, depth + 1);
+            return;
+          }
+          const rec = node as Record<string, unknown>;
+          const b = resolveElementBaseUri(sc);
+          for (const field of ['contentUrl', 'embedUrl', 'thumbnailUrl'] as const) {
+            const val = rec[field];
+            if (typeof val === 'string') {
+              pushCandidate(val, b, {
+                observedVia: 'json-ld',
+                observationKind: 'declared-reference',
+                sourceName: `jsonld.${field}`,
+                groupId: gid,
+                relationHint: field === 'thumbnailUrl' ? 'thumbnail' : 'original',
+              });
+            }
+          }
+          if (rec.associatedMedia !== undefined) walkJsonLd(rec.associatedMedia, depth + 1);
+          if (rec.encoding !== undefined) walkJsonLd(rec.encoding, depth + 1);
+        };
+        walkJsonLd(parsedJson, 0);
+      } catch {
+        // Malformed JSON-LD safely ignored
+      }
+    }
+
+    for (const md of Array.from(document.querySelectorAll?.('[itemprop="contentUrl"], [itemprop="thumbnailUrl"], [itemprop="embedUrl"]') ?? [])) {
+      const prop = md.getAttribute('itemprop') ?? 'contentUrl';
+      const urlAttr = md.getAttribute('content') ?? md.getAttribute('href') ?? md.getAttribute('src');
+      pushCandidate(urlAttr, resolveElementBaseUri(md), {
+        observedVia: 'microdata',
+        observationKind: 'declared-reference',
+        sourceName: `microdata.${prop}`,
+        relationHint: prop === 'thumbnailUrl' ? 'thumbnail' : 'source',
+      });
+    }
+  } catch {
+    // Graceful DOM scan fallback
+  }
+
+  // 8. Resource Timing entries (recorded separately as browser-resource-entry, never merged blindly with declarations)
+  let timingBufferFull = false;
+  try {
+    if (typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function') {
+      const entries = performance.getEntriesByType('resource') as PerformanceResourceTiming[];
+      if (entries.length >= 250) timingBufferFull = true;
+      const base = typeof location !== 'undefined' ? location.href : 'https://unknown';
+      for (const item of entries.slice(0, MEDIA_LIMITS.maxRawPerDocument)) {
+        if (typeof item.name === 'string' && item.name.length > 0) {
+          pushCandidate(item.name, base, {
+            observedVia: 'resource-timing',
+            observationKind: 'resource-timing-entry',
+            sourceName: 'performance.resource',
+            initiatorType: typeof item.initiatorType === 'string' ? item.initiatorType.slice(0, 32) : undefined,
+          });
+        }
+      }
+    }
+  } catch {
+    // Ignore performance timing errors
+  }
+
+  return {
+    mediaSpecVersion: MEDIA_SPEC_VERSION,
+    documentGeneration,
+    routeGeneration,
+    rawCandidateCount,
+    droppedAtCollector,
+    ...(timingBufferFull ? { timingBufferFull: true } : {}),
+    candidates,
   };
 }
 
@@ -319,6 +805,90 @@ function sanitizeClientUrl(rawUrl: string): string {
 }
 
 import type { MainWorldLeadsEventMessage } from '../shared/messaging';
+import type {
+  RawDomResourceCandidate,
+  DomResourceCollectionPayload,
+} from '../leads/media-contracts';
+
+const MEDIA_SPEC_VERSION = '1.0' as const;
+const MEDIA_LIMITS = {
+  maxUrlCodeUnits: 4096,
+  maxRawPerDocument: 2000,
+  maxSourceNameLen: 64,
+  maxJsonLdNodes: 64,
+} as const;
+
+export const MEDIA_DATA_ATTR_TOKENS_S2 = new Set([
+  'original',
+  'full',
+  'master',
+  'source',
+  'download',
+  'poster',
+  'preview',
+  'thumbnail',
+  'thumb',
+  'caption',
+  'subtitle',
+  'transcript',
+  'manifest',
+  'asset',
+  'media',
+]);
+const MEDIA_DATA_ATTR_TOKENS = MEDIA_DATA_ATTR_TOKENS_S2;
+
+export const MEDIA_ALLOWED_LINK_RELS_S2 = new Set([
+  'preload',
+  'prefetch',
+  'alternate',
+  'enclosure',
+  'icon',
+  'apple-touch-icon',
+]);
+const MEDIA_ALLOWED_LINK_RELS = MEDIA_ALLOWED_LINK_RELS_S2;
+
+export const MEDIA_ALLOWED_LINK_AS_S2 = new Set([
+  'document',
+  'video',
+  'audio',
+  'track',
+  'image',
+  'fetch',
+]);
+const MEDIA_ALLOWED_LINK_AS = MEDIA_ALLOWED_LINK_AS_S2;
+
+export const MEDIA_ALLOWED_META_NAMES_S2 = new Set([
+  'og:image',
+  'og:image:secure_url',
+  'og:video',
+  'og:video:secure_url',
+  'og:audio',
+  'og:audio:secure_url',
+  'twitter:image',
+  'twitter:image:src',
+  'twitter:player:stream',
+]);
+const MEDIA_ALLOWED_META_NAMES = MEDIA_ALLOWED_META_NAMES_S2;
+
+export const MEDIA_REPRESENTATION_FLAGS_S2 = new Set([
+  'download=1',
+  'raw=1',
+  'dl=1',
+  'original=1',
+  'full=1',
+]);
+const MEDIA_REPRESENTATION_FLAGS = MEDIA_REPRESENTATION_FLAGS_S2;
+
+export const MEDIA_HOSTED_DOC_HOSTS_S2 = new Set([
+  'docs.google.com',
+  'drive.google.com',
+  'sheets.google.com',
+  'slides.google.com',
+  'onedrive.live.com',
+  'view.officeapps.live.com',
+  'sharepoint.com',
+]);
+const MEDIA_HOSTED_DOC_HOSTS = MEDIA_HOSTED_DOC_HOSTS_S2;
 
 export const ALLOWED_SINKS = new Set([
   'Element.innerHTML',
@@ -484,13 +1054,28 @@ export function initDomCollector(): void {
     }, delayMs);
   }
 
+  const documentGeneration = 1;
+  let routeGeneration = 1;
+  let lastObservedHref = typeof location !== 'undefined' ? location.href : '';
+
   function performCollection(): void {
     try {
+      const currentHref = typeof location !== 'undefined' ? location.href : '';
+      if (currentHref !== lastObservedHref) {
+        routeGeneration += 1;
+        lastObservedHref = currentHref;
+      }
       const data = collectDomLeads();
+      if (data.mediaObservations !== undefined) {
+        data.mediaObservations.documentGeneration = documentGeneration;
+        data.mediaObservations.routeGeneration = routeGeneration;
+      }
       void chrome.runtime?.sendMessage?.({
         type: 'DOM_LEADS_COLLECTED',
         url: sanitizeClientUrl(location.href),
         origin: location.origin,
+        documentGeneration,
+        routeGeneration,
         data,
       }).catch(() => undefined);
     } catch {
@@ -516,7 +1101,7 @@ export function initDomCollector(): void {
     window.addEventListener('load', () => performCollection(), { once: true });
   }
 
-  // MutationObserver for dynamic additions in SPAs (forms, scripts, iframes, meta tags)
+  // MutationObserver for dynamic additions in SPAs (forms, scripts, iframes, meta tags, media/doc elements)
   if (typeof MutationObserver !== 'undefined') {
     try {
       const observer = new MutationObserver((mutations) => {
@@ -533,7 +1118,16 @@ export function initDomCollector(): void {
                   tag === 'IFRAME' ||
                   tag === 'META' ||
                   tag === 'A' ||
-                  (el.firstElementChild !== null && el.querySelector?.('form, script, iframe, meta') !== null)
+                  tag === 'VIDEO' ||
+                  tag === 'AUDIO' ||
+                  tag === 'SOURCE' ||
+                  tag === 'TRACK' ||
+                  tag === 'PICTURE' ||
+                  tag === 'IMG' ||
+                  tag === 'LINK' ||
+                  tag === 'OBJECT' ||
+                  tag === 'EMBED' ||
+                  (el.firstElementChild !== null && el.querySelector?.('form, script, iframe, meta, video, audio, source, track, picture, img, a, object, embed') !== null)
                 ) {
                   shouldCollect = true;
                   break;
@@ -558,8 +1152,14 @@ export function initDomCollector(): void {
   }
 
   // SPA navigation events
-  window.addEventListener('popstate', () => scheduleCollection(300));
-  window.addEventListener('hashchange', () => scheduleCollection(300));
+  window.addEventListener('popstate', () => {
+    routeGeneration += 1;
+    scheduleCollection(300);
+  });
+  window.addEventListener('hashchange', () => {
+    routeGeneration += 1;
+    scheduleCollection(300);
+  });
 }
 
 // Automatically initialize when running as content script

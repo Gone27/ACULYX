@@ -1,6 +1,8 @@
 export * from './types';
+export * from './media-contracts';
 export * from './sieve/mask';
 export * from './store/lead-store';
+export * from './store/media-store';
 export * from './store/recon-store';
 export * from './detectors/f1-secrets';
 export * from './detectors/f2-endpoints';
@@ -10,6 +12,8 @@ export * from './detectors/f5-params';
 export * from './detectors/f6-headers';
 export * from './detectors/f7-body';
 export * from './detectors/f8-recon';
+export * from './detectors/media-classifier';
+export * from './detectors/media-correlation';
 export * from './chains/chains';
 export * from './ranking/ranking';
 export * from './hunter/hunter';

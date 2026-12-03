@@ -594,6 +594,26 @@
             </label>
           </div>
         </div>
+
+        <!-- Media & Documents Passive Inventory -->
+        <div class="field-row" style="margin-top: 24px;">
+          <h3 class="subsection-title">Media &amp; Documents Passive Inventory</h3>
+          <p class="field-hint">
+            Passively catalogs documents, manifests, audio/video, images, and sidecar references already visible to the page. Never fetches URLs, parses playlist/document bodies, or modifies your security score.
+          </p>
+
+          <div style="margin-top: 8px;">
+            <label class="checkbox-label" for="media-detection-enabled-toggle">
+              <input type="checkbox" id="media-detection-enabled-toggle" name="mediaDetectionEnabled">
+              <span>Enable Media &amp; Documents Passive Inventory</span>
+            </label>
+          </div>
+
+          <div style="display: flex; gap: 12px; margin-top: 12px; align-items: center;">
+            <button type="button" class="btn-secondary btn-sm" id="btn-clear-media-dismissals">Clear All Media Dismissals (7-day TTL)</button>
+            <span id="media-dismissals-status" class="status-message" role="status"></span>
+          </div>
+        </div>
       </section>
 
       <!-- ════════════════════════════════════════════════════════════
