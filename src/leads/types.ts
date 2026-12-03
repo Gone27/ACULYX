@@ -30,6 +30,8 @@ export interface LeadEvidence {
   location: Masked<string>;
   context?: string | undefined;
   extractedNames?: string[] | undefined;
+  sanitizedExcerpt?: string | undefined;
+  excerptTruncated?: boolean | undefined;
 }
 
 /**

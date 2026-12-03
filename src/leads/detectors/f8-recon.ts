@@ -1,5 +1,11 @@
 import type { Lead } from '../types';
-import { maskSecret, maskLocation } from '../sieve/mask';
+import {
+  maskSecret,
+  maskLocation,
+  sanitizeEvidenceExcerpt,
+  extractSanitizedExcerptWindow,
+  toExcerptEvidenceFields,
+} from '../sieve/mask';
 
 function nextLeadId(prefix: string): string {
   const uid = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
@@ -76,6 +82,7 @@ export function detectReconLeads(
             location: maskLocation(bucketUrl),
             extractedNames: [bucketName],
             context: `${provider.toUpperCase()} Bucket Reference: ${match[0]}`,
+            ...toExcerptEvidenceFields(extractSanitizedExcerptWindow(content, match.index, match[0].length, 120, 280)),
           },
           tags: ['cloud-bucket', 'cloud', 'recon', provider],
           scopeStatus: bucketScope,
@@ -107,6 +114,7 @@ export function detectReconLeads(
           evidence: {
             preview: maskSecret(iframe.slice(0, 60)),
             location: maskLocation(url),
+            ...toExcerptEvidenceFields(sanitizeEvidenceExcerpt(iframe)),
           },
           tags: ['iframe', 'sandbox-missing'],
           scopeStatus,
@@ -135,6 +143,9 @@ export function detectReconLeads(
       evidence: {
         preview: maskSecret(postMsgMatch[0].slice(0, 80)),
         location: maskLocation(url),
+        ...toExcerptEvidenceFields(
+          extractSanitizedExcerptWindow(content, postMsgMatch.index ?? 0, postMsgMatch[0].length, 140, 360),
+        ),
       },
       tags: ['postmessage', 'wildcard-origin'],
       scopeStatus,

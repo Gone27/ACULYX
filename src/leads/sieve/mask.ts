@@ -192,3 +192,151 @@ export function maskLocation(loc: string): Masked<string> {
 }
 
 export const maskUrl = maskLocation;
+
+export const MAX_EVIDENCE_EXCERPT_CHARS = 2000;
+const EXCERPT_PRE_SLICE_MULTIPLIER = 4;
+
+export interface SanitizedExcerptResult {
+  excerpt: string;
+  truncated: boolean;
+}
+
+/**
+ * Excerpts are strictly prohibited on secret/credential families (`F1`)
+ * and rules whose payloads are explicitly defined as value-redacted (`API-001`, `SES-001`).
+ */
+export function isExcerptDisallowedLead(family: string, ruleId: string): boolean {
+  return family === 'F1' || ruleId === 'API-001' || ruleId === 'SES-001';
+}
+
+const KNOWN_SECRET_VALUE_RE =
+  /(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)|\b(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|pk_(?:live|test)_[A-Za-z0-9]{16,}|sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}|sk-ant-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|xox[baprs]-[0-9A-Za-z-]{10,}|AIza[0-9A-Za-z_-]{30,}|GOCSPX-[A-Za-z0-9_-]{20,}|sq0[a-z]{3}-[A-Za-z0-9_-]{16,}|AC[a-f0-9]{32})\b|\bBearer\s+[A-Za-z0-9._~+/=-]{12,})/gi;
+
+function stripUnsafeControlChars(input: string): string {
+  let out = '';
+  for (let i = 0; i < input.length; i++) {
+    const code = input.charCodeAt(i);
+    if (code === 0x0d) {
+      if (input.charCodeAt(i + 1) === 0x0a) {
+        i++;
+      }
+      out += '\n';
+    } else if (code === 0x09 || code === 0x0a || (code >= 0x20 && code !== 0x7f)) {
+      out += input[i] ?? '';
+    }
+  }
+  return out;
+}
+
+/**
+ * Strips unsafe control characters, redacts secrets/tokens/query parameters,
+ * bounds the excerpt to `maxChars` without splitting surrogate pairs, and
+ * reports whether truncation occurred.
+ */
+export function sanitizeEvidenceExcerpt(
+  raw: string,
+  maxChars: number = MAX_EVIDENCE_EXCERPT_CHARS,
+  alreadyTruncated = false,
+): SanitizedExcerptResult | undefined {
+  if (typeof raw !== 'string' || raw.length === 0 || maxChars <= 0) {
+    return undefined;
+  }
+
+  const preCap = Math.max(maxChars * EXCERPT_PRE_SLICE_MULTIPLIER, 8192);
+  let preTruncated = alreadyTruncated;
+  let working = raw;
+  if (working.length > preCap) {
+    let preCut = preCap;
+    const prevCode = working.charCodeAt(preCut - 1);
+    if (prevCode >= 0xd800 && prevCode <= 0xdbff) {
+      preCut--;
+    }
+    working = working.slice(0, preCut);
+    preTruncated = true;
+  }
+
+  // Normalize CRLF/CR and strip unsafe ASCII control characters (preserve \n and \t).
+  working = stripUnsafeControlChars(working);
+
+  // Redact general secret patterns, headers, URL creds, queries, fragments, JWTs, canaries.
+  let sanitized = redactAllSecrets(working);
+  // Defense-in-depth for unlabelled provider tokens, Bearer values, and PEM blocks.
+  sanitized = sanitized.replace(KNOWN_SECRET_VALUE_RE, '[REDACTED]');
+
+  const trimmed = sanitized.trim();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+
+  if (trimmed.length <= maxChars) {
+    return {
+      excerpt: trimmed,
+      truncated: preTruncated,
+    };
+  }
+
+  let cut = maxChars;
+  if (cut > 0) {
+    const code = trimmed.charCodeAt(cut - 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      cut--;
+    }
+  }
+  const clipped = trimmed.slice(0, cut).trimEnd();
+  if (clipped.length === 0) {
+    return undefined;
+  }
+
+  return {
+    excerpt: clipped,
+    truncated: true,
+  };
+}
+
+/**
+ * Extracts a bounded text window around a match index and runs `sanitizeEvidenceExcerpt`.
+ */
+export function extractSanitizedExcerptWindow(
+  source: string,
+  matchIndex: number,
+  matchLength: number,
+  beforeChars = 240,
+  afterChars = 960,
+  maxChars: number = MAX_EVIDENCE_EXCERPT_CHARS,
+  upstreamTruncated = false,
+): SanitizedExcerptResult | undefined {
+  if (typeof source !== 'string' || source.length === 0) {
+    return undefined;
+  }
+  const safeIdx = Math.max(0, Math.min(source.length, matchIndex));
+  const safeLen = Math.max(0, matchLength);
+  let start = Math.max(0, safeIdx - beforeChars);
+  let end = Math.min(source.length, safeIdx + safeLen + afterChars);
+
+  if (start > 0) {
+    const code = source.charCodeAt(start);
+    if (code >= 0xdc00 && code <= 0xdfff) start++;
+  }
+  if (end < source.length && end > 0) {
+    const code = source.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) end--;
+  }
+
+  const windowTruncated = upstreamTruncated || start > 0 || end < source.length;
+  return sanitizeEvidenceExcerpt(source.slice(start, end), maxChars, windowTruncated);
+}
+
+/**
+ * Formats an optional `SanitizedExcerptResult` into optional `LeadEvidence` fields.
+ */
+export function toExcerptEvidenceFields(
+  res: SanitizedExcerptResult | undefined,
+): { sanitizedExcerpt?: string; excerptTruncated?: boolean } {
+  if (res === undefined) {
+    return {};
+  }
+  return {
+    sanitizedExcerpt: res.excerpt,
+    ...(res.truncated ? { excerptTruncated: true } : {}),
+  };
+}

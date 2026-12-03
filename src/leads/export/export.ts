@@ -1,6 +1,12 @@
 import type { Lead } from '../types';
 import type { ScopeProfile, ScopeRule } from '../../shared/scope/contracts';
-import { maskSecret, maskLocation } from '../sieve/mask';
+import {
+  maskSecret,
+  maskLocation,
+  sanitizeEvidenceExcerpt,
+  isExcerptDisallowedLead,
+  MAX_EVIDENCE_EXCERPT_CHARS,
+} from '../sieve/mask';
 import { redactAllSecrets } from '../../shared/reporting/report-builder';
 import { sanitizeFacts, sanitizeVerdict } from '../verify/sanitize';
 import { sanitizeCredentialCheck } from '../store/lead-store';
@@ -283,6 +289,17 @@ function sanitizeReportLead(lead: Lead): Lead {
     : undefined;
   // Privacy gate (§16.8/16.9): omit pseudonymous `identity` digest from external exports by default
   const mediaObservation = sanitizeMediaObservation(lead.mediaObservation, { includeIdentity: false });
+  const rawExcerpt = lead.evidence?.sanitizedExcerpt;
+  const excerptResult =
+    !isExcerptDisallowedLead(family, ruleId) &&
+    typeof rawExcerpt === 'string' &&
+    rawExcerpt.length > 0
+      ? sanitizeEvidenceExcerpt(
+          rawExcerpt,
+          MAX_EVIDENCE_EXCERPT_CHARS,
+          lead.evidence?.excerptTruncated === true,
+        )
+      : undefined;
 
   return {
     id,
@@ -299,6 +316,8 @@ function sanitizeReportLead(lead: Lead): Lead {
       location,
       ...(sanitizedContext !== undefined ? { context: sanitizedContext } : {}),
       ...(sanitizedNames !== undefined ? { extractedNames: sanitizedNames } : {}),
+      ...(excerptResult !== undefined ? { sanitizedExcerpt: excerptResult.excerpt } : {}),
+      ...(excerptResult !== undefined && excerptResult.truncated ? { excerptTruncated: true } : {}),
     },
     tags,
     scopeStatus,
@@ -379,6 +398,13 @@ export function formatLeadsReportMarkdown(leads: Lead[]): string {
     }
     if (lead.evidence.extractedNames !== undefined && lead.evidence.extractedNames.length > 0) {
       lines.push(`- **Extracted Names**: ${lead.evidence.extractedNames.join(', ')}`);
+    }
+    if (typeof lead.evidence.sanitizedExcerpt === 'string' && lead.evidence.sanitizedExcerpt.length > 0) {
+      const fence = lead.evidence.sanitizedExcerpt.includes('````') ? '`````' : '````';
+      lines.push(`- **Sanitized Excerpt**:${lead.evidence.excerptTruncated === true ? ' (truncated to safe limit)' : ''}`);
+      lines.push(`${fence}text`);
+      lines.push(lead.evidence.sanitizedExcerpt);
+      lines.push(fence);
     }
     if (lead.tags !== undefined && lead.tags.length > 0) {
       lines.push(`- **Tags**: ${lead.tags.map(t => `\`${t}\``).join(' ')}`);

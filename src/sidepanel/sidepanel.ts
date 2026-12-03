@@ -69,6 +69,13 @@ import {
 } from '../leads/export/export';
 import { CHAINS } from '../leads/chains/chains';
 import { activeCapabilityOf, planActiveProbe } from '../leads/verify/active';
+import {
+  buildEvidenceDetailsContainerId,
+  buildEvidenceDetailsViewModel,
+  EVIDENCE_DETAILS_SHOW_LABEL,
+  EVIDENCE_DETAILS_HIDE_LABEL,
+  type EvidenceDetailsViewModel,
+} from '../leads/sieve/evidence-details';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const WIDTH = 600;
@@ -364,6 +371,7 @@ document.addEventListener('DOMContentLoaded', () => {
     seenRecentKeys.clear();
     seenLeadCardIds.clear();
     seenRadarLeadIds.clear();
+    expandedEvidenceLeadIds.clear();
   }
 
   let currentLeads: Lead[] = [];
@@ -373,6 +381,7 @@ document.addEventListener('DOMContentLoaded', () => {
   let activeChains: Array<{ chain: ChainRule; matchedLeads: Lead[] }> = [];
   let currentRecon: ReconMemory = { hosts: [], params: [], endpoints: [], buckets: [] };
   let selectedLeadIndex = -1;
+  const expandedEvidenceLeadIds = new Set<string>();
 
   // ── Navigation Tab Switching ─────────────────────────────────
   function switchTab(tabId: string): void {
@@ -2557,8 +2566,45 @@ document.addEventListener('DOMContentLoaded', () => {
       card.appendChild(credLine);
     }
 
+    const evidenceModel = buildEvidenceDetailsViewModel(lead);
+    let evidenceDetailsEl: HTMLDivElement | null = null;
+
     const actions = document.createElement('div');
     actions.className = 'lead-card-actions';
+
+    if (evidenceModel.hasDetails) {
+      const detailsId = buildEvidenceDetailsContainerId(lead.id, index);
+      const isExpanded = expandedEvidenceLeadIds.has(lead.id);
+
+      const detailsBtn = document.createElement('button');
+      detailsBtn.type = 'button';
+      detailsBtn.className = 'lead-btn lead-evidence-toggle';
+      detailsBtn.textContent = isExpanded ? EVIDENCE_DETAILS_HIDE_LABEL : EVIDENCE_DETAILS_SHOW_LABEL;
+      detailsBtn.setAttribute('aria-expanded', isExpanded ? 'true' : 'false');
+      detailsBtn.setAttribute('aria-controls', detailsId);
+      if (isExpanded) {
+        detailsBtn.classList.add('btn-active');
+      }
+
+      evidenceDetailsEl = buildEvidenceDetailsElement(detailsId, evidenceModel, isExpanded);
+
+      detailsBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (evidenceDetailsEl === null) return;
+        const nextExpanded = evidenceDetailsEl.hidden;
+        evidenceDetailsEl.hidden = !nextExpanded;
+        detailsBtn.setAttribute('aria-expanded', nextExpanded ? 'true' : 'false');
+        detailsBtn.textContent = nextExpanded ? EVIDENCE_DETAILS_HIDE_LABEL : EVIDENCE_DETAILS_SHOW_LABEL;
+        detailsBtn.classList.toggle('btn-active', nextExpanded);
+        if (nextExpanded) {
+          expandedEvidenceLeadIds.add(lead.id);
+        } else {
+          expandedEvidenceLeadIds.delete(lead.id);
+        }
+      });
+
+      actions.appendChild(detailsBtn);
+    }
 
     // Credential Liveness Check action for F1 secrets (opt-in)
     if (
@@ -2653,6 +2699,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
     card.appendChild(actions);
 
+    if (evidenceDetailsEl !== null) {
+      card.appendChild(evidenceDetailsEl);
+    }
+
     card.addEventListener('click', () => {
       selectedLeadIndex = index;
       document.querySelectorAll('#sp-leads-list .lead-card').forEach((c) => c.classList.remove('focused-card'));
@@ -2660,6 +2710,72 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     return card;
+  }
+
+  function buildEvidenceDetailsElement(
+    detailsId: string,
+    model: EvidenceDetailsViewModel,
+    isExpanded: boolean,
+  ): HTMLDivElement {
+    const panel = document.createElement('div');
+    panel.id = detailsId;
+    panel.className = 'lead-evidence-details';
+    panel.setAttribute('role', 'region');
+    panel.setAttribute('aria-label', 'Evidence details');
+    panel.hidden = !isExpanded;
+
+    if (model.secretNotice !== undefined) {
+      const notice = document.createElement('div');
+      notice.className = 'lead-evidence-notice lead-evidence-secret-notice';
+      notice.textContent = model.secretNotice;
+      panel.appendChild(notice);
+    }
+    if (model.maskedFormatNote !== undefined) {
+      const formatNote = document.createElement('div');
+      formatNote.className = 'lead-evidence-subnote';
+      formatNote.textContent = model.maskedFormatNote;
+      panel.appendChild(formatNote);
+    }
+
+    for (const item of model.items) {
+      const row = document.createElement('div');
+      row.className = 'lead-evidence-detail-row';
+
+      const label = document.createElement('div');
+      label.className = 'lead-evidence-detail-label';
+      label.textContent = item.label;
+      row.appendChild(label);
+
+      if (item.multiline) {
+        const pre = document.createElement('pre');
+        pre.className = 'lead-evidence-detail-pre';
+        pre.textContent = item.value;
+        row.appendChild(pre);
+      } else {
+        const val = document.createElement('div');
+        val.className = 'lead-evidence-detail-value';
+        val.textContent = item.value;
+        row.appendChild(val);
+      }
+
+      panel.appendChild(row);
+    }
+
+    if (model.truncationNotice !== undefined) {
+      const truncNotice = document.createElement('div');
+      truncNotice.className = 'lead-evidence-notice lead-evidence-truncation-notice';
+      truncNotice.textContent = model.truncationNotice;
+      panel.appendChild(truncNotice);
+    }
+
+    if (model.provenance.length > 0) {
+      const prov = document.createElement('div');
+      prov.className = 'lead-evidence-provenance';
+      prov.textContent = model.provenance;
+      panel.appendChild(prov);
+    }
+
+    return panel;
   }
 
   function isSafeCurlLead(lead: Lead): boolean {

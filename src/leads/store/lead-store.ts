@@ -1,5 +1,12 @@
 import type { Lead, LeadFamily, EvidenceTier, LeadPotential, LeadSensor, CredentialCheckResult, CredentialCheckStatus, CredentialProvider } from '../types';
-import { maskSecret, maskLocation, sha256Hex } from '../sieve/mask';
+import {
+  maskSecret,
+  maskLocation,
+  sha256Hex,
+  sanitizeEvidenceExcerpt,
+  isExcerptDisallowedLead,
+  MAX_EVIDENCE_EXCERPT_CHARS,
+} from '../sieve/mask';
 import { redactAllSecrets } from '../../shared/reporting/report-builder';
 import { calculateLeadPriority } from '../ranking/ranking';
 import { sanitizeFacts, sanitizeVerdict } from '../verify/sanitize';
@@ -262,6 +269,17 @@ export class LeadStore {
       ? redactAllSecrets(lead.resourceClass.slice(0, 64))
       : undefined;
     const mediaObservation = sanitizeMediaObservation(lead.mediaObservation, { includeIdentity: true });
+    const rawExcerpt = lead.evidence?.sanitizedExcerpt;
+    const excerptResult =
+      !isExcerptDisallowedLead(family, ruleId) &&
+      typeof rawExcerpt === 'string' &&
+      rawExcerpt.length > 0
+        ? sanitizeEvidenceExcerpt(
+            rawExcerpt,
+            MAX_EVIDENCE_EXCERPT_CHARS,
+            lead.evidence?.excerptTruncated === true,
+          )
+        : undefined;
 
     return {
       id,
@@ -278,6 +296,8 @@ export class LeadStore {
         location,
         ...(context !== undefined ? { context } : {}),
         ...(extractedNames !== undefined ? { extractedNames } : {}),
+        ...(excerptResult !== undefined ? { sanitizedExcerpt: excerptResult.excerpt } : {}),
+        ...(excerptResult !== undefined && excerptResult.truncated ? { excerptTruncated: true } : {}),
       },
       tags,
       scopeStatus,

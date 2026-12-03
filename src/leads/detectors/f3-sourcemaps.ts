@@ -1,5 +1,11 @@
 import type { Lead, Masked } from '../types';
-import { maskSecret, maskLocation } from '../sieve/mask';
+import {
+  maskSecret,
+  maskLocation,
+  sanitizeEvidenceExcerpt,
+  extractSanitizedExcerptWindow,
+  toExcerptEvidenceFields,
+} from '../sieve/mask';
 
 function nextLeadId(prefix: string): string {
   const uid = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
@@ -49,6 +55,11 @@ export function detectSourceMaps(
         preview: maskedTarget.length > 0 ? maskedTarget : maskSecret(smTarget),
         location: maskLocation(url),
         context: smHeader !== undefined ? 'SourceMap HTTP response header' : 'sourceMappingURL comment in script',
+        ...(smHeader !== undefined
+          ? toExcerptEvidenceFields(sanitizeEvidenceExcerpt(`SourceMap: ${maskedTarget}`))
+          : smCommentMatch !== null && smCommentMatch.index !== undefined
+            ? toExcerptEvidenceFields(extractSanitizedExcerptWindow(code, smCommentMatch.index, smCommentMatch[0].length, 160, 240))
+            : {}),
       },
       tags: ['sourcemap', 'recon'],
       scopeStatus,
@@ -115,6 +126,9 @@ export function detectSourceMaps(
           : 'Inline Data SourceMap') as Masked<string>,
         location: maskLocation(url),
         extractedNames: internalPaths.slice(0, 10).map(p => maskLocation(p)),
+        ...(hasInternalPaths
+          ? toExcerptEvidenceFields(sanitizeEvidenceExcerpt(internalPaths.map(p => maskLocation(p)).join('\n')))
+          : {}),
       },
       tags: hasInternalPaths ? ['sourcemap', 'internal-paths'] : ['sourcemap'],
       scopeStatus,

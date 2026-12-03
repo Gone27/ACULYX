@@ -1,5 +1,5 @@
 import type { Lead } from '../types';
-import { maskSecret, maskLocation } from '../sieve/mask';
+import { maskSecret, maskLocation, extractSanitizedExcerptWindow, toExcerptEvidenceFields } from '../sieve/mask';
 
 export type ParamCategory =
   | 'redirect'
@@ -268,6 +268,7 @@ export function detectReflectedInput(
           location: maskLocation(url),
           context: `Parameter reflection found in ${contextTag}. Snippet: ${snippet.slice(0, 80)}`,
           extractedNames: [paramName],
+          ...toExcerptEvidenceFields(extractSanitizedExcerptWindow(html, idx, paramVal.length, 240, 320)),
         },
         tags: ['reflected-input', contextTag, 'injection-lead'],
         scopeStatus,

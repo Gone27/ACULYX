@@ -1,5 +1,12 @@
 import type { Lead } from '../types';
-import { maskSecret, maskLocation } from '../sieve/mask';
+import {
+  maskSecret,
+  maskLocation,
+  sanitizeEvidenceExcerpt,
+  extractSanitizedExcerptWindow,
+  toExcerptEvidenceFields,
+  MAX_EVIDENCE_EXCERPT_CHARS,
+} from '../sieve/mask';
 
 const SENSITIVE_JSON_KEYS = /^(password|password_hash|passwd|hash|secret|token|ssn|social_security|dob|date_of_birth|role|isadmin|is_admin|internal_.*|private_key)$/i;
 
@@ -114,7 +121,8 @@ export function detectBodyLeads(
   ];
 
   for (const sig of errorSignatures) {
-    if (sig.regex.test(boundedBody)) {
+    const sigMatch = sig.regex.exec(boundedBody);
+    if (sigMatch !== null) {
       leads.push({
         id: nextLeadId('ERR-STACK'),
         ruleId: 'ERR-001',
@@ -129,6 +137,17 @@ export function detectBodyLeads(
           preview: maskSecret(`Disclosed ${sig.name}`),
           location: maskLocation(url),
           context: `Detected ${sig.name} in response body`,
+          ...toExcerptEvidenceFields(
+            extractSanitizedExcerptWindow(
+              boundedBody,
+              sigMatch.index,
+              sigMatch[0].length,
+              160,
+              1400,
+              MAX_EVIDENCE_EXCERPT_CHARS,
+              bodyTruncated,
+            ),
+          ),
         },
         tags: ['stack-trace', 'debug-page', 'error-disclosure'],
         scopeStatus,
@@ -218,6 +237,7 @@ export function detectBodyLeads(
         preview: maskSecret('Elasticsearch cluster info'),
         location: maskLocation(url),
         ...(truncationNote ? { context: truncationNote } : {}),
+        ...toExcerptEvidenceFields(sanitizeEvidenceExcerpt(boundedBody, MAX_EVIDENCE_EXCERPT_CHARS, bodyTruncated)),
       },
       tags: ['banner', 'elasticsearch'],
       scopeStatus,
@@ -252,6 +272,7 @@ export function detectBodyLeads(
         context: truncationNote
           ? `GraphQL introspection response body contains __schema and queryType (${truncationNote})`
           : 'GraphQL introspection response body contains __schema and queryType',
+        ...toExcerptEvidenceFields(sanitizeEvidenceExcerpt(boundedBody, MAX_EVIDENCE_EXCERPT_CHARS, bodyTruncated)),
       },
       tags: ['graphql', 'introspection', 'recon'],
       scopeStatus,

@@ -1,5 +1,5 @@
 import type { Lead } from '../types';
-import { maskSecret, maskLocation } from '../sieve/mask';
+import { maskSecret, maskLocation, extractSanitizedExcerptWindow, toExcerptEvidenceFields } from '../sieve/mask';
 
 const SEMANTIC_TAGS: Record<string, string> = {
   admin: 'admin',
@@ -99,6 +99,7 @@ export function detectEndpoints(
             location: maskLocation(url),
             context: `Discovered from network client call in script: ${match[0].slice(0, 50)}`,
             extractedNames: [path],
+            ...toExcerptEvidenceFields(extractSanitizedExcerptWindow(code, match.index, match[0].length, 160, 480)),
           },
           tags,
           scopeStatus,
@@ -137,6 +138,7 @@ export function detectEndpoints(
           preview: maskSecret(route),
           location: maskLocation(url),
           extractedNames: [route],
+          ...toExcerptEvidenceFields(extractSanitizedExcerptWindow(code, routeMatch.index, routeMatch[0].length, 160, 480)),
         },
         tags,
         scopeStatus,
@@ -184,6 +186,7 @@ export function detectEndpoints(
   }
 
   if (code.includes('/graphql') || gqlOps.length > 0 || code.includes('__schema') || code.includes('__typename')) {
+    const gqlExcerptIdx = code.search(/(?:query|mutation|subscription)\s+[A-Za-z0-9_]+\s*[{]|\/graphql|__schema|__typename/);
     leads.push({
       id: nextLeadId('END-GQL'),
       ruleId: 'END-003',
@@ -199,6 +202,9 @@ export function detectEndpoints(
         location: maskLocation(url),
         extractedNames: gqlOps,
         context: `Discovered ${gqlOps.length} GraphQL operation definitions`,
+        ...(gqlExcerptIdx >= 0
+          ? toExcerptEvidenceFields(extractSanitizedExcerptWindow(code, gqlExcerptIdx, 32, 160, 640))
+          : {}),
       },
       tags: ['graphql', 'api-endpoint'],
       scopeStatus,
