@@ -1,7 +1,7 @@
 /** Cache-Control + Cookie Rule with Bounded Precision. */
 
 import type { Finding, Hop } from '../../shared/types';
-import { sanitizeEvidence, isSensitiveCookie, parseCacheControl } from '../utils';
+import { sanitizeEvidence, isSensitiveCookie, parseCacheControl, getRawHeaderValues } from '../utils';
 
 const REFERENCE = 'https://owasp.org/www-project-secure-headers/#cache-control';
 const CACHE_CONTROL_HEADER = 'cache-control';
@@ -30,10 +30,10 @@ export function checkCacheCookie(
     return [];
   }
 
-  const cacheControlValue = finalHop.headers[CACHE_CONTROL_HEADER];
+  const rawCacheValues = getRawHeaderValues(finalHop, CACHE_CONTROL_HEADER);
   const fromCache = finalHop.fromCache === true;
 
-  if (cacheControlValue === undefined) {
+  if (rawCacheValues.length === 0) {
     return [{
       ruleId: 'CACHE-001',
       category: 'header',
@@ -52,7 +52,8 @@ export function checkCacheCookie(
     }];
   }
 
-  const cc = parseCacheControl(cacheControlValue);
+  const cacheControlValue = rawCacheValues.join(', ');
+  const cc = parseCacheControl(rawCacheValues);
 
   // Full compliance: exact no-store present (known-safe).
   if (cc.has('no-store')) {

@@ -75,14 +75,17 @@ export function computeScore(findings: Finding[], fromCache = false): ScoreResul
   const findingsByRule = new Map<string, Finding[]>();
 
   for (const finding of findings) {
-    // Info and pass severities as well as pass/not-observed/not-applicable outcomes do not penalise.
+    // Info/pass severities and non-penalizing outcomes do not deduct points.
+    // partial-coverage is excluded unless explicitly flagged scoreEligible (e.g. cached missing-header policy).
+    const uneligiblePartial =
+      finding.outcome === 'partial-coverage' && finding.scoreEligible !== true;
     if (
       finding.severity === 'pass' ||
       finding.severity === 'info' ||
       finding.outcome === 'pass' ||
       finding.outcome === 'not-observed' ||
       finding.outcome === 'not-applicable' ||
-      finding.outcome === 'partial-coverage'
+      uneligiblePartial
     ) {
       continue;
     }
@@ -99,11 +102,20 @@ export function computeScore(findings: Finding[], fromCache = false): ScoreResul
     if (!first) continue;
 
     const weightConfig = WEIGHTS.rules[ruleId];
-    let basePenalty = weightConfig?.penalty ?? 0;
+    const rawWeight = weightConfig?.penalty ?? 0;
+    let basePenalty = rawWeight;
+    const isCachedObservation =
+      fromCache && (first.outcome === 'partial-coverage' || first.scoreEligible === true);
+    const cacheDiscountEligible =
+      isCachedObservation &&
+      (ruleId.startsWith('CSP-001') ||
+        ruleId.startsWith('HSTS-001') ||
+        ruleId.startsWith('XFO-001') ||
+        ruleId.startsWith('CACHE-001'));
 
-    // Cache-discount: missing headers on a cached response are unverified
-    if (fromCache && (ruleId.startsWith('CSP-001') || ruleId.startsWith('HSTS-001') || ruleId.startsWith('XFO-001') || ruleId.startsWith('CACHE-001'))) {
-      basePenalty = Math.round(basePenalty * 0.5);
+    // Cache-discount: missing headers on a cached response are unverified (50% penalty discount).
+    if (cacheDiscountEligible) {
+      basePenalty = Math.round(rawWeight * 0.5);
     }
 
     // Multiple occurrences (e.g. multiple cookies) scale minimally rather than N*penalty
@@ -122,15 +134,24 @@ export function computeScore(findings: Finding[], fromCache = false): ScoreResul
 
     score -= allowableDeduction;
 
+    const cacheDiscount = cacheDiscountEligible ? Math.max(0, rawWeight - basePenalty) : 0;
     const countSuffix = ruleFindings.length > 1 ? ` (${ruleFindings.length} items affected)` : '';
-    const cacheSuffix = fromCache && basePenalty !== (weightConfig?.penalty ?? 0) ? ' [cached — unverified]' : '';
+    const cacheSuffix = cacheDiscountEligible
+      ? ` [cached — unverified, -${cacheDiscount}pt discount]`
+      : isCachedObservation
+        ? ' [cached — unverified]'
+        : '';
 
     breakdown.push({
       ruleId,
       title: `${first.title}${countSuffix}${cacheSuffix}`,
       severity: first.severity,
-      weight: weightConfig?.penalty ?? 0,
+      weight: rawWeight,
       penalty: allowableDeduction,
+      rawWeight,
+      appliedPenalty: allowableDeduction,
+      cacheDiscount,
+      fromCache: isCachedObservation,
     });
   }
 

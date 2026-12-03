@@ -1,5 +1,5 @@
 {
-  "version": "1.7.0",
+  "version": "1.8.0",
   "rules": {
     "HSTS-001": {
       "penalty": 20,
@@ -52,6 +52,42 @@
     "CSP-007": {
       "penalty": 3,
       "rationale": "base-uri absent - base-tag injection risk"
+    },
+    "CSP-002A": {
+      "penalty": 8,
+      "rationale": "script-src-attr unsafe-inline overrides script-src for inline event handlers"
+    },
+    "CSP-002E": {
+      "penalty": 10,
+      "rationale": "script-src-elem unsafe-inline overrides script-src for script elements"
+    },
+    "CSP-004B": {
+      "penalty": 4,
+      "rationale": "blob: in script-src weakens script origin allowlist"
+    },
+    "CSP-004E": {
+      "penalty": 8,
+      "rationale": "script-src-elem allows broad wildcard or scheme-only script sources"
+    },
+    "CSP-004H": {
+      "penalty": 3,
+      "rationale": "unsafe-hashes permits hashed inline event handlers"
+    },
+    "CSP-005W": {
+      "penalty": 8,
+      "rationale": "Wildcard frame-ancestors allows arbitrary framing and disables X-Frame-Options"
+    },
+    "CSP-008": {
+      "penalty": 0,
+      "rationale": "Informational heuristic - meta tag CSP detected without HTTP response header"
+    },
+    "CSP-011": {
+      "penalty": 0,
+      "rationale": "Informational - multiple enforced Content-Security-Policy policies present"
+    },
+    "COOKIE-REJECTED": {
+      "penalty": 0,
+      "rationale": "Informational - Set-Cookie header not observed in accessible cookie jar after bounded verification"
     },
     "CSP-009": {
       "penalty": 0,

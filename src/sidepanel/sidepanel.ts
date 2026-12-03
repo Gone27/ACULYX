@@ -41,6 +41,7 @@ import { SIDEPANEL_PORT_NAME, DEFAULT_SETTINGS } from '../shared/constants';
 import { SettingsService } from '../shared/settings';
 import { PermissionsService, patternFromOrigin } from '../background/permissions';
 import { isModeCaptureAllowed, isRestrictedUrl } from '../shared/gating';
+import { formatScoreBreakdownSummary } from '../shared/filters';
 import { registrableDomain } from '../rules/headers/subdomain-trust';
 import { bootstrapAppearance, applyAppearance } from '../shared/appearance';
 import {
@@ -1192,7 +1193,13 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     }
 
-    overviewScoreVal.textContent = currentTabState?.score !== undefined ? `${currentTabState.score}/100` : '—/100';
+    const hasCachedResp = currentTabState?.coverage?.hasCache === true;
+    overviewScoreVal.textContent = currentTabState?.score !== undefined
+      ? `${currentTabState.score}/100${hasCachedResp ? ' (cached)' : ''}`
+      : '—/100';
+    overviewScoreVal.title = currentTabState
+      ? formatScoreBreakdownSummary(currentTabState.scoreBreakdown, hasCachedResp)
+      : '';
     overviewQualityVal.textContent =
       currentTabState?.qualityScore !== undefined
         ? `Quality: ${currentTabState.qualityScore}/100`
@@ -1202,7 +1209,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (currentTabState?.coverage) {
       const cov = currentTabState.coverage;
       overviewHopsVal.textContent = `${cov.hopsCaptured} / ${cov.hopsExpected}`;
-      overviewCacheVal.textContent = cov.hasCache ? 'Active (Cached)' : 'None';
+      overviewCacheVal.textContent = cov.hasCache ? 'Active (Cached — 50% discount)' : 'None';
       overviewSwVal.textContent = cov.hasServiceWorker
         ? cov.serviceWorkerStatus === 'controlled'
           ? 'Controlled'

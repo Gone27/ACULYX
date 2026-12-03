@@ -26,13 +26,17 @@ interface CorpusCase<T> {
   input: T;
 }
 
-function makeHop(url: string, headers: Record<string, string>): Hop {
+function makeHop(
+  url: string,
+  headers: Record<string, string>,
+  rawHeaders?: Array<{ name: string; value: string }>,
+): Hop {
   return {
     requestId: 'corpus-req',
     url,
     status: 200,
     headers,
-    rawHeaders: Object.entries(headers).map(([name, value]) => ({ name, value })),
+    rawHeaders: rawHeaders ?? Object.entries(headers).map(([name, value]) => ({ name, value })),
     fromCache: false,
     isHstsUpgrade: false,
     capturedAt: 'onResponseStarted',
@@ -225,12 +229,102 @@ describe('P3 Precision & Recall Corpus Evaluation', () => {
           }],
         },
       },
+      // XCTO-001 / XFO-001 / REF-001 / CACHE-001 / CORS-002
+      {
+        name: 'Missing X-Content-Type-Options fires XCTO-001',
+        ruleId: 'XCTO-001',
+        classification: 'exact-config',
+        expectedFire: true,
+        input: { hop: makeHop('https://app.example/', {}) },
+      },
+      {
+        name: 'Duplicated XCTO nosniff, nosniff does not fire XCTO-001',
+        ruleId: 'XCTO-001',
+        classification: 'exact-config',
+        expectedFire: false,
+        input: { hop: makeHop('https://app.example/', { 'x-content-type-options': 'nosniff, nosniff' }) },
+      },
+      {
+        name: 'Missing XFO and no CSP frame-ancestors fires XFO-001',
+        ruleId: 'XFO-001',
+        classification: 'exact-config',
+        expectedFire: true,
+        input: { hop: makeHop('https://app.example/', { 'content-security-policy': "default-src 'self'" }) },
+      },
+      {
+        name: 'CSP frame-ancestors none suppresses XFO-001',
+        ruleId: 'XFO-001',
+        classification: 'exact-config',
+        expectedFire: false,
+        input: { hop: makeHop('https://app.example/', { 'content-security-policy': "default-src 'self'; frame-ancestors 'none'" }) },
+      },
+      {
+        name: 'Weak Referrer-Policy unsafe-url fires REF-001',
+        ruleId: 'REF-001',
+        classification: 'exact-config',
+        expectedFire: true,
+        input: { hop: makeHop('https://app.example/', { 'referrer-policy': 'unsafe-url' }) },
+      },
+      {
+        name: 'Strict Referrer-Policy strict-origin-when-cross-origin passes REF-001',
+        ruleId: 'REF-001',
+        classification: 'exact-config',
+        expectedFire: false,
+        input: { hop: makeHop('https://app.example/', { 'referrer-policy': 'strict-origin-when-cross-origin' }) },
+      },
+      {
+        name: 'Specific cross-origin ACAO without Vary: Origin fires CORS-002',
+        ruleId: 'CORS-002',
+        classification: 'exact-config',
+        expectedFire: true,
+        input: { hop: makeApiHop('https://api.example/data', { 'access-control-allow-origin': 'https://partner.example' }) },
+      },
+      {
+        name: 'Specific cross-origin ACAO with Vary: Origin passes CORS-002',
+        ruleId: 'CORS-002',
+        classification: 'exact-config',
+        expectedFire: false,
+        input: { hop: makeApiHop('https://api.example/data', { 'access-control-allow-origin': 'https://partner.example', vary: 'Origin' }) },
+      },
+      {
+        name: 'Public Cache-Control with Set-Cookie sensitive cookie fires CACHE-001',
+        ruleId: 'CACHE-001',
+        classification: 'heuristic',
+        expectedFire: true,
+        input: {
+          hop: makeHop(
+            'https://app.example/',
+            { 'cache-control': 'public, max-age=3600' },
+            [
+              { name: 'Cache-Control', value: 'public, max-age=3600' },
+              { name: 'Set-Cookie', value: 'session_id=[REDACTED]; Path=/; Secure; HttpOnly' },
+            ],
+          ),
+        },
+      },
+      {
+        name: 'Private no-store Cache-Control with sensitive cookie does not fire CACHE-001',
+        ruleId: 'CACHE-001',
+        classification: 'heuristic',
+        expectedFire: false,
+        input: {
+          hop: makeHop(
+            'https://app.example/',
+            { 'cache-control': 'no-store, private' },
+            [
+              { name: 'Cache-Control', value: 'no-store, private' },
+              { name: 'Set-Cookie', value: 'session_id=[REDACTED]; Path=/; Secure; HttpOnly' },
+            ],
+          ),
+        },
+      },
     ];
 
     const byClass: Record<string, Array<{ expected: boolean; actual: boolean }>> = {
       'exact-config': [],
       heuristic: [],
     };
+    const byRule: Record<string, Array<{ expected: boolean; actual: boolean }>> = {};
 
     for (const c of cases) {
       const findings = 'method' in c.input.hop
@@ -245,6 +339,9 @@ describe('P3 Precision & Recall Corpus Evaluation', () => {
         (f) => f.ruleId === c.ruleId && f.outcome !== 'pass',
       );
       byClass[c.classification]?.push({ expected: c.expectedFire, actual: actualFired });
+      const ruleList = byRule[c.ruleId] ?? [];
+      ruleList.push({ expected: c.expectedFire, actual: actualFired });
+      byRule[c.ruleId] = ruleList;
     }
 
     const exactMetrics = computeMetrics(byClass['exact-config'] ?? []);
@@ -252,11 +349,19 @@ describe('P3 Precision & Recall Corpus Evaluation', () => {
 
     expect(exactMetrics.precision).toBe(1);
     expect(exactMetrics.recall).toBe(1);
-    expect(exactMetrics.tp).toBeGreaterThanOrEqual(4);
-    expect(exactMetrics.tn).toBeGreaterThanOrEqual(4);
+    expect(exactMetrics.tp).toBeGreaterThanOrEqual(8);
+    expect(exactMetrics.tn).toBeGreaterThanOrEqual(8);
 
     expect(heuristicMetrics.precision).toBe(1);
     expect(heuristicMetrics.recall).toBe(1);
+    expect(heuristicMetrics.tp).toBeGreaterThanOrEqual(3);
+    expect(heuristicMetrics.tn).toBeGreaterThanOrEqual(3);
+
+    for (const outcomes of Object.values(byRule)) {
+      const m = computeMetrics(outcomes);
+      expect(m.precision).toBe(1);
+      expect(m.recall).toBe(1);
+    }
   });
 
   it('keeps secret placeholders/public keys free of high/critical FPs and ensures heuristics stay unconfirmed', () => {

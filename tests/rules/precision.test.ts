@@ -121,26 +121,80 @@ describe('Bounded Rule Precision Audit', () => {
     });
   });
 
-  describe('Cache & Ambiguous Context Non-Penalization', () => {
-    it('emits partial-coverage on cached response with missing headers', () => {
-      const cachedHop = makeHop({}, { fromCache: true });
-      const output = runRules({
-        hops: [cachedHop],
-        cookies: [],
-        origin: 'https://example.com',
+  describe('Cache Scoring Policy A (50% Missing-Header Discount via scoreEligible)', () => {
+    it('emits partial-coverage with scoreEligible=true on cached missing headers and applies documented 50% discount', () => {
+      const cachedHop = makeHop({}, {
+        fromCache: true,
+        rawHeaders: [{ name: 'Set-Cookie', value: 'session=abc; Path=/; HttpOnly' }],
+      });
+      const uncachedHop = makeHop({}, {
+        fromCache: false,
+        rawHeaders: [{ name: 'Set-Cookie', value: 'session=abc; Path=/; HttpOnly' }],
       });
 
-      const cspFinding = output.findings.find((f) => f.ruleId === 'CSP-001');
-      expect(cspFinding).toBeDefined();
-      if (cspFinding !== undefined) {
-        expect(cspFinding.outcome).toBe('partial-coverage');
-        expect(cspFinding.limitations).toBeDefined();
-        expect(cspFinding.limitations?.[0]).toContain('browser cache');
+      const cachedOut = runRules({ hops: [cachedHop], cookies: [], origin: 'https://example.com' });
+      const uncachedOut = runRules({ hops: [uncachedHop], cookies: [], origin: 'https://example.com' });
+
+      for (const ruleId of ['HSTS-001', 'CSP-001', 'XFO-001', 'CACHE-001'] as const) {
+        const cachedFinding = cachedOut.findings.find((f) => f.ruleId === ruleId);
+        expect(cachedFinding).toBeDefined();
+        expect(cachedFinding?.outcome).toBe('partial-coverage');
+        expect(cachedFinding?.scoreEligible).toBe(true);
+        expect(cachedFinding?.limitations?.join(' ')).toContain('cache');
+
+        const cachedRow = cachedOut.breakdown.find((b) => b.ruleId === ruleId);
+        const uncachedRow = uncachedOut.breakdown.find((b) => b.ruleId === ruleId);
+        expect(cachedRow).toBeDefined();
+        expect(uncachedRow).toBeDefined();
+        expect(cachedRow?.fromCache).toBe(true);
+        expect(cachedRow?.rawWeight).toBe(uncachedRow?.weight);
+        expect(cachedRow?.appliedPenalty).toBe(Math.round((uncachedRow?.weight ?? 0) * 0.5));
+        expect(cachedRow?.cacheDiscount).toBe((uncachedRow?.weight ?? 0) - Math.round((uncachedRow?.weight ?? 0) * 0.5));
+        expect(cachedRow?.title).toContain('[cached — unverified');
       }
 
-      // partial-coverage must not penalize the score
-      expect(output.score).toBe(100);
-      expect(output.grade).toBe('A');
+      // Missing HSTS-001 (20->10), CSP-001 (20->10), XFO-001 (8->4), XCTO-001 (8), REF-001 (5), CACHE-001 (5->3)
+      expect(cachedOut.score).toBeLessThan(100);
+      expect(cachedOut.score).toBeGreaterThan(uncachedOut.score);
+      expect(cachedOut.grade).not.toBe('A');
+    });
+
+    it('keeps non-cache partial-coverage findings (scoreEligible unset) non-penalizing', () => {
+      const out = runRules({
+        hops: [
+          makeHop({
+            'strict-transport-security': 'max-age=31536000; includeSubDomains',
+            'content-security-policy': "default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+            'x-content-type-options': 'nosniff',
+            'referrer-policy': 'strict-origin-when-cross-origin',
+            'cross-origin-opener-policy': 'same-origin',
+            'origin-agent-cluster': '?1',
+          }, { url: 'https://example.com/start' }),
+          makeHop({
+            'strict-transport-security': 'max-age=31536000; includeSubDomains',
+            'content-security-policy': "default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+            'x-content-type-options': 'nosniff',
+            'referrer-policy': 'strict-origin-when-cross-origin',
+            'cross-origin-opener-policy': 'same-origin',
+            'origin-agent-cluster': '?1',
+          }, { url: 'https://example.com/end' }),
+        ],
+        cookies: [],
+        origin: 'https://example.com',
+        captureFindings: [{
+          ruleId: 'CSP-001',
+          category: 'header',
+          severity: 'high',
+          title: 'Synthetic partial coverage without cache eligibility',
+          evidence: 'SW interception',
+          recommendation: 'Inspect live origin',
+          reference: 'https://example.com',
+          outcome: 'partial-coverage',
+        }],
+      });
+      expect(out.score).toBe(100);
+      expect(out.grade).toBe('A');
+      expect(out.breakdown).toHaveLength(0);
     });
 
     it('exempts non-sensitive cookies from Cache-Control: no-store requirement', () => {

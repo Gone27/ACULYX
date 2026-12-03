@@ -139,6 +139,10 @@ export function sanitizeStateForExport(state: TabState): TabState {
             severity: sb.severity,
             weight: sb.weight,
             penalty: sb.penalty,
+            ...(sb.rawWeight !== undefined ? { rawWeight: sb.rawWeight } : {}),
+            ...(sb.appliedPenalty !== undefined ? { appliedPenalty: sb.appliedPenalty } : {}),
+            ...(sb.cacheDiscount !== undefined ? { cacheDiscount: sb.cacheDiscount } : {}),
+            ...(sb.fromCache !== undefined ? { fromCache: sb.fromCache } : {}),
           };
           const sbExt = sb as ExtensibleBreakdown;
           if (typeof sbExt.notes === 'string') {

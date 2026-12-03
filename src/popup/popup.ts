@@ -21,7 +21,7 @@ import { POPUP_PORT_NAME, SEVERITY_ORDER } from '../shared/constants';
 import { SettingsService } from '../shared/settings';
 import { PermissionsService, patternFromOrigin } from '../background/permissions';
 import { isModeCaptureAllowed } from '../shared/gating';
-import { selectVisibleFindings } from '../shared/filters';
+import { selectVisibleFindings, formatScoreBreakdownSummary } from '../shared/filters';
 import { applyAppearance } from '../shared/appearance';
 import {
   MAX_SMOKE_ENTRANCES,
@@ -345,7 +345,10 @@ function renderState(state: TabState): void {
       );
     }
 
-    scoreText.textContent = `Score: ${state.score}/100`;
+    scoreText.textContent = state.coverage?.hasCache === true
+      ? `Score: ${state.score}/100 (cached)`
+      : `Score: ${state.score}/100`;
+    scoreText.title = formatScoreBreakdownSummary(state.scoreBreakdown, state.coverage?.hasCache === true);
     qualityScoreText.textContent = `Quality: ${state.qualityScore ?? 100}/100 (${state.qualityGrade ?? 'A'})`;
   }
   originText.textContent = state.origin;
@@ -381,7 +384,7 @@ function renderCoverage(
   }
 
   if (coverage.isRestricted) warnings.push('Restricted page');
-  if (coverage.hasCache) warnings.push('⚠ Cached response');
+  if (coverage.hasCache) warnings.push('⚠ Cached response (unverified; 50% missing-header discount)');
   if (coverage.metaCspFound) warnings.push('Meta CSP present');
 
   const headersDiffer = hops.some((h) => h.headersDiffer);

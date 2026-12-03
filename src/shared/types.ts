@@ -129,6 +129,8 @@ export interface Finding {
   confidence?: 'deterministic' | 'heuristic';
   provenance?: FindingProvenance;
   outcome?: FindingOutcome;
+  /** Explicitly permits scoring a partial-coverage finding (such as a cached hop missing-header observation at discounted penalty). */
+  scoreEligible?: boolean | undefined;
   limitations?: string[] | undefined;
   scopeStatus?: ScopeStatus | undefined;
 }
@@ -173,6 +175,14 @@ export interface ScoreBreakdown {
   weight: number;
   /** Points actually deducted (0 = finding is pass or weight is 0). */
   penalty: number;
+  /** Raw configured weight before cache discount/capping. */
+  rawWeight?: number | undefined;
+  /** Final points deducted after cache discount and category cap. */
+  appliedPenalty?: number | undefined;
+  /** Points discounted due to cached-response evidence (0 when uncached or full weight applies). */
+  cacheDiscount?: number | undefined;
+  /** True when the rule penalty was derived from a cached response. */
+  fromCache?: boolean | undefined;
 }
 
 // ─── Coverage & Ledger ────────────────────────────────────────────────────────

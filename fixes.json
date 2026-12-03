@@ -356,6 +356,46 @@
       "summary": "Move CSP from a <meta> tag to a Content-Security-Policy HTTP response header.",
       "recommendation": "Move the CSP policy from a <meta> tag to a Content-Security-Policy HTTP response header. The HTTP header provides broader enforcement (navigation, workers, plugins) and should be the primary delivery mechanism. Keep the meta tag as a supplementary signal only.",
       "reference": "https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Content-Security-Policy#meta"
+    },
+    "CSP-002A": {
+      "summary": "Remove unsafe-inline from script-src-attr.",
+      "snippet": "Content-Security-Policy: script-src-attr 'none'",
+      "note": "Avoid inline event handler attributes unless explicitly protected by strict-dynamic or unsafe-hashes."
+    },
+    "CSP-002E": {
+      "summary": "Remove unsafe-inline from script-src-elem.",
+      "snippet": "Content-Security-Policy: script-src-elem 'self' 'nonce-<random-per-response>'",
+      "note": "Use nonces or hashes for inline script elements instead of unsafe-inline."
+    },
+    "CSP-004B": {
+      "summary": "Remove the blob: scheme from script execution directives unless explicitly required.",
+      "snippet": "Content-Security-Policy: default-src 'self'; script-src 'self'",
+      "note": "Allowing blob: script URLs can let script gadgets execute dynamically synthesized scripts."
+    },
+    "CSP-004E": {
+      "summary": "Replace wildcard or scheme-only sources in script-src-elem with explicit origins.",
+      "snippet": "Content-Security-Policy: script-src-elem 'self' https://static.example.com",
+      "note": "Restrict script element sources to specific trusted hosts or use nonces with strict-dynamic."
+    },
+    "CSP-004H": {
+      "summary": "Replace unsafe-hashes with event listeners in external scripts where practical.",
+      "snippet": "Content-Security-Policy: script-src 'self' 'nonce-<random-per-response>'",
+      "note": "unsafe-hashes broadens execution to hashed inline event handlers."
+    },
+    "CSP-005W": {
+      "summary": "Replace wildcard frame-ancestors * with an explicit framing allowlist.",
+      "snippet": "Content-Security-Policy: frame-ancestors 'self'",
+      "note": "frame-ancestors * overrides X-Frame-Options and permits any origin to embed the page."
+    },
+    "CSP-011": {
+      "summary": "Verify that all layered Content-Security-Policy headers are intentional.",
+      "snippet": "Content-Security-Policy: default-src 'self'; object-src 'none'; frame-ancestors 'self'",
+      "note": "Browsers enforce the intersection of multiple enforced CSP headers."
+    },
+    "COOKIE-REJECTED": {
+      "summary": "Inspect why the Set-Cookie header did not persist into the accessible cookie jar.",
+      "snippet": "Set-Cookie: <name>=<value>; Path=/; Secure; HttpOnly; SameSite=Lax",
+      "note": "Browsers reject __Host-/__Secure- cookies without required attributes, SameSite=None without Secure, or overlong expiry."
     }
   }
 }

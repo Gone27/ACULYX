@@ -110,4 +110,81 @@ describe('P0 Content Script Standalone Packaging & Classic Syntax', () => {
       }).not.toThrow();
     });
   }
+
+  it('keeps main-world window.eval hook as a strict pass-through taint observer (AMO audit check)', () => {
+    const srcPath = path.join(PROJECT_ROOT, 'src/content/main-world-hooks.ts');
+    const src = fs.readFileSync(srcPath, 'utf8');
+
+    // Constrained pass-through contract: saves original window.eval, checks taint on code,
+    // and delegates exclusively to origEval without evaluating extension-supplied scripts.
+    expect(src).toContain('const origEval = window.eval;');
+    expect(src).toContain("checkTaint(code, 'window.eval');");
+    expect(src).toContain('return origEval.call(this, code);');
+
+    const distFirefoxPath = path.join(PROJECT_ROOT, 'dist-firefox/content/main-world-hooks.js');
+    if (fs.existsSync(distFirefoxPath)) {
+      const code = fs.readFileSync(distFirefoxPath, 'utf8');
+      let evalCalls = 0;
+      const recordedArgs: unknown[] = [];
+      const dispatchedEvents: Array<{ type: string; detail: unknown }> = [];
+      const mockWindow: Record<string, unknown> = {
+        eval: (arg: unknown) => {
+          evalCalls += 1;
+          recordedArgs.push(arg);
+          return 'passthru-result';
+        },
+        setTimeout: () => 1,
+        name: '',
+        location: { search: '?q=probe1234', hash: '' },
+        document: { referrer: '' },
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        dispatchEvent: (ev: { type: string; detail: unknown }) => {
+          dispatchedEvents.push(ev);
+          return true;
+        },
+      };
+      mockWindow.window = mockWindow;
+
+      const sandbox: Record<string, unknown> = {
+        window: mockWindow,
+        document: { referrer: '', cookie: '', createElement: () => ({}) },
+        location: mockWindow.location,
+        CustomEvent: class {
+          type: string;
+          detail: unknown;
+          constructor(type: string, init?: { detail?: unknown }) {
+            this.type = type;
+            this.detail = init?.detail;
+          }
+        },
+        Element: class {},
+        Object,
+        Function,
+        String,
+        Number,
+        Boolean,
+        Array,
+        Set,
+        Map,
+        RegExp,
+        URLSearchParams,
+        decodeURIComponent,
+        parseInt,
+      };
+      sandbox.globalThis = sandbox;
+      sandbox.window = mockWindow;
+
+      vm.runInNewContext(code, sandbox, { filename: 'main-world-hooks.js' });
+      // Installing the hook itself must never invoke eval()
+      expect(evalCalls).toBe(0);
+
+      // Calling the wrapped eval passes through cleanly to origEval
+      const wrappedEval = mockWindow.eval as (arg: unknown) => unknown;
+      const out = wrappedEval('probe1234');
+      expect(out).toBe('passthru-result');
+      expect(evalCalls).toBe(1);
+      expect(recordedArgs).toEqual(['probe1234']);
+    }
+  });
 });

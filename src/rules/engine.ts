@@ -88,6 +88,7 @@ export function runRules(input: RuleInput): RuleOutput {
     ...f,
     provenance: 'redirect' as const,
     outcome: 'partial-coverage' as const,
+    scoreEligible: false,
     limitations: ['Observed across redirect hops; intermediate hops may have different policy boundaries.'],
     scopeStatus: scopeEngine !== undefined ? scopeEngine.classify(f.sourceUrl ?? finalHop.url) : undefined,
   }));
@@ -147,16 +148,25 @@ export function runRules(input: RuleInput): RuleOutput {
       finding.title.includes('(name-based heuristic)');
     const isPass = finding.severity === 'info' || finding.severity === 'pass';
     const targetUrl = finding.sourceUrl ?? finalHop.url;
+    const outcome =
+      finding.outcome ?? (isPass ? 'pass' : (finalHop.fromCache ? 'partial-coverage' : 'fail'));
+    const cachedEligible =
+      finalHop.fromCache === true &&
+      !isPass &&
+      finding.provenance !== 'redirect' &&
+      outcome === 'partial-coverage';
+    const scoreEligible =
+      finding.scoreEligible !== undefined ? finding.scoreEligible : cachedEligible ? true : undefined;
     return {
       ...finding,
       sourceUrl: targetUrl,
       provenance: finding.provenance ?? 'response-header',
       confidence:
         finding.confidence ?? (isHeuristic ? 'heuristic' : 'deterministic'),
-      outcome:
-        finding.outcome ?? (isPass ? 'pass' : (finalHop.fromCache ? 'partial-coverage' : 'fail')),
+      outcome,
+      ...(scoreEligible !== undefined ? { scoreEligible } : {}),
       limitations: finding.limitations ?? (finalHop.fromCache
-        ? ['Response served from browser cache; header presence unverified.']
+        ? ['Response served from browser cache; header presence unverified (missing-header score penalty discounted 50%).']
         : ['Passive analysis only; no active probes or exploit verification executed.']),
       scopeStatus: finding.scopeStatus ?? (scopeEngine !== undefined ? scopeEngine.classify(targetUrl) : undefined),
     };

@@ -3,7 +3,53 @@ import { maskSecret, maskLocation } from '../sieve/mask';
 
 const SENSITIVE_JSON_KEYS = /^(password|password_hash|passwd|hash|secret|token|ssn|social_security|dob|date_of_birth|role|isadmin|is_admin|internal_.*|private_key)$/i;
 
-export const MAX_BODY_BYTES = 512 * 1024; // 512 KB bound
+export const MAX_BODY_BYTES = 512 * 1024; // 512 KiB UTF-8 byte bound
+
+const utf8Encoder = new TextEncoder();
+
+/**
+ * Truncates `input` cleanly at <= `maxBytes` UTF-8 bytes without splitting surrogate pairs.
+ */
+export function boundBodyByUtf8Bytes(
+  input: string,
+  maxBytes: number = MAX_BODY_BYTES,
+): { text: string; truncated: boolean; byteLength: number } {
+  if (maxBytes <= 0 || input.length === 0) {
+    return { text: '', truncated: input.length > 0, byteLength: 0 };
+  }
+  // Worst-case UTF-8 expansion is 3 bytes per BMP code unit (surrogate pairs are 2 units -> 4 bytes).
+  if (input.length * 3 <= maxBytes) {
+    const byteLength = utf8Encoder.encode(input).byteLength;
+    return { text: input, truncated: false, byteLength };
+  }
+  const fullBytes = utf8Encoder.encode(input).byteLength;
+  if (fullBytes <= maxBytes) {
+    return { text: input, truncated: false, byteLength: fullBytes };
+  }
+  let lo = 0;
+  let hi = input.length;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (utf8Encoder.encode(input.slice(0, mid)).byteLength <= maxBytes) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  // Avoid splitting a trailing high surrogate from its low surrogate.
+  if (lo > 0) {
+    const code = input.charCodeAt(lo - 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      lo--;
+    }
+  }
+  const sliced = input.slice(0, lo);
+  return {
+    text: sliced,
+    truncated: true,
+    byteLength: utf8Encoder.encode(sliced).byteLength,
+  };
+}
 
 function nextLeadId(prefix: string): string {
   const uid = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
@@ -21,7 +67,10 @@ export function detectBodyLeads(
   const leads: Lead[] = [];
   if (!body || typeof body !== 'string') return leads;
 
-  const boundedBody = body.length > MAX_BODY_BYTES ? body.slice(0, MAX_BODY_BYTES) : body;
+  const { text: boundedBody, truncated: bodyTruncated } = boundBodyByUtf8Bytes(body, MAX_BODY_BYTES);
+  const truncationNote = bodyTruncated
+    ? `analysis of body prefix only (truncated at ${MAX_BODY_BYTES} UTF-8 bytes; content beyond cap not inspected)`
+    : null;
 
   const origin = (() => {
     try {
@@ -151,8 +200,8 @@ export function detectBodyLeads(
     }
   }
 
-  // 3. TECH-001: Banner fingerprints
-  if (body.includes('"cluster_name"') && body.includes('"version"')) {
+  // 3. TECH-001: Banner fingerprints (strictly against boundedBody)
+  if (boundedBody.includes('"cluster_name"') && boundedBody.includes('"version"')) {
     leads.push({
       id: nextLeadId('TECH-ELASTIC'),
       ruleId: 'TECH-001',
@@ -162,10 +211,13 @@ export function detectBodyLeads(
       confidence: 1.0,
       title: 'Elasticsearch Cluster Banner Disclosed',
       needs: ['reconnaissance only'],
-      doesNotProve: ['unauthenticated Elasticsearch access'],
+      doesNotProve: truncationNote
+        ? ['unauthenticated Elasticsearch access', truncationNote]
+        : ['unauthenticated Elasticsearch access'],
       evidence: {
         preview: maskSecret('Elasticsearch cluster info'),
         location: maskLocation(url),
+        ...(truncationNote ? { context: truncationNote } : {}),
       },
       tags: ['banner', 'elasticsearch'],
       scopeStatus,
@@ -176,11 +228,11 @@ export function detectBodyLeads(
     });
   }
 
-  // 3. GQL-001: GraphQL Introspection Enabled
+  // 4. GQL-001: GraphQL Introspection Enabled (strictly against boundedBody)
   if (
-    (contentType.toLowerCase().includes('application/json') || body.trim().startsWith('{')) &&
-    body.includes('__schema') &&
-    body.includes('queryType')
+    (contentType.toLowerCase().includes('application/json') || boundedBody.trimStart().startsWith('{')) &&
+    boundedBody.includes('__schema') &&
+    boundedBody.includes('queryType')
   ) {
     leads.push({
       id: nextLeadId('GQL-INTROSPECT'),
@@ -191,17 +243,21 @@ export function detectBodyLeads(
       confidence: 0.9,
       title: 'GraphQL Introspection Enabled in Production',
       needs: ['confirm schema maps sensitive types/mutations not intended for clients'],
-      doesNotProve: ['exploitable query or mutation accessible without authorization'],
+      doesNotProve: truncationNote
+        ? ['exploitable query or mutation accessible without authorization', truncationNote]
+        : ['exploitable query or mutation accessible without authorization'],
       evidence: {
         preview: maskSecret('__schema response detected'),
         location: maskLocation(url),
-        context: 'GraphQL introspection response body contains __schema and queryType',
+        context: truncationNote
+          ? `GraphQL introspection response body contains __schema and queryType (${truncationNote})`
+          : 'GraphQL introspection response body contains __schema and queryType',
       },
       tags: ['graphql', 'introspection', 'recon'],
       scopeStatus,
       timestamp: Date.now(),
       origin,
-      url,
+      url: maskLocation(url),
       sourceSensor: 'S1',
       remediation: 'Disable GraphQL introspection in production environments. Use query allowlisting or persisted queries instead.',
     });

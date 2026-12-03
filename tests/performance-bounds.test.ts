@@ -14,6 +14,7 @@
 
 import { describe, it, expect } from 'vitest';
 import { BroadcastCoalescer, WriteBatcher } from '../src/shared/coalescer';
+import { boundBodyByUtf8Bytes, detectBodyLeads, MAX_BODY_BYTES } from '../src/leads/detectors/f7-body';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -268,5 +269,47 @@ describe('Performance: Bounded memory under rapid message sends', () => {
     }
 
     expect(queue.length).toBeLessThanOrEqual(MAX_QUEUE);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 6. F7 Body Detector — Strict UTF-8 Byte Bound (ASCII & Multibyte)
+// ---------------------------------------------------------------------------
+
+describe('Performance & Bounds: F7 detectBodyLeads 512 KiB UTF-8 byte cap', () => {
+  it('enforces byteLength <= MAX_BODY_BYTES for multibyte UTF-8 and preserves surrogate pairs', () => {
+    const emojiPad = '🔥'.repeat(140_000); // 280,000 UTF-16 code units, 560,000 UTF-8 bytes (> 512 KiB)
+    const bounded = boundBodyByUtf8Bytes(emojiPad, MAX_BODY_BYTES);
+    expect(bounded.truncated).toBe(true);
+    expect(bounded.byteLength).toBeLessThanOrEqual(MAX_BODY_BYTES);
+    // Must not leave an unpaired high surrogate at the end
+    const lastCode = bounded.text.charCodeAt(bounded.text.length - 1);
+    expect(lastCode < 0xd800 || lastCode > 0xdbff).toBe(true);
+  });
+
+  it('ignores TECH-001, GQL-001, and ERR-001 indicators located strictly beyond MAX_BODY_BYTES (ASCII & multibyte)', () => {
+    const asciiPrefix = 'a'.repeat(MAX_BODY_BYTES + 1024);
+    const tailPayload =
+      '\n{"cluster_name":"es-prod","version":{"number":"8.0"},"__schema":{"queryType":{"name":"Query"}}}\nWerkzeug Debugger';
+
+    const t0 = Date.now();
+    const asciiLeads = detectBodyLeads(asciiPrefix + tailPayload, 'application/json', 'https://api.example.com/status');
+    const mbPrefix = 'あ'.repeat(180_000); // 540,000 UTF-8 bytes (< 524,288 chars, > 512 KiB bytes)
+    const mbLeads = detectBodyLeads(mbPrefix + tailPayload, 'application/json', 'https://api.example.com/status');
+    const elapsedMs = Date.now() - t0;
+
+    expect(asciiLeads).toHaveLength(0);
+    expect(mbLeads).toHaveLength(0);
+    expect(elapsedMs).toBeLessThan(250);
+  });
+
+  it('surfaces truncation note when a valid lead appears in prefix of an oversized body', () => {
+    const prefixLead = '{"__schema":{"queryType":{"name":"Query"}}}';
+    const oversized = prefixLead + ' '.repeat(MAX_BODY_BYTES + 512);
+    const leads = detectBodyLeads(oversized, 'application/json', 'https://api.example.com/graphql?secret=123');
+    const gql = leads.find((l) => l.ruleId === 'GQL-001');
+    expect(gql).toBeDefined();
+    expect(gql?.doesNotProve.join(' ')).toContain('truncated');
+    expect(gql?.url).not.toContain('secret=123');
   });
 });

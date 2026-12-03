@@ -57,7 +57,10 @@ export function checkDuplicateHeaders(hop: Hop): Finding[] {
  * Safely extracts all raw header values for a given header name from Hop.
  * Falls back to hop.headers if rawHeaders is absent or empty.
  */
-export function getRawHeaderValues(hop: Hop, name: string): string[] {
+export function getRawHeaderValues(
+  hop: { headers: Record<string, string>; rawHeaders?: Array<{ name: string; value: string }> },
+  name: string,
+): string[] {
   const target = name.toLowerCase();
   const values: string[] = [];
   if (Array.isArray(hop.rawHeaders)) {
@@ -280,16 +283,15 @@ export function headersDiffer(
  */
 export function parseCspDirectives(csp: string): Map<string, string> {
   const directives = new Map<string, string>();
-  // Split on ; but handle edge cases with trailing whitespace
+  // Per W3C CSP Level 3 §2.2.1: first directive wins; duplicate directive names in the same policy are ignored.
   for (const part of csp.split(';')) {
     const trimmed = part.trim();
     if (trimmed.length === 0) continue;
-    const spaceIdx = trimmed.indexOf(' ');
-    if (spaceIdx === -1) {
-      directives.set(trimmed.toLowerCase(), '');
-    } else {
-      const name = trimmed.slice(0, spaceIdx).toLowerCase();
-      const value = trimmed.slice(spaceIdx + 1).trim();
+    const match = /^([^\s]+)(?:\s+([\s\S]*))?$/.exec(trimmed);
+    if (!match) continue;
+    const name = (match[1] ?? '').toLowerCase();
+    const value = (match[2] ?? '').trim();
+    if (name.length > 0 && !directives.has(name)) {
       directives.set(name, value);
     }
   }
@@ -384,7 +386,7 @@ export function hasCspBypassProtection(sourceList: string): {
 } {
   const hasNonce = NONCE_RE.test(sourceList);
   const hasHash = HASH_RE.test(sourceList);
-  const hasStrictDynamic = sourceList.includes("'strict-dynamic'");
+  const hasStrictDynamic = /(?:^|\s)'strict-dynamic'(?=\s|$)/i.test(sourceList);
   const isModernStrict = hasNonce || hasHash || hasStrictDynamic;
   return { hasNonce, hasHash, hasStrictDynamic, isModernStrict };
 }
