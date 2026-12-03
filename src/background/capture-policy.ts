@@ -88,16 +88,11 @@ export interface CanCollectOptions {
   snapshot?: CapturePolicySnapshot | undefined;
 }
 
-/**
- * Authoritative shared gate for client-side DOM & S3 sensor injection and message receipt.
- * Ensures that if monitoring is Off, permissions are revoked, tab is incognito,
- * generation is stale, leads are disabled, or target is out-of-scope, sensor collection
- * is immediately rejected without mutating state or persisting leads.
- */
-export function canCollectForTab(
+function evaluateTabCollectionGate(
   tabId: number | undefined,
   url: string,
-  options: CanCollectOptions = {},
+  options: CanCollectOptions,
+  feature: 'leads' | 'media' | 'any',
 ): boolean {
   if (!url || isRestrictedUrl(url)) return false;
 
@@ -116,7 +111,11 @@ export function canCollectForTab(
   // 3. Settings check
   if (options.settings) {
     if (options.settings.monitoringMode === 'off') return false;
-    if (options.settings.leadsEnabled !== true) return false;
+    const leadsOn = options.settings.leadsEnabled === true;
+    const mediaOn = options.settings.mediaDetectionEnabled !== false;
+    if (feature === 'leads' && !leadsOn) return false;
+    if (feature === 'media' && !mediaOn) return false;
+    if (feature === 'any' && !leadsOn && !mediaOn) return false;
 
     // 4. Scope policy check
     if (
@@ -148,6 +147,44 @@ export function canCollectForTab(
   }
 
   return true;
+}
+
+/**
+ * Authoritative shared gate for client-side DOM & S3 sensor injection and message receipt.
+ * Ensures that if monitoring is Off, permissions are revoked, tab is incognito,
+ * generation is stale, leads are disabled, or target is out-of-scope, sensor collection
+ * is immediately rejected without mutating state or persisting leads.
+ */
+export function canCollectForTab(
+  tabId: number | undefined,
+  url: string,
+  options: CanCollectOptions = {},
+): boolean {
+  return evaluateTabCollectionGate(tabId, url, options, 'leads');
+}
+
+/**
+ * Authoritative gate for passive Media & Documents DOM inventory collection.
+ * Independently controlled by `mediaDetectionEnabled` while remaining subordinate
+ * to Monitoring Off, incognito isolation, stale generations, scope, and permissions.
+ */
+export function canCollectMediaForTab(
+  tabId: number | undefined,
+  url: string,
+  options: CanCollectOptions = {},
+): boolean {
+  return evaluateTabCollectionGate(tabId, url, options, 'media');
+}
+
+/**
+ * Allows DOM collector injection when either Lead Radar OR Media Inventory is permitted.
+ */
+export function canCollectAnyDomForTab(
+  tabId: number | undefined,
+  url: string,
+  options: CanCollectOptions = {},
+): boolean {
+  return evaluateTabCollectionGate(tabId, url, options, 'any');
 }
 
 /**

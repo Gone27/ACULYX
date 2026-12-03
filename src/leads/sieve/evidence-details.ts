@@ -12,6 +12,8 @@ export const SECRET_NOT_RETAINED_NOTICE =
 export const MASKED_FORMAT_NOTE =
   'Only a short prefix/suffix, length, and SHA-256 fingerprint are kept for deduplication.';
 
+export const NO_EXCERPT_RETAINED_NOTICE = 'No additional safe excerpt was retained.';
+
 export const EVIDENCE_DETAILS_SHOW_LABEL = 'View evidence details';
 export const EVIDENCE_DETAILS_HIDE_LABEL = 'Hide evidence details';
 
@@ -25,6 +27,7 @@ export interface EvidenceDetailsViewModel {
   hasDetails: boolean;
   secretNotice?: string;
   maskedFormatNote?: string;
+  noExcerptNotice?: string;
   truncationNotice?: string;
   items: EvidenceDetailItem[];
   provenance: string;
@@ -141,11 +144,17 @@ export function buildEvidenceDetailsViewModel(lead: Lead): EvidenceDetailsViewMo
       ? `Excerpt truncated to safe display limit (${MAX_EVIDENCE_EXCERPT_CHARS.toLocaleString('en-US')} characters).`
       : undefined;
 
+  const noExcerptNotice =
+    !isCredentialMasked && hasDetails && excerptResult === undefined
+      ? NO_EXCERPT_RETAINED_NOTICE
+      : undefined;
+
   return {
     hasDetails,
     ...(isCredentialMasked
       ? { secretNotice: SECRET_NOT_RETAINED_NOTICE, maskedFormatNote: MASKED_FORMAT_NOTE }
       : {}),
+    ...(noExcerptNotice !== undefined ? { noExcerptNotice } : {}),
     ...(truncationNotice !== undefined ? { truncationNotice } : {}),
     items,
     provenance: provenanceParts.join(' · '),

@@ -1,5 +1,11 @@
 import type { Lead } from '../types';
-import { maskSecret, maskLocation, extractSanitizedExcerptWindow, toExcerptEvidenceFields } from '../sieve/mask';
+import {
+  maskSecret,
+  maskLocation,
+  sanitizeEvidenceExcerpt,
+  extractSanitizedExcerptWindow,
+  toExcerptEvidenceFields,
+} from '../sieve/mask';
 
 export type ParamCategory =
   | 'redirect'
@@ -112,6 +118,7 @@ export function detectParamLeads(
           location: maskLocation(url),
           extractedNames: [name],
           context: `Parameter '${name}' belongs to redirect class`,
+          ...toExcerptEvidenceFields(sanitizeEvidenceExcerpt(`Parameter '${name}' (category: redirect) on ${maskLocation(url)}`)),
         },
         tags: ['open-redirect-param', 'redirect', 'param-lead'],
         scopeStatus,
@@ -135,6 +142,8 @@ export function detectParamLeads(
           preview: maskSecret(name),
           location: maskLocation(url),
           extractedNames: [name],
+          context: `Parameter '${name}' matches SSRF naming pattern`,
+          ...toExcerptEvidenceFields(sanitizeEvidenceExcerpt(`Parameter '${name}' (category: ssrf) on ${maskLocation(url)}`)),
         },
         tags: ['ssrf-param', 'ssrf', 'param-lead'],
         scopeStatus,
@@ -158,6 +167,8 @@ export function detectParamLeads(
           preview: maskSecret(name),
           location: maskLocation(url),
           extractedNames: [name],
+          context: `Parameter '${name}' matches debug/diagnostic naming pattern`,
+          ...toExcerptEvidenceFields(sanitizeEvidenceExcerpt(`Parameter '${name}' (category: debug) on ${maskLocation(url)}`)),
         },
         tags: ['debug-param', 'debug', 'param-lead'],
         scopeStatus,
@@ -193,6 +204,11 @@ export function detectParamLeads(
           location: maskLocation(url),
           extractedNames: [name],
           context: `Parameter '${name}' matches IDOR naming pattern; path context: ${hasActionPath ? 'action route (elevated priority ranking)' : (isPrivateContext ? 'authenticated/private context' : (isPublicContext ? 'public content path (informational signal)' : 'neutral context'))}; passive observation does not prove missing authorization.`,
+          ...toExcerptEvidenceFields(
+            sanitizeEvidenceExcerpt(
+              `Parameter '${name}' (category: idor) on ${maskLocation(url)}\nPath classification: ${hasActionPath ? 'action route' : (isPrivateContext ? 'authenticated/private context' : (isPublicContext ? 'public content path' : 'neutral context'))}`,
+            ),
+          ),
         },
         tags: [
           'idor-param',

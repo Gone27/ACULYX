@@ -72,7 +72,35 @@ const MAX_COMMENTS = 200;
 const MAX_LINKS = 500;
 const MAX_RESOURCES = 500;
 
-export function collectDomLeads(): DomCollectionResult {
+export interface CollectDomOptions {
+  collectLeads?: boolean;
+  collectMedia?: boolean;
+}
+
+export function collectDomLeads(options?: CollectDomOptions): DomCollectionResult {
+  const shouldCollectLeads = options?.collectLeads !== false;
+  const shouldCollectMedia = options?.collectMedia !== false;
+  const baseLeads = shouldCollectLeads
+    ? collectGenericDomSignals()
+    : {
+        forms: [] as ExtractedFormData[],
+        iframes: [] as ExtractedIframeData[],
+        scripts: [] as ExtractedScriptData[],
+        links: [] as ExtractedLinkData[],
+        metaTags: [] as ExtractedMetaData[],
+        comments: [] as string[],
+        hydrationGlobals: {} as ExtractedHydrationGlobals,
+        resourceTiming: [] as string[],
+        storageKeyNames: { localStorage: [] as string[], sessionStorage: [] as string[] },
+      };
+
+  return {
+    ...baseLeads,
+    ...(shouldCollectMedia ? { mediaObservations: collectMediaObservations() } : {}),
+  };
+}
+
+function collectGenericDomSignals(): Omit<DomCollectionResult, 'mediaObservations'> {
   // 1. Forms
   const forms: ExtractedFormData[] = [];
   const formElements = Array.from(document.querySelectorAll('form'));
@@ -286,7 +314,6 @@ export function collectDomLeads(): DomCollectionResult {
       localStorage: localStorageKeys,
       sessionStorage: sessionStorageKeys,
     },
-    mediaObservations: collectMediaObservations(),
   };
 }
 
@@ -1058,6 +1085,23 @@ export function initDomCollector(): void {
   let routeGeneration = 1;
   let lastObservedHref = typeof location !== 'undefined' ? location.href : '';
 
+  function dispatchDomCollection(collectLeads: boolean, collectMedia: boolean): void {
+    if (!collectLeads && !collectMedia) return;
+    const data = collectDomLeads({ collectLeads, collectMedia });
+    if (data.mediaObservations !== undefined) {
+      data.mediaObservations.documentGeneration = documentGeneration;
+      data.mediaObservations.routeGeneration = routeGeneration;
+    }
+    void chrome.runtime?.sendMessage?.({
+      type: 'DOM_LEADS_COLLECTED',
+      url: sanitizeClientUrl(location.href),
+      origin: location.origin,
+      documentGeneration,
+      routeGeneration,
+      data,
+    }).catch(() => undefined);
+  }
+
   function performCollection(): void {
     try {
       const currentHref = typeof location !== 'undefined' ? location.href : '';
@@ -1065,19 +1109,35 @@ export function initDomCollector(): void {
         routeGeneration += 1;
         lastObservedHref = currentHref;
       }
-      const data = collectDomLeads();
-      if (data.mediaObservations !== undefined) {
-        data.mediaObservations.documentGeneration = documentGeneration;
-        data.mediaObservations.routeGeneration = routeGeneration;
+
+      if (typeof chrome !== 'undefined' && typeof chrome.runtime?.sendMessage === 'function') {
+        void Promise.resolve(
+          chrome.runtime.sendMessage({
+            type: 'GET_COLLECTOR_GATE',
+            url: sanitizeClientUrl(currentHref),
+          }),
+        )
+          .then((gateRes: unknown) => {
+            const gate =
+              gateRes !== null && typeof gateRes === 'object'
+                ? (gateRes as { leadsAllowed?: unknown; mediaAllowed?: unknown })
+                : undefined;
+            if (
+              gate !== undefined &&
+              typeof gate.leadsAllowed === 'boolean' &&
+              typeof gate.mediaAllowed === 'boolean'
+            ) {
+              dispatchDomCollection(gate.leadsAllowed, gate.mediaAllowed);
+            } else {
+              dispatchDomCollection(true, true);
+            }
+          })
+          .catch(() => {
+            dispatchDomCollection(true, true);
+          });
+      } else {
+        dispatchDomCollection(true, true);
       }
-      void chrome.runtime?.sendMessage?.({
-        type: 'DOM_LEADS_COLLECTED',
-        url: sanitizeClientUrl(location.href),
-        origin: location.origin,
-        documentGeneration,
-        routeGeneration,
-        data,
-      }).catch(() => undefined);
     } catch {
       // Ignore collection errors
     }

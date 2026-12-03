@@ -268,4 +268,126 @@ test.describe('V1 Media & Document Passive Inventory E2E', () => {
       }
     }
   });
+
+  test('executes real page -> dom-collector -> background -> sidepanel pipeline without active media fetches or canary leaks', async () => {
+    const requestsLog: string[] = [];
+    const server = http.createServer((req, res) => {
+      const reqUrl = req.url ?? '/';
+      requestsLog.push(reqUrl);
+      if (reqUrl.startsWith('/real-media-fixture')) {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html>
+          <html><head>
+            <style>.hero-unrendered { background-image: url("/css-bg/should-stay-omitted.png"); }</style>
+          </head><body>
+            <video preload="none" poster="/thumbs/real-poster.jpg">
+              <source src="/vod/real-master.m3u8" type="application/vnd.apple.mpegurl">
+              <track src="/subs/real-captions.vtt" kind="captions">
+            </video>
+            <img srcset="/responsive/banner-2x.png 2x" alt="banner">
+            <a href="/docs/Payroll-Real.pdf?token=CANARY_REAL_PIPE_999#frag">Payroll Real PDF</a>
+            <div>Banner</div>
+          </body></html>`);
+        return;
+      }
+      if (reqUrl.startsWith('/other-origin-clean')) {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end('<html><body><p>Clean page without media</p></body></html>');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'image/png' });
+      res.end(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const address = server.address();
+    const port = typeof address === 'object' && address !== null ? address.port : 0;
+    const baseOrigin = `http://127.0.0.1:${port}`;
+
+    const testExtDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aculyx-e2e-real-media-'));
+    tempDirs.push(testExtDir);
+    fs.cpSync(extensionPath, testExtDir, { recursive: true });
+    const manifestPath = path.join(testExtDir, 'manifest.json');
+    const manifestJson = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+      host_permissions?: string[];
+      optional_host_permissions?: string[];
+      [key: string]: unknown;
+    };
+    manifestJson.host_permissions = ['http://127.0.0.1/*'];
+    delete manifestJson.optional_host_permissions;
+    fs.writeFileSync(manifestPath, JSON.stringify(manifestJson, null, 2));
+
+    let context;
+    try {
+      context = await chromium.launchPersistentContext('', {
+        headless: false,
+        args: [
+          '--headless=new',
+          `--disable-extensions-except=${testExtDir}`,
+          `--load-extension=${testExtDir}`,
+        ],
+      });
+
+      let [background] = context.serviceWorkers();
+      if (!background) {
+        background = await context.waitForEvent('serviceworker', { timeout: 10_000 });
+      }
+      const extensionId = background.url().split('/')[2];
+      expect(extensionId).toBeDefined();
+
+      // Enable per-site monitoring with leadsEnabled=false & mediaDetectionEnabled=true to prove independent media gate
+      await background.evaluate(async () => {
+        const bg = self as unknown as {
+          __SettingsService?: {
+            getSettings: () => Promise<Record<string, unknown>>;
+            updateSettings: (s: Record<string, unknown>) => Promise<void>;
+          };
+        };
+        const svc = bg.__SettingsService;
+        if (svc !== undefined) {
+          const s = await svc.getSettings();
+          s.monitoringMode = 'per-site';
+          s.leadsEnabled = false;
+          s.mediaDetectionEnabled = true;
+          await svc.updateSettings(s);
+        }
+      });
+
+      const sidepanelPage = await context.newPage();
+      await sidepanelPage.goto(`chrome-extension://${extensionId}/src/sidepanel/sidepanel.html`);
+      await sidepanelPage.click('#tab-findings');
+      await expect(sidepanelPage.locator('#sp-media-section')).toBeVisible();
+
+      const targetPage = await context.newPage();
+      await targetPage.bringToFront();
+      await targetPage.goto(`${baseOrigin}/real-media-fixture`, { waitUntil: 'domcontentloaded' });
+
+      const mediaList = sidepanelPage.locator('#sp-media-list');
+      await expect(mediaList).toContainText('Payroll-Real.pdf', { timeout: 10_000 });
+      await expect(mediaList).toContainText('real-master.m3u8');
+      await expect(mediaList).toContainText('real-captions.vtt');
+      await expect(sidepanelPage.locator('#sp-media-coverage-banner')).toContainText('CSS url() styles omitted in V1');
+
+      // Assert zero generic Lead Radar leads collected when leadsEnabled=false
+      await expect(sidepanelPage.locator('#sp-leads-list .lead-card')).toHaveCount(0);
+
+      // Assert canary query token NEVER appears anywhere in DOM/attributes or browser storage
+      const spHtml = await sidepanelPage.evaluate(() => document.documentElement.outerHTML);
+      expect(spHtml).not.toContain('CANARY_REAL_PIPE_999');
+
+      // Assert extension made ZERO requests to the PDF, HLS manifest, subtitles, or CSS background image
+      expect(requestsLog.some((u) => u.includes('Payroll-Real.pdf'))).toBe(false);
+      expect(requestsLog.some((u) => u.includes('real-master.m3u8'))).toBe(false);
+      expect(requestsLog.some((u) => u.includes('real-captions.vtt'))).toBe(false);
+      expect(requestsLog.some((u) => u.includes('should-stay-omitted.png'))).toBe(false);
+
+      // Navigate target tab to clean page and verify prior media inventory clears automatically in real sidepanel
+      await targetPage.goto(`${baseOrigin}/other-origin-clean`, { waitUntil: 'domcontentloaded' });
+      await expect(mediaList).not.toContainText('Payroll-Real.pdf', { timeout: 10_000 });
+
+      await context.close();
+    } finally {
+      server.close();
+    }
+  });
 });

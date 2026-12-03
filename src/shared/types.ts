@@ -285,8 +285,10 @@ export interface SettingsV2 {
   /** Appearance: motion preference override. 'system' follows prefers-reduced-motion. */
   reducedMotion?: 'system' | 'always' | 'never';
   leadsEnabled?: boolean;
-  /** Enable passive Media & Documents discovery when Lead Radar is enabled (default true). */
+  /** Enable passive Media & Documents discovery (default true). */
   mediaDetectionEnabled?: boolean;
+  /** Enable local ML review-priority shadow scoring (diagnostic only, no UI escalation). */
+  mlShadowEnabled?: boolean;
   deepModeEnabled?: boolean;
   hunterConfig?: import('../leads/types').HunterConfig;
   legacyAllowedOrigins?: string[];

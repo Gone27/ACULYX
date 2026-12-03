@@ -315,6 +315,9 @@ export function migrateSettings(raw: unknown): SettingsV2 {
     mediaDetectionEnabled: typeof obj.mediaDetectionEnabled === 'boolean'
       ? obj.mediaDetectionEnabled
       : (DEFAULT_SETTINGS.mediaDetectionEnabled ?? true),
+    mlShadowEnabled: typeof obj.mlShadowEnabled === 'boolean'
+      ? obj.mlShadowEnabled
+      : (DEFAULT_SETTINGS.mlShadowEnabled ?? true),
     deepModeEnabled,
     hunterConfig,
     credentialLivenessEnabled: typeof obj.credentialLivenessEnabled === 'boolean'

@@ -65,3 +65,17 @@ This document provides a comprehensive manual QA checklist for the ACULYX extens
   - **Reproduction Steps**: Navigate to Options > Leads. Toggle "Credential liveness checks". Without clicking Save, click "Monitoring" in the navigation sidebar.
   - **Pass Criteria**: Unsaved changes modal dialog appears. Clicking "Cancel" leaves user on Leads section with changes intact. Clicking "Discard" restores previous saved state and clears dirty badge. Closing tab prompts browser `beforeunload` warning.
   - **Browser Test Results**: [ ] Chrome | [ ] Edge | [ ] Firefox
+
+## 5. Media & Documents Passive Inventory (V1)
+- [ ] **Independent settings matrix & monitoring-off fail-closed**
+  - **Reproduction Steps**: Test `mediaDetectionEnabled` ON/OFF × `leadsEnabled` ON/OFF × `monitoringMode` (`per-site`/`off`) in Options and inspect Sidepanel Findings -> Media & Documents.
+  - **Pass Criteria**: Media continues collecting when `leadsEnabled: false` & `mediaDetectionEnabled: true`; zero media is collected or displayed when `mediaDetectionEnabled: false` or `monitoringMode: 'off'` or Incognito.
+  - **Browser Test Results**: [ ] Chrome | [ ] Edge | [ ] Firefox
+- [ ] **Passive DOM / Document / HLS / Query Redaction & Zero Fetches**
+  - **Reproduction Steps**: Load a page containing `<video>` with `<source>`, `poster`, `<track>`, `<img srcset>`, a `.pdf?token=SECRET` anchor, an `.m3u8` reference, and a CSS `background-image: url(...)`. Monitor server/network logs.
+  - **Pass Criteria**: Video, poster, track, `srcset`, PDF, and `.m3u8` appear with masked/redacted query values (`?token=***`); CSS `url()` is honestly reported under coverage limitations; extension issues **zero** fetches to `.pdf` or `.m3u8`.
+  - **Browser Test Results**: [ ] Chrome | [ ] Edge | [ ] Firefox
+- [ ] **Route Navigation Reset, Dismissals & Overflow**
+  - **Reproduction Steps**: Dismiss an observed image/document, verify dismissal persists across reload while still honoring 7-day clear; navigate cross-origin and verify prior-origin media clears immediately without narrow-width overflow.
+  - **Pass Criteria**: Dismissed item stays hidden under default filter, Clear Dismissals restores it, cross-origin navigation resets document inventory cleanly.
+  - **Browser Test Results**: [ ] Chrome | [ ] Edge | [ ] Firefox

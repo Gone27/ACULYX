@@ -117,7 +117,20 @@ Monitored web pages frequently trigger cross-origin subresources (e.g. API reque
 2. **Boundary Gating in `all-sites` Mode:**
    - In `all-sites` mode with a verified broad grant (`<all_urls>` active), third-party subresources directed to supported web schemes (`http://*`, `https://*`) are captured under the broad grant authority.
    - Subresources identified as API requests (XHR/fetch) are analyzed for endpoint security controls (CORS configuration, transport security, authentication header presence without secret values) and stored in `state.apiEndpoints` (bounded to 50 entries).
-   - Static non-API subresources (images, stylesheets, fonts, media, and third-party iframe document navigations) remain ignored and excluded from API capture to preserve memory bounds.
+   - Static non-API subresources (stylesheets, fonts, third-party iframe document navigations, and image/media response bodies) remain excluded from `apiEndpoints` capture to preserve memory bounds and passive safety.
+   - **V1 Passive Media & Documents Inventory (Separate Gate):** When `mediaDetectionEnabled` is enabled (`true` by default) and the tab passes Monitoring Mode, host permission, scope, restricted-URL, incognito, and generation gates, the DOM collector and non-intrusive metadata observers passively inventory visible page references (`<video>`, `<audio>`, `<source>`, `<track>`, `<img>`/`srcset`/`picture`/`poster`, curated `data-*` URLs, media/document anchors, `<meta>` preview tags, JSON-LD media objects, Resource Timing URLs, and observed response `Content-Type`/`Content-Disposition` metadata). CSS `url()`, Cache API/IndexedDB enumeration, media body downloads, manifest/segment parsing, and guessed URL probing are omitted in V1, and media observations never alter primary security grades or confirm unauthorized exposure.
+
+#### Media & Documents Gate Truth Table (Phase 0.1 Contract)
+
+| `monitoringMode` | Permission & Restricted Check | Scope Status | `leadsEnabled` | `mediaDetectionEnabled` | Lead Radar Outcome | Media Inventory Outcome |
+| --- | --- | --- | --- | --- | --- | --- |
+| `off` | Any | Any | Any | Any | **Blocked** (zero collection) | **Blocked** (zero collection) |
+| Active (`per-site`/`all-sites`) | Incognito / Restricted / Missing Permission | Any | Any | Any | **Blocked** (zero collection / no storage) | **Blocked** (zero collection / no storage) |
+| Active | Permitted | `out-of-scope` | Any | Any | **Blocked** | **Blocked** |
+| Active | Permitted | `in-scope` or `unknown` | `true` | `true` | **Collected** | **Collected** |
+| Active | Permitted | `in-scope` or `unknown` | `true` | `false` | **Collected** | **Blocked at collector & handler** |
+| Active | Permitted | `in-scope` or `unknown` | `false` | `true` | **Blocked** | **Collected** (independent gate) |
+| Active | Permitted | `in-scope` or `unknown` | `false` | `false` | **Blocked** | **Blocked** (zero collector injection) |
 
 3. **Third-Party Cookie Correlation Rules:**
    - Cookies observed in the context of a tab:

@@ -9,7 +9,13 @@
  * - Never persists raw URLs, query parameters, fragments, or response bodies.
  */
 
-import { sha256Hex, maskLocation, maskSecret } from '../sieve/mask';
+import {
+  sha256Hex,
+  maskLocation,
+  maskSecret,
+  sanitizeEvidenceExcerpt,
+  MAX_EVIDENCE_EXCERPT_CHARS,
+} from '../sieve/mask';
 import { redactAllSecrets } from '../../shared/reporting/report-builder';
 import {
   enforceMediaDocumentQuotas,
@@ -363,6 +369,14 @@ export class MediaInventoryStore {
         existing.lead.timestamp = Math.max(existing.lead.timestamp, lead.timestamp);
       } else {
         const cleanLoc = maskLocation(obs.sanitizedUrl);
+        const excerptResult =
+          typeof lead.evidence.sanitizedExcerpt === 'string' && lead.evidence.sanitizedExcerpt.length > 0
+            ? sanitizeEvidenceExcerpt(
+                lead.evidence.sanitizedExcerpt,
+                MAX_EVIDENCE_EXCERPT_CHARS,
+                lead.evidence.excerptTruncated === true,
+              )
+            : undefined;
         const cleanLead: Lead = {
           ...lead,
           family: 'F8',
@@ -377,6 +391,8 @@ export class MediaInventoryStore {
             ...(lead.evidence.extractedNames !== undefined
               ? { extractedNames: lead.evidence.extractedNames.slice(0, 12).map((n) => redactAllSecrets(n.slice(0, 150))) }
               : {}),
+            ...(excerptResult !== undefined ? { sanitizedExcerpt: excerptResult.excerpt } : {}),
+            ...(excerptResult !== undefined && excerptResult.truncated ? { excerptTruncated: true } : {}),
           },
           mediaObservation: obs,
         };

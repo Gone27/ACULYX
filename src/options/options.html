@@ -599,13 +599,20 @@
         <div class="field-row" style="margin-top: 24px;">
           <h3 class="subsection-title">Media &amp; Documents Passive Inventory</h3>
           <p class="field-hint">
-            Passively catalogs documents, manifests, audio/video, images, and sidecar references already visible to the page. Never fetches URLs, parses playlist/document bodies, or modifies your security score.
+            Enabled by default and independently switchable from Lead Radar (still blocked whenever Monitoring is Off, permissions are missing, targets are out-of-scope, on restricted pages, or in incognito sessions). Passively catalogs documents, manifests, audio/video, images, and sidecar references already visible to the page. Never fetches URLs, parses playlist/document bodies, confirms unauthorized access, or modifies your security score.
           </p>
 
           <div style="margin-top: 8px;">
             <label class="checkbox-label" for="media-detection-enabled-toggle">
               <input type="checkbox" id="media-detection-enabled-toggle" name="mediaDetectionEnabled">
               <span>Enable Media &amp; Documents Passive Inventory</span>
+            </label>
+          </div>
+
+          <div style="margin-top: 10px;">
+            <label class="checkbox-label" for="ml-shadow-enabled-toggle">
+              <input type="checkbox" id="ml-shadow-enabled-toggle" name="mlShadowEnabled">
+              <span>Local ML Review-Priority Shadow Mode (diagnostic only, no grade/UI changes)</span>
             </label>
           </div>
 

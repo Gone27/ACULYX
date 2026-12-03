@@ -158,6 +158,7 @@ export function detectReconLeads(
 
   // 3. TECH-002: Tech Fingerprints (generator meta, wp-content)
   if (content.includes('wp-content') || content.includes('wp-includes')) {
+    const wpIdx = Math.max(content.indexOf('wp-content'), content.indexOf('wp-includes'));
     leads.push({
       id: nextLeadId('TECH-WP'),
       ruleId: 'TECH-002',
@@ -171,6 +172,10 @@ export function detectReconLeads(
       evidence: {
         preview: maskSecret('WordPress asset path wp-content'),
         location: maskLocation(url),
+        context: 'Observed WordPress asset marker (wp-content / wp-includes) in document/script',
+        ...(wpIdx >= 0
+          ? toExcerptEvidenceFields(extractSanitizedExcerptWindow(content, wpIdx, 10, 120, 280))
+          : {}),
       },
       tags: ['tech-fingerprint', 'wordpress'],
       scopeStatus,

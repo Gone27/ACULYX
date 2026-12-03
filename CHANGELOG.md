@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.6] - 2026-12-03
+
+### Media Policy Alignment, Safe Evidence Completeness, Sidepanel Zoom & Local Shadow ML
+- **Independent Media Inventory Gating & Real Pipeline Proof (Phase 0/1)**:
+  - Aligned `mediaDetectionEnabled` (`true` by default) to operate independently of Lead Radar (`leadsEnabled`) while remaining strictly fail-closed under Monitoring Off, missing permissions, out-of-scope targets, restricted URLs, incognito tabs, and navigation resets.
+  - Added source-level collector gate enforcement (`GET_COLLECTOR_GATE`) in `dom-collector.ts`, truth-table unit tests, updated `docs/BEHAVIOR_CONTRACT.md`, `docs/PRIVACY_POLICY.md`, `docs/MANUAL_QA.md`, and real page-to-collector-to-background-to-sidepanel E2E proof in `tests/e2e/media-exposure.spec.ts`.
+- **Expanded Safe Evidence Details & Complete Excerpt Matrix (Phase 2)**:
+  - Added per-card `"View evidence details"` / `"Hide evidence details"` accessible disclosure, expanded bounded `sanitizedExcerpt` support across `F2`, `F3`, `F4` (`AUTH-001`..`003`), `F5`, `F6`, `F7` (`ERR-001`, `TECH-001`, `GQL-001`), `F8` (`CLD-001`, `IFR-001`, `TECH-002`, and `MEDIA-*`), enforced exclusion on `F1`, `API-001`, `AUTH-004`, and `SES-001`, and displayed `"No additional safe excerpt was retained."` when appropriate.
+- **Deterministic Benchmark & Checksummed Local Shadow ML (Phase 3 & 4)**:
+  - Added template/domain-disjoint benchmark corpus (`scripts/ml/corpus.mjs`), reproducible trainer (`scripts/ml/train-review-priority.mjs`), and checksummed local shadow inference (`src/leads/ml/`) verified to beat deterministic holdout F1 (`0.941` vs `0.714`) and calibration (`0.0404` vs `0.2222`), strictly gated with a kill switch and failing closed without modifying primary scores, verdicts, or UI ranking.
+- **Lossless Sidepanel Pinch & Mouse Zoom**:
+  - Added crisp CSS layout `zoom` scaling (`65%`–`250%`) via trackpad two-finger pinch (`Ctrl`+wheel), touchscreen multi-touch pinch, `Ctrl`+`+`/`-`/`0`, and header controls.
+
 ## [2.0.6] - 2026-11-22
 
 ### Release Provenance & Cryptographic Attestations

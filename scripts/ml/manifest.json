@@ -1,0 +1,132 @@
+{
+  "corpusVersion": "1.0.0",
+  "featureSchemaVersion": "1.0.0",
+  "modelVersion": "1.0.0",
+  "artifactSha256": "1ad1a0ede701ee6841d08288139616432ac1d13c21c3fda9cd864853d48bbd25",
+  "splitIsolationVerified": true,
+  "splits": {
+    "train": {
+      "count": 38,
+      "templates": [
+        "tpl-saas-app",
+        "tpl-corp-portal",
+        "tpl-media-vod",
+        "tpl-marketing-cdn",
+        "tpl-legacy-intranet",
+        "tpl-api-gateway",
+        "tpl-blog-cms"
+      ]
+    },
+    "val": {
+      "count": 16,
+      "templates": [
+        "tpl-fintech-dash",
+        "tpl-edu-lms",
+        "tpl-public-cdn",
+        "tpl-dev-sandbox"
+      ]
+    },
+    "holdout": {
+      "count": 20,
+      "templates": [
+        "tpl-health-portal",
+        "tpl-hr-docs",
+        "tpl-news-stream",
+        "tpl-static-docs"
+      ]
+    }
+  },
+  "validationComparison": {
+    "baseline": {
+      "totalRows": 16,
+      "tp": 4,
+      "fp": 0,
+      "fn": 3,
+      "tn": 7,
+      "abstained": 0,
+      "precision": 1,
+      "precision95CI": {
+        "low": 0.51,
+        "high": 1
+      },
+      "recall": 0.571,
+      "recall95CI": {
+        "low": 0.25,
+        "high": 0.842
+      },
+      "f1": 0.727,
+      "fpr": 0,
+      "fnr": 0.429,
+      "brierScore": 0.2143
+    },
+    "model": {
+      "totalRows": 16,
+      "tp": 7,
+      "fp": 0,
+      "fn": 0,
+      "tn": 7,
+      "abstained": 2,
+      "precision": 1,
+      "precision95CI": {
+        "low": 0.646,
+        "high": 1
+      },
+      "recall": 1,
+      "recall95CI": {
+        "low": 0.646,
+        "high": 1
+      },
+      "f1": 1,
+      "fpr": 0,
+      "fnr": 0,
+      "brierScore": 0.0439
+    }
+  },
+  "holdoutComparison": {
+    "baseline": {
+      "totalRows": 20,
+      "tp": 5,
+      "fp": 0,
+      "fn": 4,
+      "tn": 9,
+      "abstained": 0,
+      "precision": 1,
+      "precision95CI": {
+        "low": 0.566,
+        "high": 1
+      },
+      "recall": 0.556,
+      "recall95CI": {
+        "low": 0.267,
+        "high": 0.811
+      },
+      "f1": 0.714,
+      "fpr": 0,
+      "fnr": 0.444,
+      "brierScore": 0.2222
+    },
+    "model": {
+      "totalRows": 20,
+      "tp": 8,
+      "fp": 0,
+      "fn": 1,
+      "tn": 9,
+      "abstained": 3,
+      "precision": 1,
+      "precision95CI": {
+        "low": 0.676,
+        "high": 1
+      },
+      "recall": 0.889,
+      "recall95CI": {
+        "low": 0.565,
+        "high": 0.98
+      },
+      "f1": 0.941,
+      "fpr": 0,
+      "fnr": 0.111,
+      "brierScore": 0.0404
+    }
+  },
+  "acceptedForShadowStage": true
+}

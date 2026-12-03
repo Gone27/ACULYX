@@ -47,10 +47,11 @@ import {
   executeHunterCorsProbe,
 } from '../leads/hunter/hunter';
 import { applyPassiveVerdicts, verifyLeadActive, type ApprovedProbePlan } from '../leads/verify';
+import { applyShadowMlToLeads } from '../leads/ml/inference';
 import { maskSecret, maskLocation } from '../leads/sieve/mask';
 import { ScopeEngine } from '../shared/scope/engine';
 import { originFromUrl } from '../rules/utils';
-import { canCollectForTab } from './capture-policy';
+import { canCollectForTab, canCollectMediaForTab } from './capture-policy';
 import type {
   Lead,
   HunterProbeRequest,
@@ -196,8 +197,10 @@ export async function handleDomLeadsCollected(
 ): Promise<LeadStateUpdateMessage> {
   const { url, origin, data, tabId } = msg;
 
-  // Authoritative monitoring & capture policy gate: Fail closed if Off, not permitted, or stale
-  if (!canCollectForTab(tabId ?? -1, url, { settings, generation: msg.generation })) {
+  // Authoritative monitoring & capture policy gate: Lead Radar and Media Inventory are independently switchable
+  const leadsAllowed = canCollectForTab(tabId ?? -1, url, { settings, generation: msg.generation });
+  const mediaAllowed = canCollectMediaForTab(tabId ?? -1, url, { settings, generation: msg.generation });
+  if (!leadsAllowed && !mediaAllowed) {
     return {
       type: 'LEAD_STATE_UPDATE',
       tabId: tabId ?? -1,
@@ -229,14 +232,15 @@ export async function handleDomLeadsCollected(
     hostname = origin;
   }
 
-  // 1. Record main host in Recon
-  await recordHost({
-    hostname,
-    scopeStatus,
-    discoveredVia: 'dom-scan',
-    firstSeen: Date.now(),
-    lastSeen: Date.now(),
-  });
+  if (leadsAllowed) {
+    // 1. Record main host in Recon
+    await recordHost({
+      hostname,
+      scopeStatus,
+      discoveredVia: 'dom-scan',
+      firstSeen: Date.now(),
+      lastSeen: Date.now(),
+    });
 
   // 2. Analyze Forms
   if (data.forms !== undefined && data.forms.length > 0) {
@@ -587,9 +591,11 @@ export async function handleDomLeadsCollected(
     }
   }
 
+  }
+
   // 10. V1 Passive Media & Document Inventory (F8 subtype: 'media-resource')
   await globalMediaStore.ensureDismissalsLoaded();
-  if (settings.mediaDetectionEnabled !== false && data.mediaObservations !== undefined) {
+  if (mediaAllowed && data.mediaObservations !== undefined) {
     processMediaObservations(
       tabId ?? -1,
       origin,
@@ -706,6 +712,15 @@ export function processMediaObservations(
       ...obs,
       mediaSpecVersion: MEDIA_SPEC_VERSION,
     };
+    const mediaExcerpt = [
+      `Resource class: ${classified.resourceClass} (${classified.classificationSource})`,
+      `Sanitized URL: ${obs.sanitizedUrl}`,
+      `Observed via: ${raw.observedVia} (${raw.sourceName}) | Kind: ${obs.observationKind}`,
+      `MIME: ${obs.mimeType ?? 'unknown'}${typeof obs.suffixClass === 'string' && obs.suffixClass.length > 0 ? ` | Suffix: .${obs.suffixClass}` : ''}${obs.classificationConflict === true ? ' (MIME/suffix mismatch)' : ''}`,
+      `Query/Token Clues: ${obs.signedUrlFamily}${obs.sensitiveQueryKeyPresent ? ' (query values redacted)' : ''}`,
+      `States: ${obs.evidenceStates.join(', ')}`,
+    ].join('\n');
+
     const lead: Lead = {
       id: nextId('MEDIA'),
       ruleId,
@@ -722,6 +737,7 @@ export function processMediaObservations(
         preview: maskSecret(obs.sanitizedUrl),
         location: maskedMediaLoc.length > 0 ? maskedMediaLoc : maskSecret(obs.sanitizedUrl),
         context: `Observed via ${raw.observedVia} (${raw.sourceName})${obs.mimeType !== undefined && obs.mimeType.length > 0 ? `; MIME: ${obs.mimeType}` : '; MIME: unknown'}${obs.sensitiveQueryKeyPresent ? `; redacted tokenized query (${obs.signedUrlFamily})` : ''}`,
+        sanitizedExcerpt: mediaExcerpt,
       },
       tags,
       scopeStatus: assetScope,
@@ -1009,15 +1025,20 @@ export function getLeadsState(
   // Self-check: every lead gets an explicit verdict across evidence, scope, and security assessment
   const verified = applyPassiveVerdicts(chainResult.leads);
   const ranked = rankLeads(verified);
+  const mlShadowActive = settings ? settings.mlShadowEnabled !== false : true;
+  const leadsWithShadow = applyShadowMlToLeads(ranked, mlShadowActive);
 
   const effectiveOrigin = typeof origin === 'string' && origin.length > 0 ? origin : 'https://unknown';
-  const mediaEnabled = settings ? (settings.leadsEnabled !== false && settings.mediaDetectionEnabled !== false) : true;
+  const mediaEnabled = settings ? settings.mediaDetectionEnabled !== false : true;
   const mediaInv = globalMediaStore.getTabInventory(tabId, effectiveOrigin, mediaEnabled);
-  const verifiedMedia = rankLeads(applyPassiveVerdicts(mediaInv.mediaLeads));
+  const verifiedMedia = applyShadowMlToLeads(
+    rankLeads(applyPassiveVerdicts(mediaInv.mediaLeads)),
+    mlShadowActive,
+  );
 
   // Compute summary stats
   const stats = {
-    total: ranked.length,
+    total: leadsWithShadow.length,
     critical: 0,
     high: 0,
     medium: 0,
@@ -1025,7 +1046,7 @@ export function getLeadsState(
     info: 0,
   };
 
-  for (const lead of ranked) {
+  for (const lead of leadsWithShadow) {
     if (lead.potential === 'critical') stats.critical++;
     else if (lead.potential === 'high') stats.high++;
     else if (lead.potential === 'medium') stats.medium++;
@@ -1037,7 +1058,7 @@ export function getLeadsState(
     type: 'LEAD_STATE_UPDATE',
     tabId,
     origin: effectiveOrigin,
-    leads: ranked,
+    leads: leadsWithShadow,
     mediaLeads: verifiedMedia,
     mediaCoverage: mediaInv.mediaCoverage,
     mediaDismissals: mediaInv.mediaDismissals,

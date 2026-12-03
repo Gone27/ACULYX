@@ -17,7 +17,12 @@
 
 import { tabStates, initLifecycle, hydrateFromSession, originAuthBaselines } from './lifecycle';
 import { registerCaptureListeners, captureMap, clearInFlightCaptures, inFlightRequests, incognitoTabIds, registerParamHarvester } from './capture';
-import { CapturePolicy, canCollectForTab } from './capture-policy';
+import {
+  CapturePolicy,
+  canCollectForTab,
+  canCollectMediaForTab,
+  canCollectAnyDomForTab,
+} from './capture-policy';
 import { correlateCookies, resetInFlightCorrelationsForTesting } from './correlate';
 import { registerPageSignalInjection } from './page-signals';
 import {
@@ -275,6 +280,9 @@ export const settingsReady = SettingsService.whenReady().then(async (s) => {
 });
 SettingsService.onSettingsChanged((s) => {
   currentSettings = s;
+  if (s.mediaDetectionEnabled === false || s.monitoringMode === 'off') {
+    globalMediaStore.clearAll();
+  }
   void syncS3ScriptRegistration(s.deepModeEnabled === true && s.leadsEnabled === true && s.monitoringMode !== 'off');
 });
 if (typeof self !== 'undefined') {
@@ -999,9 +1007,13 @@ chrome.webNavigation.onBeforeNavigate.addListener(
 );
 
 registerPageSignalInjection((tabId, url) => {
-  if (currentSettings.leadsEnabled === true && !incognitoTabIds.has(tabId) && !isRestrictedUrl(url)) {
+  if (
+    (currentSettings.leadsEnabled === true || currentSettings.mediaDetectionEnabled !== false) &&
+    !incognitoTabIds.has(tabId) &&
+    !isRestrictedUrl(url)
+  ) {
     const committedOrigin = originFromUrl(url) ?? '';
-    const leadState = getLeadsState(tabId, committedOrigin);
+    const leadState = getLeadsState(tabId, committedOrigin, currentSettings);
     portRegistry.broadcast(tabId, leadState);
   }
 });
@@ -1048,7 +1060,9 @@ async function syncS3ScriptRegistration(enabled: boolean): Promise<void> {
 
 function injectLeadsCollectors(tabId: number, url: string): void {
   if (tabId < 0) return;
-  if (!canCollectForTab(tabId, url, { settings: currentSettings })) return;
+  const leadsAllowed = canCollectForTab(tabId, url, { settings: currentSettings });
+  const anyDomAllowed = canCollectAnyDomForTab(tabId, url, { settings: currentSettings });
+  if (!anyDomAllowed) return;
   if (typeof chrome.scripting === 'undefined') return;
 
   void chrome.scripting
@@ -1062,7 +1076,7 @@ function injectLeadsCollectors(tabId: number, url: string): void {
       console.warn(`[ACULYX] S2 dom-collector injection failed for tab ${tabId} (total failures: ${sensorInjectionFailures.s2}):`, err);
     });
 
-  if (currentSettings.deepModeEnabled === true) {
+  if (leadsAllowed && currentSettings.deepModeEnabled === true) {
     void chrome.scripting
       .executeScript({
         target: { tabId, allFrames: true },
@@ -1080,7 +1094,7 @@ function injectLeadsCollectors(tabId: number, url: string): void {
 // S2 & S3: Navigation completion and history-state updates (SPAs) leads collector injection across all frames
 if (typeof chrome.webNavigation?.onCompleted?.addListener === 'function') {
   chrome.webNavigation.onCompleted.addListener((details): void => {
-    if (canCollectForTab(details.tabId, details.url, { settings: currentSettings })) {
+    if (canCollectAnyDomForTab(details.tabId, details.url, { settings: currentSettings })) {
       injectLeadsCollectors(details.tabId, details.url);
     }
   });
@@ -1088,7 +1102,7 @@ if (typeof chrome.webNavigation?.onCompleted?.addListener === 'function') {
 
 if (typeof chrome.webNavigation?.onHistoryStateUpdated?.addListener === 'function') {
   chrome.webNavigation.onHistoryStateUpdated.addListener((details): void => {
-    if (canCollectForTab(details.tabId, details.url, { settings: currentSettings })) {
+    if (canCollectAnyDomForTab(details.tabId, details.url, { settings: currentSettings })) {
       injectLeadsCollectors(details.tabId, details.url);
     }
   });
@@ -1285,9 +1299,9 @@ chrome.runtime.onConnect.addListener((port: chrome.runtime.Port): void => {
         };
         portSend(port, response);
 
-        if (currentSettings.leadsEnabled === true) {
+        if (currentSettings.leadsEnabled === true || currentSettings.mediaDetectionEnabled !== false) {
           const tabState = tabStates.get(resolvedTabId);
-          const leadsState = getLeadsState(resolvedTabId, tabState?.origin);
+          const leadsState = getLeadsState(resolvedTabId, tabState?.origin, currentSettings);
           portSend(port, leadsState);
         }
       });
@@ -1807,6 +1821,25 @@ chrome.runtime.onMessage.addListener(
       stats: { total: 0, critical: 0, high: 0, medium: 0, low: 0, info: 0 },
     });
 
+    if (message.type === 'GET_COLLECTOR_GATE') {
+      if (!isContentScriptSender(_sender) || _sender.tab === undefined || typeof _sender.tab.id !== 'number') {
+        sendResponse({ type: 'GET_COLLECTOR_GATE_RESPONSE', leadsAllowed: false, mediaAllowed: false });
+        return false;
+      }
+      const tabId = _sender.tab.id;
+      const tabUrl =
+        typeof _sender.tab.url === 'string' && _sender.tab.url.length > 0
+          ? _sender.tab.url
+          : (typeof message.url === 'string' ? message.url : '');
+      const opts = { settings: currentSettings, isIncognito: _sender.tab.incognito };
+      sendResponse({
+        type: 'GET_COLLECTOR_GATE_RESPONSE',
+        leadsAllowed: canCollectForTab(tabId, tabUrl, opts),
+        mediaAllowed: canCollectMediaForTab(tabId, tabUrl, opts),
+      });
+      return false;
+    }
+
     if (message.type === 'DOM_LEADS_COLLECTED') {
       // 1. Sender validation: MUST come from a web page tab content script
       if (!isContentScriptSender(_sender) || _sender.tab === undefined || typeof _sender.tab.id !== 'number') {
@@ -1817,7 +1850,7 @@ chrome.runtime.onMessage.addListener(
       const tabUrl = typeof _sender.tab.url === 'string' && _sender.tab.url.length > 0 ? _sender.tab.url : message.url;
 
       // 2. Authoritative monitoring & capture policy gate: Fail closed if Off, not permitted, out of scope, or stale
-      if (!canCollectForTab(tabId, tabUrl, {
+      if (!canCollectAnyDomForTab(tabId, tabUrl, {
         settings: currentSettings,
         generation: message.generation,
         isIncognito: _sender.tab.incognito,
@@ -2100,7 +2133,7 @@ chrome.runtime.onMessage.addListener(
       const targetTabId = message.tabId;
       const targetUrl = message.url;
       if (typeof targetTabId === 'number' && targetTabId >= 0 && typeof targetUrl === 'string' && targetUrl.length > 0) {
-        if (!canCollectForTab(targetTabId, targetUrl, { settings: currentSettings })) {
+        if (!canCollectAnyDomForTab(targetTabId, targetUrl, { settings: currentSettings })) {
           sendResponse({ success: false, error: 'Monitoring is off or capture not allowed for target' });
           return false;
         }

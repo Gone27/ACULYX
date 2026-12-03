@@ -91,6 +91,17 @@ export interface LeadFacts {
   jwtAlg?: string | undefined;
 }
 
+export interface MlShadowAssessment {
+  reviewPriority: 'elevated' | 'standard' | 'uncertain';
+  score: number;
+  status: 'scored' | 'fallback';
+  modelVersion: string;
+  featureSchemaVersion: string;
+  reasons: string[];
+  label: 'ML shadow review hint — not a verified exposure';
+  shadowOnly: true;
+}
+
 export interface Lead {
   id: string;
   ruleId: string;
@@ -123,6 +134,8 @@ export interface Lead {
   resourceClass?: string | undefined;
   /** Bounded sanitized ResourceObservationV1 evidence metadata. */
   mediaObservation?: MediaObservationMetadata | undefined;
+  /** Shadow-only advisory ML triage priority (never escalates verdict, score, or UI ranking). */
+  mlShadowAssessment?: MlShadowAssessment | undefined;
 }
 
 export type CredentialCheckStatus =

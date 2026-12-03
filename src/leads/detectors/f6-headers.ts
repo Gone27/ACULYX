@@ -1,5 +1,5 @@
 import type { Lead } from '../types';
-import { maskSecret, maskLocation } from '../sieve/mask';
+import { maskSecret, maskLocation, sanitizeEvidenceExcerpt, toExcerptEvidenceFields } from '../sieve/mask';
 import { parseCacheControl, parseVaryTokens } from '../../rules/utils';
 
 const RFC1918_REGEX = /\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})\b/;
@@ -91,6 +91,11 @@ export function detectHeaderLeads(
           preview: maskSecret(`ACAO: ${acao}, ACAC: ${acac}`),
           location: maskLocation(url),
           context: `ACAO reflects: ${acao}, credentials allowed`,
+          ...toExcerptEvidenceFields(
+            sanitizeEvidenceExcerpt(
+              `Access-Control-Allow-Origin: ${acao}\nAccess-Control-Allow-Credentials: ${acac ?? 'absent'}${typeof vary === 'string' && vary.length > 0 ? `\nVary: ${vary}` : ''}`,
+            ),
+          ),
         },
         tags: ['cors', 'cors-reflection', 'cors-misconfig'],
         scopeStatus,
@@ -117,6 +122,12 @@ export function detectHeaderLeads(
         evidence: {
           preview: maskSecret(`ACAO: ${acao}`),
           location: maskLocation(url),
+          context: 'Dynamic Access-Control-Allow-Origin without Vary: Origin',
+          ...toExcerptEvidenceFields(
+            sanitizeEvidenceExcerpt(
+              `Access-Control-Allow-Origin: ${acao}\nVary: ${typeof vary === 'string' && vary.length > 0 ? vary : '(absent)'}`,
+            ),
+          ),
         },
         tags: ['cors', 'cors-cache-poisoning'],
         scopeStatus,
@@ -143,6 +154,12 @@ export function detectHeaderLeads(
         evidence: {
           preview: maskSecret(`ACAM: ${acam}`),
           location: maskLocation(url),
+          context: 'Credentialed CORS permits state-changing HTTP methods',
+          ...toExcerptEvidenceFields(
+            sanitizeEvidenceExcerpt(
+              `Access-Control-Allow-Origin: ${acao}\nAccess-Control-Allow-Credentials: ${acac ?? 'absent'}\nAccess-Control-Allow-Methods: ${acam}`,
+            ),
+          ),
         },
         tags: ['cors', 'cors-methods'],
         scopeStatus,
@@ -167,6 +184,12 @@ export function detectHeaderLeads(
         evidence: {
           preview: maskSecret(`ACEH: ${aceh}`),
           location: maskLocation(url),
+          context: 'CORS exposes authorization-related header names',
+          ...toExcerptEvidenceFields(
+            sanitizeEvidenceExcerpt(
+              `Access-Control-Allow-Origin: ${acao}\nAccess-Control-Expose-Headers: ${aceh}`,
+            ),
+          ),
         },
         tags: ['cors', 'exposed-headers'],
         scopeStatus,
@@ -199,6 +222,8 @@ export function detectHeaderLeads(
           preview: maskSecret(matchedBypassDomains.join(', ')),
           location: maskLocation(url),
           extractedNames: matchedBypassDomains,
+          context: `CSP allowlist includes ${matchedBypassDomains.length} third-party/CDN host(s)`,
+          ...toExcerptEvidenceFields(sanitizeEvidenceExcerpt(`Content-Security-Policy: ${csp}`)),
         },
         tags: ['csp', 'csp-bypass'],
         scopeStatus,
@@ -232,6 +257,11 @@ export function detectHeaderLeads(
           preview: maskSecret(cacheControl),
           location: maskLocation(url),
           context: `Cache-Control: ${cacheControl}`,
+          ...toExcerptEvidenceFields(
+            sanitizeEvidenceExcerpt(
+              `Cache-Control: ${cacheControl}\nAuth context: ${typeof authHeader === 'string' && authHeader.length > 0 ? 'Authorization header present (value redacted)' : ''}${typeof authHeader === 'string' && authHeader.length > 0 && typeof cookieHeader === 'string' && cookieHeader.length > 0 ? ', ' : ''}${typeof cookieHeader === 'string' && cookieHeader.length > 0 ? 'Set-Cookie header present (value redacted)' : ''}`,
+            ),
+          ),
         },
         tags: ['caching', 'cacheable-auth'],
         scopeStatus,
@@ -266,6 +296,7 @@ export function detectHeaderLeads(
           location: maskLocation(url),
           context: `Disclosed in header '${headerName}'`,
           extractedNames: [matchVal],
+          ...toExcerptEvidenceFields(sanitizeEvidenceExcerpt(`${headerName}: ${headerVal}`)),
         },
         tags: ['internal-ip', 'rfc1918', 'network-disclosure'],
         scopeStatus,
@@ -295,6 +326,8 @@ export function detectHeaderLeads(
         evidence: {
           preview: maskSecret(headerValue),
           location: maskLocation(url),
+          context: `Disclosed in infrastructure header '${ih}'`,
+          ...toExcerptEvidenceFields(sanitizeEvidenceExcerpt(`${ih}: ${headerValue}`)),
         },
         tags: ['infrastructure', 'fingerprint'],
         scopeStatus,

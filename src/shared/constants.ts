@@ -106,6 +106,7 @@ export const DEFAULT_SETTINGS: SettingsV2 = {
   reducedMotion: 'system',
   leadsEnabled: true,
   mediaDetectionEnabled: true,
+  mlShadowEnabled: true,
   deepModeEnabled: false,
   hunterConfig: {
     enabled: false,

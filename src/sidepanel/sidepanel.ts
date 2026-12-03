@@ -2923,6 +2923,13 @@ document.addEventListener('DOMContentLoaded', () => {
       panel.appendChild(truncNotice);
     }
 
+    if (model.noExcerptNotice !== undefined) {
+      const noExNotice = document.createElement('div');
+      noExNotice.className = 'lead-evidence-subnote';
+      noExNotice.textContent = model.noExcerptNotice;
+      panel.appendChild(noExNotice);
+    }
+
     if (model.provenance.length > 0) {
       const prov = document.createElement('div');
       prov.className = 'lead-evidence-provenance';

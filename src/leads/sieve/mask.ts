@@ -203,10 +203,10 @@ export interface SanitizedExcerptResult {
 
 /**
  * Excerpts are strictly prohibited on secret/credential families (`F1`)
- * and rules whose payloads are explicitly defined as value-redacted (`API-001`, `SES-001`).
+ * and rules whose payloads are explicitly defined as value-redacted (`API-001`, `SES-001`, `AUTH-004`).
  */
 export function isExcerptDisallowedLead(family: string, ruleId: string): boolean {
-  return family === 'F1' || ruleId === 'API-001' || ruleId === 'SES-001';
+  return family === 'F1' || ruleId === 'API-001' || ruleId === 'SES-001' || ruleId === 'AUTH-004';
 }
 
 const KNOWN_SECRET_VALUE_RE =

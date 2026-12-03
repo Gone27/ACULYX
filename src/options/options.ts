@@ -58,6 +58,7 @@ let hunterMaxRps: HTMLInputElement;
 let hunterCustomHeaders: HTMLTextAreaElement;
 let credentialLivenessToggle: HTMLInputElement;
 let mediaDetectionEnabledToggle: HTMLInputElement;
+let mlShadowEnabledToggle: HTMLInputElement;
 let btnClearMediaDismissals: HTMLButtonElement;
 let mediaDismissalsStatus: HTMLSpanElement;
 let currentMode: Settings['monitoringMode'] = 'per-site';
@@ -120,6 +121,7 @@ document.addEventListener('DOMContentLoaded', () => {
   hunterCustomHeaders        = getEl<HTMLTextAreaElement>('hunter-custom-headers');
   credentialLivenessToggle   = getEl<HTMLInputElement>('credential-liveness-toggle');
   mediaDetectionEnabledToggle = getEl<HTMLInputElement>('media-detection-enabled-toggle');
+  mlShadowEnabledToggle = getEl<HTMLInputElement>('ml-shadow-enabled-toggle');
   btnClearMediaDismissals    = getEl<HTMLButtonElement>('btn-clear-media-dismissals');
   mediaDismissalsStatus      = getEl<HTMLSpanElement>('media-dismissals-status');
 
@@ -455,6 +457,7 @@ async function loadAndPopulate(): Promise<void> {
   hunterEnabledToggle.checked = Boolean(settings.hunterConfig?.enabled);
   credentialLivenessToggle.checked = Boolean(settings.credentialLivenessEnabled);
   mediaDetectionEnabledToggle.checked = settings.mediaDetectionEnabled !== false;
+  mlShadowEnabledToggle.checked = settings.mlShadowEnabled !== false;
   hunterUserAgent.value = settings.hunterConfig?.customUserAgent ?? '';
   hunterMaxRps.value = String(settings.hunterConfig?.maxRequestsPerSecond ?? 1);
   if (settings.hunterConfig?.customHeaders) {
@@ -653,6 +656,7 @@ function readFormValues(): Settings {
     activeScopeProfileId: workingActiveScopeProfileId,
     leadsEnabled: leadsEnabledToggle.checked,
     mediaDetectionEnabled: mediaDetectionEnabledToggle.checked,
+    mlShadowEnabled: mlShadowEnabledToggle.checked,
     deepModeEnabled: deepModeToggle.checked,
     credentialLivenessEnabled: credentialLivenessToggle.checked,
     hunterConfig: {
@@ -921,6 +925,7 @@ function getFormStateString(): string {
     scopeProfiles: current.scopeProfiles ?? [],
     leadsEnabled: current.leadsEnabled,
     mediaDetectionEnabled: current.mediaDetectionEnabled !== false,
+    mlShadowEnabled: current.mlShadowEnabled !== false,
     deepModeEnabled: current.deepModeEnabled,
     credentialLivenessEnabled: Boolean(current.credentialLivenessEnabled),
     hunterConfig: current.hunterConfig,
@@ -972,6 +977,7 @@ function wireDirtyTracking(): void {
   hunterEnabledToggle.addEventListener('change', updateDirtyState);
   credentialLivenessToggle.addEventListener('change', updateDirtyState);
   mediaDetectionEnabledToggle.addEventListener('change', updateDirtyState);
+  mlShadowEnabledToggle.addEventListener('change', updateDirtyState);
   hunterUserAgent.addEventListener('input', updateDirtyState);
   hunterMaxRps.addEventListener('input', updateDirtyState);
   hunterCustomHeaders.addEventListener('input', updateDirtyState);

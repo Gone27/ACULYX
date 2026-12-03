@@ -106,6 +106,17 @@ export interface ResetAllDataResponse {
   error?: string;
 }
 
+export interface GetCollectorGateMessage {
+  type: 'GET_COLLECTOR_GATE';
+  url?: string;
+}
+
+export interface GetCollectorGateResponse {
+  type: 'GET_COLLECTOR_GATE_RESPONSE';
+  leadsAllowed: boolean;
+  mediaAllowed: boolean;
+}
+
 export interface DomLeadsCollectedMessage {
   type: 'DOM_LEADS_COLLECTED';
   tabId?: number;
@@ -369,6 +380,8 @@ export type ExtensionMessage =
   | GeneratePocResponse
   | ResetAllDataMessage
   | ResetAllDataResponse
+  | GetCollectorGateMessage
+  | GetCollectorGateResponse
   | DomLeadsCollectedMessage
   | MainWorldLeadsEventMessage
   | GetLeadsStateMessage

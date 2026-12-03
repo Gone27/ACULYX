@@ -1,5 +1,10 @@
 import type { Lead } from '../types';
-import { maskSecret, maskLocation } from '../sieve/mask';
+import {
+  maskSecret,
+  maskLocation,
+  sanitizeEvidenceExcerpt,
+  toExcerptEvidenceFields,
+} from '../sieve/mask';
 
 export interface FormInputDesc {
   name?: string | undefined;
@@ -62,6 +67,8 @@ export function detectAuthLeads(
       redirectUri !== null;
 
     if (isOauthEndpoint) {
+      const oauthParamKeys = Array.from(params.keys()).join(', ');
+      const safeOauthSummary = `OAuth URL: ${maskLocation(url)}${oauthParamKeys.length > 0 ? `\nQuery parameters: ${oauthParamKeys}` : ''}`;
       if (responseType === 'token') {
         leads.push({
           id: nextLeadId('AUTH-IMPLICIT'),
@@ -77,6 +84,7 @@ export function detectAuthLeads(
             preview: maskSecret(`response_type=token redirect_uri=${redirectUri !== null && redirectUri.length > 0 ? redirectUri : 'none'}`),
             location: maskLocation(url),
             context: 'OAuth authorization request with implicit token grant',
+            ...toExcerptEvidenceFields(sanitizeEvidenceExcerpt(safeOauthSummary)),
           },
           tags: ['oauth', 'oauth-flow', 'implicit-grant'],
           scopeStatus,
@@ -105,6 +113,7 @@ export function detectAuthLeads(
             preview: maskSecret(url),
             location: maskLocation(url),
             context: 'OAuth authorization request without state parameter',
+            ...toExcerptEvidenceFields(sanitizeEvidenceExcerpt(safeOauthSummary)),
           },
           tags: ['oauth', 'oauth-flow', 'missing-state'],
           scopeStatus,
@@ -129,6 +138,8 @@ export function detectAuthLeads(
           evidence: {
             preview: maskSecret(url),
             location: maskLocation(url),
+            context: 'OAuth authorization code flow without PKCE code_challenge parameter',
+            ...toExcerptEvidenceFields(sanitizeEvidenceExcerpt(safeOauthSummary)),
           },
           tags: ['oauth', 'missing-pkce'],
           scopeStatus,
@@ -174,6 +185,13 @@ export function detectAuthLeads(
             location: maskLocation(url),
             context: `POST form target: ${targetStr}`,
             extractedNames: inputs.map(i => i.name).filter((n): n is string => typeof n === 'string' && n.length > 0),
+            ...toExcerptEvidenceFields(
+              sanitizeEvidenceExcerpt(
+                `<form method="POST" action="${maskLocation(actionStr)}">\nInputs: ${inputs
+                  .map((i) => `${typeof i.name === 'string' && i.name.length > 0 ? i.name : '(unnamed)'}:${typeof i.type === 'string' && i.type.length > 0 ? i.type : 'text'}`)
+                  .join(', ') || '(none)'}`,
+              ),
+            ),
           },
           tags: ['csrf', 'missing-csrf', 'state-changing-form'],
           scopeStatus,
@@ -211,6 +229,11 @@ export function detectAuthLeads(
             preview: maskSecret(typeof input.name === 'string' && input.name.length > 0 ? input.name : 'password'),
             location: maskLocation(url),
             context: isFormActionHttp ? `Form action target: ${form.action}` : 'Page loaded over cleartext HTTP',
+            ...toExcerptEvidenceFields(
+              sanitizeEvidenceExcerpt(
+                `Form method: ${method}\nAction: ${typeof form.action === 'string' && form.action.length > 0 ? maskLocation(form.action) : maskLocation(url)}\nPassword field name: ${typeof input.name === 'string' && input.name.length > 0 ? input.name : 'password'}`,
+              ),
+            ),
           },
           tags: ['cleartext-credentials', 'http-insecure'],
           scopeStatus,
@@ -236,6 +259,12 @@ export function detectAuthLeads(
             preview: maskSecret(input.name),
             location: maskLocation(url),
             extractedNames: [input.name],
+            context: `Privileged form field '${input.name}' (${inputType ?? 'unknown'}) in form targeting ${typeof form.action === 'string' && form.action.length > 0 ? maskLocation(form.action) : maskLocation(url)}`,
+            ...toExcerptEvidenceFields(
+              sanitizeEvidenceExcerpt(
+                `<input name="${input.name}" type="${inputType ?? 'unknown'}"> in <form method="${method}" action="${typeof form.action === 'string' && form.action.length > 0 ? maskLocation(form.action) : maskLocation(url)}">`,
+              ),
+            ),
           },
           tags: ['privilege-field', 'mass-assignment'],
           scopeStatus,

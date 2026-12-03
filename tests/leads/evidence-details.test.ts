@@ -8,14 +8,18 @@ import {
   buildEvidenceDetailsViewModel,
   buildEvidenceDetailsContainerId,
   SECRET_NOT_RETAINED_NOTICE,
+  NO_EXCERPT_RETAINED_NOTICE,
 } from '../../src/leads/sieve/evidence-details';
 import { detectEndpoints } from '../../src/leads/detectors/f2-endpoints';
 import { detectSourceMaps } from '../../src/leads/detectors/f3-sourcemaps';
-import { detectReflectedInput } from '../../src/leads/detectors/f5-params';
+import { detectAuthLeads } from '../../src/leads/detectors/f4-auth';
+import { detectParamLeads, detectReflectedInput } from '../../src/leads/detectors/f5-params';
+import { detectHeaderLeads } from '../../src/leads/detectors/f6-headers';
 import { detectBodyLeads } from '../../src/leads/detectors/f7-body';
 import { detectReconLeads } from '../../src/leads/detectors/f8-recon';
 import { detectSecrets } from '../../src/leads/detectors/f1-secrets';
 import { LeadStore } from '../../src/leads/store/lead-store';
+import { MediaInventoryStore } from '../../src/leads/store/media-store';
 import {
   formatLeadsReportMarkdown,
   formatLeadsReportJson,
@@ -270,5 +274,118 @@ describe('Evidence Details & Sanitized Excerpt Contracts', () => {
     expect(id0).toBe('sp-lead-evidence-LD-A_1_2-0');
     expect(id1).toBe('sp-lead-evidence-LD-A_1_2-1');
     expect(id0).not.toBe(id1);
+
+    // Explicit missing-excerpt message when non-F1 lead has context/names without sanitizedExcerpt
+    expect(ctxVm.noExcerptNotice).toBe(NO_EXCERPT_RETAINED_NOTICE);
+    expect(truncVm.noExcerptNotice).toBeUndefined();
+    expect(f1Vm.noExcerptNotice).toBeUndefined();
+  });
+
+  it('verifies Phase 2 F1-F8 and Media evidence coverage matrix without exposing secrets', () => {
+    // F4: OAuth & Forms produce safe excerpts; AUTH-004 storage key remains excerpt-free
+    const authLeads = detectAuthLeads(
+      {
+        url: 'https://app.example.com/oauth/authorize?response_type=token&redirect_uri=https://evil.test&secret=OAUTH_CANARY',
+        forms: [{ action: 'http://app.example.com/login?tok=FORM_CANARY', method: 'POST', inputs: [{ name: 'password', type: 'password' }] }],
+        storageKeys: ['auth_token'],
+      },
+      'in-scope',
+    );
+    const oauthLead = authLeads.find((l) => l.ruleId === 'AUTH-001');
+    const csrfLead = authLeads.find((l) => l.ruleId === 'AUTH-002');
+    const storageLead = authLeads.find((l) => l.ruleId === 'AUTH-004');
+    expect(oauthLead?.evidence.sanitizedExcerpt).toContain('OAuth URL:');
+    expect(oauthLead?.evidence.sanitizedExcerpt).not.toContain('OAUTH_CANARY');
+    expect(csrfLead?.evidence.sanitizedExcerpt).toContain('<form method="POST"');
+    expect(csrfLead?.evidence.sanitizedExcerpt).not.toContain('FORM_CANARY');
+    expect(storageLead).toBeDefined();
+    expect(storageLead?.evidence.sanitizedExcerpt).toBeUndefined();
+    if (storageLead !== undefined) {
+      expect(buildEvidenceDetailsViewModel(storageLead).noExcerptNotice).toBe(NO_EXCERPT_RETAINED_NOTICE);
+    }
+
+    // F5: PAR-002 redirect & IDOR produce safe excerpts
+    const paramLeads = detectParamLeads(
+      'https://app.example.com/profile?next=https://evil.test&user_id=42',
+      'in-scope',
+    );
+    expect(paramLeads.every((l) => typeof l.evidence.sanitizedExcerpt === 'string' && !l.evidence.sanitizedExcerpt.includes('evil.test'))).toBe(true);
+
+    // F6: CORS, CSP-101, CAC-001, INF-002 produce safe header excerpts and redact Set-Cookie/Authorization
+    const headerLeads = detectHeaderLeads(
+      {
+        'access-control-allow-origin': 'https://attacker.test',
+        'access-control-allow-credentials': 'true',
+        'cache-control': 'public, max-age=3600',
+        'authorization': 'Bearer RAW_AUTH_CANARY_999',
+        'x-powered-by': 'Express 4.19',
+      },
+      'https://app.example.com/api/me',
+      'https://attacker.test',
+      'in-scope',
+    );
+    const corsLead = headerLeads.find((l) => l.ruleId === 'COR-001');
+    const cacLead = headerLeads.find((l) => l.ruleId === 'CAC-001');
+    expect(corsLead?.evidence.sanitizedExcerpt).toContain('Access-Control-Allow-Origin');
+    expect(cacLead?.evidence.sanitizedExcerpt).not.toContain('RAW_AUTH_CANARY_999');
+
+    // F8: TECH-002 + MediaStore preserves sanitizedExcerpt safely
+    const wpLeads = detectReconLeads('<link rel="stylesheet" href="/wp-content/themes/x/style.css?ver=CANARY">', 'https://app.example.com/', 'in-scope');
+    const wpLead = wpLeads.find((l) => l.ruleId === 'TECH-002');
+    expect(wpLead?.evidence.sanitizedExcerpt).toContain('wp-content');
+    expect(wpLead?.evidence.sanitizedExcerpt).not.toContain('CANARY');
+
+    const mediaStore = new MediaInventoryStore();
+    mediaStore.ingestDocumentBatch({
+      tabId: 10,
+      origin: 'https://app.example.com',
+      documentGeneration: 1,
+      routeGeneration: 1,
+      rawCandidateCount: 1,
+      collectorDropped: 0,
+      entries: [
+        {
+          variantHash: 'v1',
+          lead: makeBaseLead({
+            id: 'LD-MEDIA-1',
+            ruleId: 'MEDIA-PDF-001',
+            family: 'F8',
+            subtype: 'media-resource',
+            resourceClass: 'pdf',
+            evidence: {
+              preview: 'https://app.example.com/payroll.pdf' as Masked<string>,
+              location: 'https://app.example.com/payroll.pdf' as Masked<string>,
+              sanitizedExcerpt: 'Resource class: pdf\nurl=https://app.example.com/payroll.pdf?token=RAW_MEDIA_TOK',
+            },
+            mediaObservation: {
+              mediaSpecVersion: '1.0',
+              resourceClass: 'pdf',
+              subtype: 'media-resource',
+              observedVia: 'dom-attribute',
+              observationKind: 'declared-reference',
+              sourceName: 'href',
+              sanitizedUrl: 'https://app.example.com/payroll.pdf',
+              identity: '0123456789abcdef0123456789abcdef',
+              variantCount: 1,
+              evidenceStage: 'classified',
+              hadQuery: true,
+              sensitiveQueryKeyPresent: true,
+              queryRedacted: true,
+              signedUrlFamily: 'generic-token',
+              evidenceStates: ['observed-in-page', 'declared-reference', 'access-not-checked'],
+              scopeStatus: 'in-scope',
+              documentGeneration: 1,
+              routeGeneration: 1,
+              observedAt: Date.now(),
+              isBareImage: false,
+              hasSensitiveContextClue: true,
+            },
+          }),
+        },
+      ],
+    });
+    const inv = mediaStore.getTabInventory(10, 'https://app.example.com', true);
+    expect(inv.mediaLeads[0]?.evidence.sanitizedExcerpt).toContain('Resource class: pdf');
+    expect(inv.mediaLeads[0]?.evidence.sanitizedExcerpt).not.toContain('RAW_MEDIA_TOK');
   });
 });
