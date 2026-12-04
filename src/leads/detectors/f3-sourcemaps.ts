@@ -125,6 +125,9 @@ export function detectSourceMaps(
           ? internalPaths.slice(0, 3).map(p => maskLocation(p)).join(', ')
           : 'Inline Data SourceMap') as Masked<string>,
         location: maskLocation(url),
+        context: hasInternalPaths
+          ? `Inline data source map references ${internalPaths.length} internal build path(s)`
+          : 'Inline data:application/json source map present (no internal build paths matched)',
         extractedNames: internalPaths.slice(0, 10).map(p => maskLocation(p)),
         ...(hasInternalPaths
           ? toExcerptEvidenceFields(sanitizeEvidenceExcerpt(internalPaths.map(p => maskLocation(p)).join('\n')))
@@ -165,6 +168,7 @@ export function detectSourceMaps(
           evidence: {
             preview: maskSecret(`${lib.name} ${match[1]}`),
             location: maskLocation(url),
+            context: `Detected ${lib.name} ${match[1]} banner pattern in script`,
           },
           tags: ['library-fingerprint', lib.name.toLowerCase()],
           scopeStatus,

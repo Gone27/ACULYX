@@ -165,6 +165,7 @@ export function detectEndpoints(
       evidence: {
         preview: maskSecret('__webpack_require__.u / _buildManifest'),
         location: maskLocation(url),
+        context: 'Detected Webpack chunk map / Next.js _buildManifest marker in script',
       },
       tags: ['build-manifest', 'webpack', 'recon'],
       scopeStatus,

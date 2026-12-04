@@ -269,6 +269,9 @@ export function detectReflectedInput(
         contextTag = 'comment-context';
       }
 
+      const sanitizedCtxSnippet = sanitizeEvidenceExcerpt(snippet, 120)?.excerpt ?? '';
+      const excerptRes = extractSanitizedExcerptWindow(html, idx, paramVal.length, 240, 320);
+
       leads.push({
         id: nextLeadId('PAR-REFLECT'),
         ruleId: 'PAR-003',
@@ -282,9 +285,11 @@ export function detectReflectedInput(
         evidence: {
           preview: maskSecret(`${paramName} reflected in ${contextTag}`),
           location: maskLocation(url),
-          context: `Parameter reflection found in ${contextTag}. Snippet: ${snippet.slice(0, 80)}`,
+          context: sanitizedCtxSnippet.length > 0
+            ? `Parameter reflection found in ${contextTag}. Snippet: ${sanitizedCtxSnippet}`
+            : `Parameter reflection found in ${contextTag}.`,
           extractedNames: [paramName],
-          ...toExcerptEvidenceFields(extractSanitizedExcerptWindow(html, idx, paramVal.length, 240, 320)),
+          ...toExcerptEvidenceFields(excerptRes),
         },
         tags: ['reflected-input', contextTag, 'injection-lead'],
         scopeStatus,

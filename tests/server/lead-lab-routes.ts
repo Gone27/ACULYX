@@ -61,10 +61,10 @@ export function registerLeadLabRoutes(app: Express): void {
     };
     const b64Map = Buffer.from(JSON.stringify(mockSourceMap)).toString('base64');
     res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
-    res.status(200).send(`
-function run() { console.log("bundle running"); }
-//# sourceMappingURL=data:application/json;base64,${b64Map}
-`);
+    res.status(200).send(
+      `function run() { console.log("bundle running"); }\n` +
+      `//#${' '}sourceMappingURL=data:application/json;base64,${b64Map}\n`,
+    );
   });
 
   // 4. Secret-laden JavaScript with public IDs and false-positive controls (SEC-001..004)

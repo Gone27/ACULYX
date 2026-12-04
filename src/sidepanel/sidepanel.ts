@@ -2380,7 +2380,9 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     mediaEmpty.hidden = true;
 
-    for (const lead of visible) {
+    for (let mediaIdx = 0; mediaIdx < visible.length; mediaIdx++) {
+      const lead = visible[mediaIdx];
+      if (!lead) continue;
       const obs = lead.mediaObservation;
       if (!obs) continue;
       const dismissed = isMediaLeadDismissed(lead);
@@ -2467,6 +2469,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
       const actions = document.createElement('div');
       actions.className = 'lead-actions-row';
+      const mediaDetailsEl = createEvidenceDetailsDisclosure(actions, lead, mediaIdx, 'media');
       if (typeof obs.identity === 'string' && obs.identity.length > 0) {
         const dismissIdentity = obs.identity;
         const dismissBtn = document.createElement('button');
@@ -2487,6 +2490,9 @@ document.addEventListener('DOMContentLoaded', () => {
         actions.appendChild(dismissBtn);
       }
       card.appendChild(actions);
+      if (mediaDetailsEl !== null) {
+        card.appendChild(mediaDetailsEl);
+      }
 
       mediaList.appendChild(card);
     }
@@ -2721,45 +2727,10 @@ document.addEventListener('DOMContentLoaded', () => {
       card.appendChild(credLine);
     }
 
-    const evidenceModel = buildEvidenceDetailsViewModel(lead);
-    let evidenceDetailsEl: HTMLDivElement | null = null;
-
     const actions = document.createElement('div');
     actions.className = 'lead-card-actions';
 
-    if (evidenceModel.hasDetails) {
-      const detailsId = buildEvidenceDetailsContainerId(lead.id, index);
-      const isExpanded = expandedEvidenceLeadIds.has(lead.id);
-
-      const detailsBtn = document.createElement('button');
-      detailsBtn.type = 'button';
-      detailsBtn.className = 'lead-btn lead-evidence-toggle';
-      detailsBtn.textContent = isExpanded ? EVIDENCE_DETAILS_HIDE_LABEL : EVIDENCE_DETAILS_SHOW_LABEL;
-      detailsBtn.setAttribute('aria-expanded', isExpanded ? 'true' : 'false');
-      detailsBtn.setAttribute('aria-controls', detailsId);
-      if (isExpanded) {
-        detailsBtn.classList.add('btn-active');
-      }
-
-      evidenceDetailsEl = buildEvidenceDetailsElement(detailsId, evidenceModel, isExpanded);
-
-      detailsBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        if (evidenceDetailsEl === null) return;
-        const nextExpanded = evidenceDetailsEl.hidden;
-        evidenceDetailsEl.hidden = !nextExpanded;
-        detailsBtn.setAttribute('aria-expanded', nextExpanded ? 'true' : 'false');
-        detailsBtn.textContent = nextExpanded ? EVIDENCE_DETAILS_HIDE_LABEL : EVIDENCE_DETAILS_SHOW_LABEL;
-        detailsBtn.classList.toggle('btn-active', nextExpanded);
-        if (nextExpanded) {
-          expandedEvidenceLeadIds.add(lead.id);
-        } else {
-          expandedEvidenceLeadIds.delete(lead.id);
-        }
-      });
-
-      actions.appendChild(detailsBtn);
-    }
+    const evidenceDetailsEl = createEvidenceDetailsDisclosure(actions, lead, index);
 
     // Credential Liveness Check action for F1 secrets (opt-in)
     if (
@@ -2865,6 +2836,50 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     return card;
+  }
+
+  function createEvidenceDetailsDisclosure(
+    actionsContainer: HTMLElement,
+    lead: Lead,
+    cardIndex: number,
+    scopePrefix = '',
+  ): HTMLDivElement | null {
+    const evidenceModel = buildEvidenceDetailsViewModel(lead);
+    if (!evidenceModel.hasDetails) {
+      return null;
+    }
+
+    const detailsId = buildEvidenceDetailsContainerId(lead.id, cardIndex, scopePrefix);
+    const isExpanded = expandedEvidenceLeadIds.has(lead.id);
+
+    const detailsBtn = document.createElement('button');
+    detailsBtn.type = 'button';
+    detailsBtn.className = 'lead-btn lead-evidence-toggle';
+    detailsBtn.textContent = isExpanded ? EVIDENCE_DETAILS_HIDE_LABEL : EVIDENCE_DETAILS_SHOW_LABEL;
+    detailsBtn.setAttribute('aria-expanded', isExpanded ? 'true' : 'false');
+    detailsBtn.setAttribute('aria-controls', detailsId);
+    if (isExpanded) {
+      detailsBtn.classList.add('btn-active');
+    }
+
+    const detailsPanel = buildEvidenceDetailsElement(detailsId, evidenceModel, isExpanded);
+
+    detailsBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const nextExpanded = detailsPanel.hidden;
+      detailsPanel.hidden = !nextExpanded;
+      detailsBtn.setAttribute('aria-expanded', nextExpanded ? 'true' : 'false');
+      detailsBtn.textContent = nextExpanded ? EVIDENCE_DETAILS_HIDE_LABEL : EVIDENCE_DETAILS_SHOW_LABEL;
+      detailsBtn.classList.toggle('btn-active', nextExpanded);
+      if (nextExpanded) {
+        expandedEvidenceLeadIds.add(lead.id);
+      } else {
+        expandedEvidenceLeadIds.delete(lead.id);
+      }
+    });
+
+    actionsContainer.appendChild(detailsBtn);
+    return detailsPanel;
   }
 
   function buildEvidenceDetailsElement(

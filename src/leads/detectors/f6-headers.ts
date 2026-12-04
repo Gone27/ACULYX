@@ -223,7 +223,11 @@ export function detectHeaderLeads(
           location: maskLocation(url),
           extractedNames: matchedBypassDomains,
           context: `CSP allowlist includes ${matchedBypassDomains.length} third-party/CDN host(s)`,
-          ...toExcerptEvidenceFields(sanitizeEvidenceExcerpt(`Content-Security-Policy: ${csp}`)),
+          ...toExcerptEvidenceFields(
+            sanitizeEvidenceExcerpt(
+              `Matched CSP hosts: ${matchedBypassDomains.join(', ')}\nPolicy summary: ${csp.replace(/'nonce-[^']+'/gi, "'nonce-[REDACTED]'")}`,
+            ),
+          ),
         },
         tags: ['csp', 'csp-bypass'],
         scopeStatus,
@@ -296,7 +300,7 @@ export function detectHeaderLeads(
           location: maskLocation(url),
           context: `Disclosed in header '${headerName}'`,
           extractedNames: [matchVal],
-          ...toExcerptEvidenceFields(sanitizeEvidenceExcerpt(`${headerName}: ${headerVal}`)),
+          ...toExcerptEvidenceFields(sanitizeEvidenceExcerpt(`${headerName}: matched internal indicator '${matchVal}'`)),
         },
         tags: ['internal-ip', 'rfc1918', 'network-disclosure'],
         scopeStatus,
@@ -313,6 +317,10 @@ export function detectHeaderLeads(
   for (const ih of infraHeaders) {
     const headerValue = lowerHeaders[ih];
     if (typeof headerValue === 'string' && headerValue.length > 0) {
+      const safeHeaderSummary =
+        ih === 'x-debug-token'
+          ? `${ih}: [present, token value redacted]`
+          : `${ih}: ${headerValue}`;
       leads.push({
         id: nextLeadId('INF-HEADER'),
         ruleId: 'INF-002',
@@ -324,10 +332,10 @@ export function detectHeaderLeads(
         needs: ['reconnaissance only'],
         doesNotProve: ['vulnerability'],
         evidence: {
-          preview: maskSecret(headerValue),
+          preview: maskSecret(ih === 'x-debug-token' ? `${ih}: [redacted]` : headerValue),
           location: maskLocation(url),
           context: `Disclosed in infrastructure header '${ih}'`,
-          ...toExcerptEvidenceFields(sanitizeEvidenceExcerpt(`${ih}: ${headerValue}`)),
+          ...toExcerptEvidenceFields(sanitizeEvidenceExcerpt(safeHeaderSummary)),
         },
         tags: ['infrastructure', 'fingerprint'],
         scopeStatus,

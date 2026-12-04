@@ -20,6 +20,7 @@ import { detectReconLeads } from '../../src/leads/detectors/f8-recon';
 import { detectSecrets } from '../../src/leads/detectors/f1-secrets';
 import { LeadStore } from '../../src/leads/store/lead-store';
 import { MediaInventoryStore } from '../../src/leads/store/media-store';
+import { evaluateLeadReviewPriorityShadow } from '../../src/leads/ml/inference';
 import {
   formatLeadsReportMarkdown,
   formatLeadsReportJson,
@@ -387,5 +388,126 @@ describe('Evidence Details & Sanitized Excerpt Contracts', () => {
     const inv = mediaStore.getTabInventory(10, 'https://app.example.com', true);
     expect(inv.mediaLeads[0]?.evidence.sanitizedExcerpt).toContain('Resource class: pdf');
     expect(inv.mediaLeads[0]?.evidence.sanitizedExcerpt).not.toContain('RAW_MEDIA_TOK');
+    if (inv.mediaLeads[0] !== undefined) {
+      expect(
+        buildEvidenceDetailsViewModel(inv.mediaLeads[0]).items.some(
+          (i) => i.label === 'Sanitized resource metadata summary',
+        ),
+      ).toBe(true);
+    }
+  });
+
+  it('hardens F5 reflection and F6 headers against adversarial canaries and covers all intentional no-excerpt rules', () => {
+    // 1. Adversarial F5 reflected snippet with HTML, Unicode, control chars, nested URL query, Bearer & provider tokens
+    const nestedSecret = 'CANARY_F5_NESTED_QUERY_999';
+    const bearerCanary = 'CANARY_F5_BEARER_888';
+    const ghpCanary = ['ghp', 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'].join('_');
+    const hostileHtml =
+      `<div>\x00\x07\u2603 <script>alert(1)</script> q=reflect_probe ` +
+      `https://next.example.com/cb?token=${nestedSecret} ` +
+      `Bearer ${bearerCanary} ${ghpCanary}</div>`;
+    const f5Adversarial = detectReflectedInput(
+      hostileHtml,
+      { q: 'reflect_probe' },
+      'https://app.example.com/search?q=reflect_probe',
+      'in-scope',
+    );
+    expect(f5Adversarial[0]?.evidence.context).not.toContain(nestedSecret);
+    expect(f5Adversarial[0]?.evidence.context).not.toContain(bearerCanary);
+    expect(f5Adversarial[0]?.evidence.context).not.toContain('\x00');
+    expect(f5Adversarial[0]?.evidence.sanitizedExcerpt).not.toContain(nestedSecret);
+    expect(f5Adversarial[0]?.evidence.sanitizedExcerpt).not.toContain(bearerCanary);
+    expect(f5Adversarial[0]?.evidence.sanitizedExcerpt).not.toContain(ghpCanary);
+
+    // 2. Adversarial F6 headers: x-debug-token, CSP nonce, internal location URL query, Auth/Set-Cookie
+    const debugTokenCanary = 'CANARY_F6_DEBUG_TOK_777';
+    const locQueryCanary = 'CANARY_F6_LOC_CODE_666';
+    const cspNonceCanary = 'CANARY_F6_CSP_NONCE_555';
+    const authHdrCanary = 'CANARY_F6_AUTH_444';
+    const cookieCanary = 'CANARY_F6_COOKIE_333';
+
+    const f6Leads = detectHeaderLeads(
+      {
+        'x-debug-token': debugTokenCanary,
+        'location': `https://internal.corp/oauth/cb?code=${locQueryCanary}`,
+        'content-security-policy': `script-src 'self' 'nonce-${cspNonceCanary}' https://cdn.jsdelivr.net https://unpkg.com`,
+        'cache-control': 'public, max-age=60',
+        'authorization': `Bearer ${authHdrCanary}`,
+        'set-cookie': `sid=${cookieCanary}; HttpOnly`,
+      },
+      'https://app.example.com/api/v1',
+      null,
+      'in-scope',
+    );
+    for (const lead of f6Leads) {
+      const serialized = JSON.stringify(lead);
+      expect(serialized).not.toContain(debugTokenCanary);
+      expect(serialized).not.toContain(locQueryCanary);
+      expect(serialized).not.toContain(cspNonceCanary);
+      expect(serialized).not.toContain(authHdrCanary);
+      expect(serialized).not.toContain(cookieCanary);
+    }
+
+    const store = new LeadStore();
+    for (const l of [...f5Adversarial, ...f6Leads]) {
+      store.addLead(l);
+    }
+    const storedF6 = store.getLeadsForOrigin('https://app.example.com');
+    const mdOut = formatLeadsReportMarkdown(storedF6);
+    const jsonOut = formatLeadsReportJson(storedF6);
+    const sarifOut = formatLeadsReportSarif(storedF6);
+    for (const sink of [mdOut, jsonOut, sarifOut]) {
+      expect(sink).not.toContain(debugTokenCanary);
+      expect(sink).not.toContain(locQueryCanary);
+      expect(sink).not.toContain(cspNonceCanary);
+      expect(sink).not.toContain(authHdrCanary);
+      expect(sink).not.toContain(cookieCanary);
+      expect(sink).not.toContain(nestedSecret);
+      expect(sink).not.toContain(bearerCanary);
+      expect(sink).not.toContain(ghpCanary);
+    }
+
+    // 3. Complete rule matrix check for intentional no-excerpt rules: must remain discoverable with NO_EXCERPT_RETAINED_NOTICE
+    const epChunkLeads = detectEndpoints('__webpack_require__.u(chunkId)', 'https://app.example.com/app.js', 'in-scope');
+    const mapPayload = Buffer.from(JSON.stringify({ version: 3, sources: ['src/index.ts'] })).toString('base64');
+    const mapLeads = detectSourceMaps(
+      `// jQuery v3.6.0\n//${'# sourceMappingURL=data:application/json;base64,'}${mapPayload}`,
+      {},
+      'https://app.example.com/app.js',
+      'in-scope',
+    );
+    const apiJsonLead = detectBodyLeads(
+      JSON.stringify({ password_hash: 'secret_x' }),
+      'application/json',
+      'https://app.example.com/me',
+      'in-scope',
+    )[0];
+
+    const intentionalNoExcerptLeads = [
+      ...epChunkLeads.filter((l) => l.evidence.sanitizedExcerpt === undefined),
+      ...mapLeads.filter((l) => l.evidence.sanitizedExcerpt === undefined),
+      ...(apiJsonLead !== undefined ? [apiJsonLead] : []),
+    ];
+    expect(intentionalNoExcerptLeads.length).toBeGreaterThanOrEqual(3);
+    for (const noExLead of intentionalNoExcerptLeads) {
+      const vm = buildEvidenceDetailsViewModel(noExLead);
+      expect(vm.hasDetails).toBe(true);
+      expect(vm.noExcerptNotice).toBe(NO_EXCERPT_RETAINED_NOTICE);
+    }
+
+    // 4. Verify mlShadowAssessment is stripped / omitted from Markdown, JSON, and SARIF exports
+    const shadowedLead = {
+      ...makeBaseLead({ id: 'LD-EXPORT-SHADOW' }),
+      mlShadowAssessment: evaluateLeadReviewPriorityShadow(makeBaseLead({ id: 'LD-EXPORT-SHADOW' })),
+    };
+    expect(shadowedLead.mlShadowAssessment).toBeDefined();
+    for (const exported of [
+      formatLeadsReportMarkdown([shadowedLead]),
+      formatLeadsReportJson([shadowedLead]),
+      formatLeadsReportSarif([shadowedLead]),
+    ]) {
+      expect(exported).not.toContain('mlShadowAssessment');
+      expect(exported).not.toContain('ML shadow review hint');
+    }
   });
 });

@@ -36,10 +36,11 @@ export interface EvidenceDetailsViewModel {
 /**
  * Normalizes a lead ID into a DOM-safe identifier suffix for aria-controls/id pairing.
  */
-export function buildEvidenceDetailsContainerId(leadId: string, cardIndex: number): string {
+export function buildEvidenceDetailsContainerId(leadId: string, cardIndex: number, prefix = ''): string {
   const safe = (typeof leadId === 'string' && leadId.length > 0 ? leadId : 'unknown')
     .replace(/[^a-zA-Z0-9_-]/g, '_');
-  return `sp-lead-evidence-${safe}-${cardIndex}`;
+  const ns = prefix.length > 0 ? `${prefix.replace(/[^a-zA-Z0-9_-]/g, '_')}-` : '';
+  return `sp-lead-evidence-${ns}${safe}-${cardIndex}`;
 }
 
 /**
@@ -96,8 +97,9 @@ export function buildEvidenceDetailsViewModel(lead: Lead): EvidenceDetailsViewMo
     });
   }
   if (excerptResult !== undefined) {
+    const isMedia = lead.subtype === 'media-resource' || lead.mediaObservation !== undefined;
     items.push({
-      label: 'Sanitized excerpt',
+      label: isMedia ? 'Sanitized resource metadata summary' : 'Sanitized excerpt',
       value: excerptResult.excerpt,
       multiline: true,
     });

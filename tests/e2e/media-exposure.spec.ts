@@ -368,6 +368,21 @@ test.describe('V1 Media & Document Passive Inventory E2E', () => {
       await expect(mediaList).toContainText('real-captions.vtt');
       await expect(sidepanelPage.locator('#sp-media-coverage-banner')).toContainText('CSS url() styles omitted in V1');
 
+      // Click "View evidence details" on the real PDF media card and verify metadata-only summary + canary absence
+      const pdfCard = mediaList.locator('.lead-card', { hasText: 'Payroll-Real.pdf' });
+      const pdfDetailsBtn = pdfCard.locator('.lead-evidence-toggle');
+      await expect(pdfDetailsBtn).toHaveText('View evidence details');
+      await pdfDetailsBtn.click();
+      await expect(pdfDetailsBtn).toHaveText('Hide evidence details');
+      const pdfRegionId = await pdfDetailsBtn.getAttribute('aria-controls');
+      expect(pdfRegionId).toBeTruthy();
+      const pdfRegion = sidepanelPage.locator(`#${pdfRegionId}`);
+      await expect(pdfRegion).toBeVisible();
+      await expect(pdfRegion).toContainText('Sanitized resource metadata summary');
+      await expect(pdfRegion).toContainText('Resource class: pdf');
+      await expect(pdfRegion).toContainText('generic-token (query values redacted)');
+      await expect(pdfRegion).not.toContainText('CANARY_REAL_PIPE_999');
+
       // Assert zero generic Lead Radar leads collected when leadsEnabled=false
       await expect(sidepanelPage.locator('#sp-leads-list .lead-card')).toHaveCount(0);
 
