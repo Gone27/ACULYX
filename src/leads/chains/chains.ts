@@ -139,14 +139,9 @@ export function evaluateChains(leads: Lead[]): ChainEvaluationResult {
       if (allNeedsSatisfied) {
         activeChains.push({ chain, matchedLeads: matchedGroupLeads });
 
-        // Correlate member leads and attach chainId using a triage/correlation heuristic
-        // (NOTE: This represents a prioritization boost for multi-signal corroboration,
-        // NOT an empirically calibrated frequentist or statistical confidence score).
+        // Correlate member leads and attach chainId without inflating certainty tiers or confidence.
+        // Chain association affects review priority only via ranking multipliers.
         for (const lead of matchedGroupLeads) {
-          if (lead.tier === 'whisper') {
-            lead.tier = 'strong';
-            lead.confidence = Math.max(lead.confidence, 0.8);
-          }
           if (!lead.chainIds) {
             lead.chainIds = [];
           }

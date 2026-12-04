@@ -416,10 +416,15 @@ function sanitizeMediaCandidateUrlForIpc(rawRef: string, baseUri: string): {
     const vl = v.trim().toLowerCase();
     const kv = `${kl}=${vl}`;
     if (MEDIA_REPRESENTATION_FLAGS.has(kv)) {
-      safeParams.append(k, v);
-    } else if (kl === 'format' && (vl === 'pdf' || vl === 'docx' || vl === 'zip')) {
+      safeParams.append(k, vl);
+    } else if (
+      kl === 'format' &&
+      (vl === 'pdf' || vl === 'docx' || vl === 'zip' || vl === 'mp4' || vl === 'm3u8' || vl === 'mpd' || vl === 'xlsx' || vl === 'csv')
+    ) {
       safeParams.append(k, vl);
     } else if ((kl === 'w' || kl === 'h' || kl === 'width' || kl === 'height') && /^\d{1,5}$/.test(v.trim())) {
+      safeParams.append(k, v.trim());
+    } else if ((kl === 'q' || kl === 'quality') && /^\d{1,3}$/.test(v.trim())) {
       safeParams.append(k, v.trim());
     } else {
       // Mask ALL other query values cleanly at S2 collector boundary so raw tokens/signatures never cross IPC
@@ -733,20 +738,21 @@ export function collectMediaObservations(
           }
           const rec = node as Record<string, unknown>;
           const b = resolveElementBaseUri(sc);
-          for (const field of ['contentUrl', 'embedUrl', 'thumbnailUrl'] as const) {
-            const val = rec[field];
-            if (typeof val === 'string') {
+          for (const [rawKey, val] of Object.entries(rec)) {
+            const keyLower = rawKey.toLowerCase();
+            if (!MEDIA_ALLOWED_JSONLD_KEYS_S2.has(keyLower)) continue;
+            if (typeof val === 'string' && (keyLower === 'contenturl' || keyLower === 'embedurl' || keyLower === 'thumbnailurl')) {
               pushCandidate(val, b, {
                 observedVia: 'json-ld',
                 observationKind: 'declared-reference',
-                sourceName: `jsonld.${field}`,
+                sourceName: `jsonld.${rawKey}`,
                 groupId: gid,
-                relationHint: field === 'thumbnailUrl' ? 'thumbnail' : 'original',
+                relationHint: keyLower === 'thumbnailurl' ? 'thumbnail' : 'original',
               });
+            } else if ((keyLower === 'associatedmedia' || keyLower === 'encoding') && val !== undefined) {
+              walkJsonLd(val, depth + 1);
             }
           }
-          if (rec.associatedMedia !== undefined) walkJsonLd(rec.associatedMedia, depth + 1);
-          if (rec.encoding !== undefined) walkJsonLd(rec.encoding, depth + 1);
         };
         walkJsonLd(parsedJson, 0);
       } catch {
@@ -897,12 +903,29 @@ export const MEDIA_ALLOWED_META_NAMES_S2 = new Set([
 ]);
 const MEDIA_ALLOWED_META_NAMES = MEDIA_ALLOWED_META_NAMES_S2;
 
+export const MEDIA_ALLOWED_JSONLD_KEYS_S2 = new Set([
+  'contenturl',
+  'embedurl',
+  'thumbnailurl',
+  'associatedmedia',
+  'encoding',
+]);
+
 export const MEDIA_REPRESENTATION_FLAGS_S2 = new Set([
   'download=1',
+  'download=true',
   'raw=1',
+  'raw=true',
   'dl=1',
+  'dl=true',
   'original=1',
+  'original=true',
   'full=1',
+  'full=true',
+  'size=large',
+  'size=original',
+  'size=full',
+  'size=raw',
 ]);
 const MEDIA_REPRESENTATION_FLAGS = MEDIA_REPRESENTATION_FLAGS_S2;
 

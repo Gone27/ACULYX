@@ -120,6 +120,7 @@ export interface GetCollectorGateResponse {
 export interface DomLeadsCollectedMessage {
   type: 'DOM_LEADS_COLLECTED';
   tabId?: number;
+  isIncognito?: boolean;
   url: string;
   origin: string;
   generation?: number;

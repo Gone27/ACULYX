@@ -3,6 +3,7 @@ import { sha256Hex } from '../sieve/mask';
 import {
   ML_FEATURE_SCHEMA_VERSION,
   ML_FEATURE_NAMES,
+  ML_FEATURE_MONOTONICITY,
   FEATURE_REASON_LABELS,
   extractReviewPriorityFeatures,
   vectorizeFeatures,
@@ -11,7 +12,7 @@ import {
 import { SHADOW_MODEL_ARTIFACT, type MlModelArtifact } from './model-artifact';
 
 export const ML_SHADOW_LABEL = 'ML shadow review hint — not a verified exposure' as const;
-const SUPPORTED_MODEL_VERSIONS = new Set<string>(['1.0.0']);
+const SUPPORTED_MODEL_VERSIONS = new Set<string>(['1.0.0', '1.1.0']);
 const MAX_ABS_WEIGHT = 25;
 
 export interface ArtifactValidationResult {
@@ -58,6 +59,16 @@ export function validateModelArtifact(artifact: unknown): ArtifactValidationResu
     art.weights.some((w) => typeof w !== 'number' || !Number.isFinite(w) || Math.abs(w) > MAX_ABS_WEIGHT)
   ) {
     return { valid: false, reason: 'invalid-weights' };
+  }
+  const weights = art.weights as readonly number[];
+  for (let i = 0; i < ML_FEATURE_NAMES.length; i++) {
+    const fname = ML_FEATURE_NAMES[i];
+    const w = weights[i];
+    if (fname === undefined || w === undefined) continue;
+    const sign = ML_FEATURE_MONOTONICITY[fname];
+    if ((sign === 1 && w < 0) || (sign === -1 && w > 0)) {
+      return { valid: false, reason: 'monotonicity-violation' };
+    }
   }
   if (typeof art.bias !== 'number' || !Number.isFinite(art.bias) || Math.abs(art.bias) > MAX_ABS_WEIGHT) {
     return { valid: false, reason: 'invalid-bias' };

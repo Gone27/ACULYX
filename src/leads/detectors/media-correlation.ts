@@ -16,8 +16,32 @@ import type {
 
 const CONTENT_DISPOSITION_FILENAME_STAR_RE = /(?:^|;)\s*filename\*\s*=\s*(?:utf-8''|iso-8859-1'')?([^;\s]+)/i;
 const CONTENT_DISPOSITION_FILENAME_RE = /(?:^|;)\s*filename\s*=\s*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|([^;\s]*))/i;
-const RENDITION_STEM_SUFFIX_RE = /(?:[-_](?:thumb|thumbnail|small|medium|large|preview|original|master|full|cover|poster|\d+x\d+)|@\d+x)$/i;
+const RENDITION_STEM_SUFFIX_RE = /(?:[-_](?:thumb|thumbnail|small|sm|medium|med|large|lg|xl|preview|original|orig|master|full|cover|poster|\d+x\d+|\d+w|w\d+|\d{3,4}p)|@[1-4]x)$/i;
+const RENDITION_TOKEN_RE = /(?:[-_](thumb|thumbnail|small|sm|medium|med|large|lg|xl|preview|original|orig|master|full|cover|poster|\d+x\d+|\d+w|w\d+|\d{3,4}p)|@([1-4]x))$/i;
+const CONTENT_RANGE_BYTES_RE = /^bytes\s+(?:(\d+)-(\d+)|\*)\/(\d+|\*)$/i;
 const INFRA_HEADER_KEYS = ['via', 'x-cache', 'x-served-by', 'x-amz-cf-id', 'x-origin', 'x-backend'] as const;
+
+export type RenditionTokenClass =
+  | 'thumbnail'
+  | 'size-variant'
+  | 'density'
+  | 'original-or-master'
+  | 'rendition-tier'
+  | 'none';
+
+export interface ObservedRenditionClue {
+  origin: string;
+  collectionPrefix: string;
+  stem: string;
+  ext: string;
+  tokenClass: RenditionTokenClass;
+  tokenValue?: string | undefined;
+}
+
+export interface ParsedLinkEntry {
+  target: string;
+  rel: string[];
+}
 
 /** Safe RFC 6266 / RFC 5987 Content-Disposition filename parser with basename sanitization (§16.4). */
 export function parseContentDispositionFilename(rawHeader: string | undefined): string | undefined {
@@ -62,16 +86,23 @@ export function bucketByteLength(bytes: number | undefined): MediaResponseMetada
   return 'xlarge';
 }
 
-/** Extract coarse Content-Length / Content-Range bytes without retaining response bodies. */
+/** Extract coarse Content-Length / validated Content-Range bytes without retaining response bodies. */
 export function parseSizeBucketFromHeaders(headers: Record<string, string>): MediaResponseMetadataHint['contentLengthBucket'] {
   const range = headers['content-range'];
   if (typeof range === 'string') {
-    const slashIdx = range.lastIndexOf('/');
-    if (slashIdx !== -1) {
-      const totalStr = range.slice(slashIdx + 1).trim();
-      if (/^\d+$/.test(totalStr)) {
+    const m = CONTENT_RANGE_BYTES_RE.exec(range.trim());
+    if (m !== null) {
+      const startStr = m[1];
+      const endStr = m[2];
+      const totalStr = m[3];
+      const rangeValid = startStr === undefined || endStr === undefined || (
+        Number.parseInt(startStr, 10) <= Number.parseInt(endStr, 10) &&
+        (totalStr === undefined || totalStr === '*' || Number.parseInt(endStr, 10) < Number.parseInt(totalStr, 10))
+      );
+      if (rangeValid && totalStr !== undefined && /^\d+$/.test(totalStr)) {
         return bucketByteLength(Number.parseInt(totalStr, 10));
       }
+      // Valid partial byte-range header without known total (bytes start-end/*) falls back cleanly
     }
   }
   const len = headers['content-length'];
@@ -96,16 +127,29 @@ export function parseEtagHint(rawEtag: string | undefined): {
   };
 }
 
-/** Parse preload/prefetch/canonical targets from a bounded Link header (§16.11). */
-export function parseLinkTargets(rawLink: string | undefined): string[] {
+/** Parse bounded Link entries with rel attributes from an observed Link header (§16.11). */
+export function parseLinkEntries(rawLink: string | undefined): ParsedLinkEntry[] {
   if (typeof rawLink !== 'string' || rawLink.length === 0 || rawLink.length > 2048) return [];
-  const targets: string[] = [];
+  const entries: ParsedLinkEntry[] = [];
   const parts = rawLink.split(',').slice(0, 16);
   for (const part of parts) {
-    const match = /<([^>\s]{1,1024})>/.exec(part);
-    if (match?.[1] !== undefined && match[1].length > 0) targets.push(match[1]);
+    const match = /<([^>\s]{1,1024})>(.*)$/.exec(part.trim());
+    if (match?.[1] === undefined || match[1].length === 0) continue;
+    const relMatch = /(?:^|;)\s*rel\s*=\s*(?:"([^"]{1,128})"|([^\s;]{1,64}))/i.exec(match[2] ?? '');
+    const relRaw = relMatch?.[1] ?? relMatch?.[2] ?? '';
+    const rel = relRaw.toLowerCase().split(/\s+/).filter(Boolean);
+    entries.push({ target: match[1], rel });
   }
-  return targets;
+  return entries;
+}
+
+const ALLOWED_LINK_RELS = new Set(['preload', 'prefetch', 'canonical', 'alternate', 'enclosure']);
+
+/** Parse relevant media/manifest targets from a bounded Link header (§16.11). */
+export function parseLinkTargets(rawLink: string | undefined): string[] {
+  return parseLinkEntries(rawLink)
+    .filter((entry) => entry.rel.length === 0 || entry.rel.some((r) => ALLOWED_LINK_RELS.has(r)))
+    .map((entry) => entry.target);
 }
 
 /** Build a sanitized MediaResponseMetadataHint directly from an already-observed WebRequest header map. */
@@ -140,11 +184,42 @@ export function extractMediaResponseHint(
   };
 }
 
-function normalizedBasenameStem(path: string): string {
-  const seg = path.slice(path.lastIndexOf('/') + 1);
-  const dot = seg.lastIndexOf('.');
-  const stem = dot > 0 ? seg.slice(0, dot) : seg;
-  return stem.replace(RENDITION_STEM_SUFFIX_RE, '').toLowerCase();
+/** Pure observed-only rendition parser: never constructs or fetches unobserved sibling URLs. */
+export function parseObservedRenditionClues(sanitizedUrl: string): ObservedRenditionClue | null {
+  if (!sanitizedUrl || sanitizedUrl === 'blob:[opaque]') return null;
+  try {
+    const u = new URL(sanitizedUrl);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    const lastSlash = u.pathname.lastIndexOf('/');
+    const collectionPrefix = lastSlash > 0 ? u.pathname.slice(0, lastSlash) : '/';
+    const seg = u.pathname.slice(lastSlash + 1);
+    const dot = seg.lastIndexOf('.');
+    const rawStem = dot > 0 ? seg.slice(0, dot) : seg;
+    const ext = dot > 0 && dot < seg.length - 1 ? seg.slice(dot + 1).toLowerCase() : '';
+    const tokenMatch = RENDITION_TOKEN_RE.exec(rawStem);
+    const matchedToken = (tokenMatch?.[1] ?? tokenMatch?.[2])?.toLowerCase();
+    const stem = rawStem.replace(RENDITION_STEM_SUFFIX_RE, '').toLowerCase();
+
+    let tokenClass: RenditionTokenClass = 'none';
+    if (matchedToken !== undefined) {
+      if (['thumb', 'thumbnail', 'preview', 'cover', 'poster'].includes(matchedToken)) tokenClass = 'thumbnail';
+      else if (['original', 'orig', 'master', 'full'].includes(matchedToken)) tokenClass = 'original-or-master';
+      else if (['small', 'sm', 'medium', 'med', 'large', 'lg', 'xl'].includes(matchedToken) || /^\d+x\d+$|^\d+w$|^w\d+$/.test(matchedToken)) tokenClass = 'size-variant';
+      else if (/^[1-4]x$/.test(matchedToken)) tokenClass = 'density';
+      else if (/^\d{3,4}p$/.test(matchedToken)) tokenClass = 'rendition-tier';
+    }
+
+    return {
+      origin: u.origin.toLowerCase(),
+      collectionPrefix: collectionPrefix.toLowerCase(),
+      stem,
+      ext,
+      tokenClass,
+      ...(matchedToken !== undefined ? { tokenValue: matchedToken } : {}),
+    };
+  } catch {
+    return null;
+  }
 }
 
 function isMediaPrimaryClass(cls: string): boolean {
@@ -194,15 +269,33 @@ export function correlateMediaObservations(entries: MediaCorrelationEntry[]): vo
 
     for (const item of groupEntries) {
       if (item === primary) continue;
-      const isExplicit =
-        item.obs.observedVia === 'json-ld' ||
-        item.obs.observedVia === 'microdata' ||
-        item.relationHint === 'original' ||
-        item.relationHint === 'download' ||
-        primary.relationHint === 'original' ||
-        primary.relationHint === 'download';
-      const relType: MediaRelationType = isExplicit ? 'explicit-reference' : 'same-media-element';
-      const relStrength: MediaRelationStrength = 'strong';
+      const isStructuredSidecar = item.obs.observedVia === 'json-ld' || item.obs.observedVia === 'microdata';
+      const hasDerivativeFieldPair =
+        (item.relationHint === 'thumbnail' || item.relationHint === 'poster' || item.relationHint === 'preview' || item.relationHint === 'track') &&
+        (primary.relationHint === 'original' || primary.relationHint === 'download' || primary.relationHint === 'source' || isMediaPrimaryClass(String(primary.obs.resourceClass)));
+      const hasPrimaryFieldPair =
+        (primary.relationHint === 'thumbnail' || primary.relationHint === 'poster' || primary.relationHint === 'preview' || primary.relationHint === 'track') &&
+        (item.relationHint === 'original' || item.relationHint === 'download' || item.relationHint === 'source');
+
+      let relType: MediaRelationType;
+      let relStrength: MediaRelationStrength;
+      if (hasDerivativeFieldPair || hasPrimaryFieldPair) {
+        const hasExplicitRole =
+          isStructuredSidecar ||
+          item.relationHint === 'original' ||
+          item.relationHint === 'download' ||
+          primary.relationHint === 'original' ||
+          primary.relationHint === 'download';
+        relType = hasExplicitRole ? 'explicit-reference' : 'same-media-element';
+        relStrength = 'strong';
+      } else if (!isStructuredSidecar) {
+        relType = 'same-media-element';
+        relStrength = 'strong';
+      } else {
+        // Mere co-occurrence in the same JSON-LD/Microdata script without a paired field role remains weak context only.
+        relType = 'same-page-context';
+        relStrength = 'weak';
+      }
 
       attachRelation(item.lead, item.obs, relType, relStrength, primary.obs.sanitizedUrl, item.groupId);
       if (primary.obs.relationType === undefined) {
@@ -211,43 +304,75 @@ export function correlateMediaObservations(entries: MediaCorrelationEntry[]): vo
     }
   }
 
-  // Secondary weak rendition-stem pass within same origin (excluding already strongly correlated items & blobs)
-  const byOriginStem = new Map<string, MediaCorrelationEntry[]>();
+  // Secondary weak rendition-stem pass within same origin + collection directory + compatible class/extension
+  // (excluding already strongly correlated items & opaque blobs)
+  const byCollectionStem = new Map<string, Array<{ entry: MediaCorrelationEntry; clue: ObservedRenditionClue }>>();
   for (const entry of entries) {
     if (entry.obs.sanitizedUrl === 'blob:[opaque]') continue;
     if (entry.obs.relationType !== undefined) continue;
-    try {
-      const u = new URL(entry.obs.sanitizedUrl);
-      const stem = normalizedBasenameStem(u.pathname);
-      if (stem.length < 4 || stem === '[redacted]') continue;
-      const key = `${u.origin}|${stem}`;
-      const list = byOriginStem.get(key) ?? [];
-      list.push(entry);
-      byOriginStem.set(key, list);
-    } catch {
-      // skip invalid
-    }
+    const clue = parseObservedRenditionClues(entry.obs.sanitizedUrl);
+    if (!clue || clue.stem.length < 4 || clue.stem === '[redacted]') continue;
+    const resClass = String(entry.obs.resourceClass ?? 'unknown');
+    if (resClass === 'unknown' || clue.ext.length === 0) continue;
+    const key = `${clue.origin}|${clue.collectionPrefix}|${clue.stem}|${resClass}|${clue.ext}`;
+    const list = byCollectionStem.get(key) ?? [];
+    list.push({ entry, clue });
+    byCollectionStem.set(key, list);
   }
 
-  for (const [, stemGroup] of byOriginStem) {
+  for (const [, stemGroup] of byCollectionStem) {
     if (stemGroup.length < 2) continue;
-    const primary = stemGroup.find((e) => isMediaPrimaryClass(String(e.obs.resourceClass)) && e.obs.isBareImage !== true) ?? stemGroup[0];
-    if (!primary) continue;
+    // Require at least one explicit rendition/derivative token role (never match plain same-stem unrelated files)
+    const hasRenditionRole = stemGroup.some((g) => g.clue.tokenClass !== 'none');
+    if (!hasRenditionRole) continue;
+
+    // Ambiguous originals guard: if >1 distinct explicit original/master candidates exist, do not guess between them
+    const explicitOriginals = stemGroup.filter((g) => g.clue.tokenClass === 'original-or-master');
+    if (explicitOriginals.length > 1) continue;
+
+    const primaryItem =
+      explicitOriginals[0] ??
+      stemGroup.find((g) => g.clue.tokenClass === 'none' && isMediaPrimaryClass(String(g.entry.obs.resourceClass)) && g.entry.obs.isBareImage !== true) ??
+      stemGroup.find((g) => g.clue.tokenClass !== 'thumbnail' && g.entry.obs.isBareImage !== true);
+    if (!primaryItem) continue;
+
     for (const item of stemGroup) {
-      if (item === primary || item.obs.sanitizedUrl === primary.obs.sanitizedUrl) continue;
-      attachRelation(item.lead, item.obs, 'weak-rendition-name', 'weak', primary.obs.sanitizedUrl);
+      if (item === primaryItem || item.entry.obs.sanitizedUrl === primaryItem.entry.obs.sanitizedUrl) continue;
+      if (item.clue.tokenClass === 'none' && primaryItem.clue.tokenClass === 'none') continue;
+      attachRelation(item.entry.lead, item.entry.obs, 'weak-rendition-name', 'weak', primaryItem.entry.obs.sanitizedUrl);
     }
   }
 
-  // ETag validator equality note inside same origin (informational clue only, never proof of identical bytes)
-  const byEtag = new Map<string, MediaCorrelationEntry[]>();
+  // Annotate lone thumbnail/preview renditions where no original asset was observed (never synthesize sibling URLs)
+  for (const entry of entries) {
+    if (entry.obs.sanitizedUrl === 'blob:[opaque]' || entry.obs.relationType !== undefined) continue;
+    const clue = parseObservedRenditionClues(entry.obs.sanitizedUrl);
+    if (clue?.tokenClass === 'thumbnail') {
+      if (!entry.lead.tags.includes('original-not-observed')) {
+        entry.lead.tags = [...entry.lead.tags, 'original-not-observed'].slice(0, 20);
+      }
+      if (!entry.lead.needs.some((n) => n.toLowerCase().includes('original not observed'))) {
+        entry.lead.needs = [...entry.lead.needs, 'original not observed; verify whether a restricted master asset exists without guessing URLs'];
+      }
+    }
+  }
+
+  // Same-origin ETag validator equality note (weak validator match only, never proof of identical bytes or original)
+  const byOriginEtag = new Map<string, MediaCorrelationEntry[]>();
   for (const entry of entries) {
     if (entry.etagDigest === undefined || entry.etagDigest.length === 0 || entry.obs.sanitizedUrl === 'blob:[opaque]') continue;
-    const list = byEtag.get(entry.etagDigest) ?? [];
+    let origin: string;
+    try {
+      origin = new URL(entry.obs.sanitizedUrl).origin.toLowerCase();
+    } catch {
+      continue;
+    }
+    const key = `${origin}|${entry.etagDigest}`;
+    const list = byOriginEtag.get(key) ?? [];
     list.push(entry);
-    byEtag.set(entry.etagDigest, list);
+    byOriginEtag.set(key, list);
   }
-  for (const [, matched] of byEtag) {
+  for (const [, matched] of byOriginEtag) {
     if (matched.length < 2) continue;
     for (const item of matched) {
       if (!item.lead.tags.includes('shared-etag-shape')) {
@@ -256,7 +381,15 @@ export function correlateMediaObservations(entries: MediaCorrelationEntry[]): vo
       if (item.obs.relationType === undefined) {
         const peer = matched.find((m) => m.obs.sanitizedUrl !== item.obs.sanitizedUrl);
         if (peer) {
-          attachRelation(item.lead, item.obs, 'exact-observed-id', 'moderate', peer.obs.sanitizedUrl);
+          attachRelation(
+            item.lead,
+            item.obs,
+            'exact-observed-id',
+            'weak',
+            peer.obs.sanitizedUrl,
+            undefined,
+            `Same-origin validator match (weak ETag clue; not proof of identical bytes or original) with ${maskLocation(peer.obs.sanitizedUrl)}`,
+          );
         }
       }
     }
@@ -270,6 +403,7 @@ function attachRelation(
   relationStrength: MediaRelationStrength,
   relatedSanitizedUrl: string,
   groupId?: string,
+  contextOverride?: string,
 ): void {
   obs.relationType = relationType;
   obs.relationStrength = relationStrength;
@@ -284,13 +418,9 @@ function attachRelation(
   if (!lead.tags.includes('sidecar-correlated')) {
     lead.tags = [...lead.tags, 'sidecar-correlated'].slice(0, 20);
   }
-  // Never upgrade tier past observed/strong into confirmed verdict; upgrade weak/whisper to strong only for explicit strong correlations
-  if (relationStrength === 'strong' && (lead.tier === 'weak' || lead.tier === 'whisper')) {
-    lead.tier = 'strong';
-  }
   lead.evidence = {
     ...lead.evidence,
-    context: `Correlated (${relationType}, ${relationStrength}) with ${maskLocation(relatedSanitizedUrl)}`,
+    context: contextOverride ?? `Correlated (${relationType}, ${relationStrength}) with ${maskLocation(relatedSanitizedUrl)}`,
     preview: lead.evidence.preview.length > 0 ? lead.evidence.preview : maskSecret(obs.sanitizedUrl),
   };
 }

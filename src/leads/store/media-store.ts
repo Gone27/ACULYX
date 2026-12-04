@@ -20,10 +20,13 @@ import { redactAllSecrets } from '../../shared/reporting/report-builder';
 import {
   enforceMediaDocumentQuotas,
   mapClassToQuotaBucket,
+  selectPrimaryRuleFromMatches,
 } from '../detectors/media-classifier';
+import { verifyLeadPassive } from '../verify/passive';
 import {
   MEDIA_SPEC_VERSION,
   MEDIA_DISMISSAL_TTL_MS,
+  MEDIA_LIMITS,
   MEDIA_CSS_URL_SUPPORTED,
   VALID_MEDIA_OBSERVED_VIA,
   VALID_MEDIA_OBSERVATION_KINDS,
@@ -47,9 +50,10 @@ interface TabMediaDocumentBucket {
   routeGeneration: number;
   rawObserved: number;
   collectorDropped: number;
+  admissionDroppedByClass: Record<MediaQuotaBucket, number>;
   timingBufferFull: boolean;
   isIncognito: boolean;
-  /** Map keyed by sanitized identity -> lead + unique transient variant hashes (kept only in RAM). */
+  /** Map keyed by sanitized identity -> lead + unique transient variant hashes (kept only in RAM, strictly bounded <= 500). */
   items: Map<string, { lead: Lead; variants: Set<string> }>;
   updatedAt: number;
 }
@@ -157,6 +161,26 @@ export function sanitizeMediaObservation(
     ...(typeof r.sizeBucket === 'string' ? { sizeBucket: r.sizeBucket as MediaObservationMetadata['sizeBucket'] } : {}),
     ...(typeof r.etagShape === 'string' ? { etagShape: r.etagShape as MediaObservationMetadata['etagShape'] } : {}),
     ...(r.dispositionMismatch === true ? { dispositionMismatch: true } : {}),
+    ...(r.basenameMismatch === true ? { basenameMismatch: true } : {}),
+    ...(typeof r.declaredReferenceObserved === 'boolean' ? { declaredReferenceObserved: r.declaredReferenceObserved } : {}),
+    ...(typeof r.resourceTimingEntryObserved === 'boolean' ? { resourceTimingEntryObserved: r.resourceTimingEntryObserved } : {}),
+    ...(typeof r.responseMetadataObserved === 'boolean' ? { responseMetadataObserved: r.responseMetadataObserved } : {}),
+    ...(Array.isArray(r.matchedRules)
+      ? {
+          matchedRules: r.matchedRules
+            .filter((m: unknown): m is { ruleId: string; category: string; detail: string } => {
+              if (typeof m !== 'object' || m === null) return false;
+              const rec = m as Record<string, unknown>;
+              return typeof rec.ruleId === 'string' && typeof rec.category === 'string' && typeof rec.detail === 'string';
+            })
+            .slice(0, 12)
+            .map((m) => ({
+              ruleId: redactAllSecrets(m.ruleId.slice(0, 32)),
+              category: m.category as NonNullable<MediaObservationMetadata['matchedRules']>[number]['category'],
+              detail: redactAllSecrets(m.detail.slice(0, 160)),
+            })),
+        }
+      : {}),
     ...(relationType !== undefined ? { relationType } : {}),
     ...(relationStrength !== undefined ? { relationStrength } : {}),
     ...(typeof r.relatedSanitizedUrl === 'string' && r.relatedSanitizedUrl.length > 0
@@ -179,9 +203,157 @@ export function buildMediaDismissalKey(topOrigin: string, resourceClass: string,
   return sha256Hex(`${MEDIA_SPEC_VERSION}|${topOrigin}|${resourceClass}|${identity}`).slice(0, 24);
 }
 
+function createEmptyClassCounts(): Record<MediaQuotaBucket, number> {
+  return {
+    documents: 0,
+    manifestsAndSidecars: 0,
+    audioVideo: 0,
+    images: 0,
+    unknownOther: 0,
+  };
+}
+
+function buildDeterministicMediaExcerpt(obs: MediaObservationMetadata): string {
+  const matchedList = (obs.matchedRules ?? []).map((m) => `${m.ruleId} (${m.category})`).join(', ');
+  return [
+    `Resource class: ${obs.resourceClass}`,
+    `Sanitized URL: ${obs.sanitizedUrl}`,
+    ...(matchedList.length > 0 ? [`Matched rules: ${matchedList}`] : []),
+    `Observed via: ${obs.observedVia} (${obs.sourceName ?? 'unknown'}) | Kind: ${obs.observationKind}`,
+    `MIME: ${obs.mimeType ?? 'unknown'}${typeof obs.suffixClass === 'string' && obs.suffixClass.length > 0 ? ` | Suffix: .${obs.suffixClass}` : ''}${obs.classificationConflict === true ? ' (MIME/suffix mismatch)' : ''}`,
+    `Query/Token Clues: ${obs.signedUrlFamily}${obs.sensitiveQueryKeyPresent ? ' (query values redacted)' : ''}`,
+    `States: ${obs.evidenceStates.join(', ')}`,
+  ].join('\n');
+}
+
+function mergeLeadIntoExisting(
+  existingEntry: { lead: Lead; variants: Set<string> },
+  incomingLead: Lead,
+  incomingObs: MediaObservationMetadata,
+  variantHash: string,
+): void {
+  existingEntry.variants.add(variantHash);
+  const baseLead = existingEntry.lead;
+  const existingObs = baseLead.mediaObservation;
+  if (!existingObs) return;
+
+  existingObs.variantCount = existingEntry.variants.size;
+  if (incomingObs.declaredReferenceObserved === true) existingObs.declaredReferenceObserved = true;
+  if (incomingObs.resourceTimingEntryObserved === true) existingObs.resourceTimingEntryObserved = true;
+  if (incomingObs.responseMetadataObserved === true) existingObs.responseMetadataObserved = true;
+  if (incomingObs.hadQuery) existingObs.hadQuery = true;
+  if (incomingObs.sensitiveQueryKeyPresent) existingObs.sensitiveQueryKeyPresent = true;
+  if (incomingObs.queryRedacted) existingObs.queryRedacted = true;
+  if (incomingObs.listingQueryClue === true) existingObs.listingQueryClue = true;
+  if (incomingObs.hasSensitiveContextClue === true) existingObs.hasSensitiveContextClue = true;
+  if (incomingObs.isBareImage === false) existingObs.isBareImage = false;
+  if (incomingObs.hostedService === true) existingObs.hostedService = true;
+  if (incomingObs.classificationConflict === true) existingObs.classificationConflict = true;
+  if (incomingObs.dispositionMismatch === true) existingObs.dispositionMismatch = true;
+  if (incomingObs.basenameMismatch === true) existingObs.basenameMismatch = true;
+
+  if (existingObs.signedUrlFamily === 'none' && incomingObs.signedUrlFamily !== 'none') {
+    existingObs.signedUrlFamily = incomingObs.signedUrlFamily;
+  } else if (incomingObs.signedUrlFamily !== 'none' && existingObs.signedUrlFamily === 'generic-token') {
+    existingObs.signedUrlFamily = incomingObs.signedUrlFamily;
+  }
+
+  if (existingObs.expiryBucket === undefined || existingObs.expiryBucket === 'none') {
+    if (incomingObs.expiryBucket !== undefined && incomingObs.expiryBucket !== 'none') {
+      existingObs.expiryBucket = incomingObs.expiryBucket;
+    }
+  }
+
+  if (incomingObs.representationFlags && incomingObs.representationFlags.length > 0) {
+    const mergedFlags = new Set([...(existingObs.representationFlags ?? []), ...incomingObs.representationFlags]);
+    existingObs.representationFlags = [...mergedFlags].sort().slice(0, 8);
+  }
+
+  if (incomingObs.initiatorType !== undefined && (existingObs.initiatorType === undefined || incomingObs.initiatorType < existingObs.initiatorType)) {
+    existingObs.initiatorType = incomingObs.initiatorType;
+  }
+
+  // Merge states canonically in deterministic order
+  const canonicalOrder: MediaObservationMetadata['evidenceStates'] = [
+    'observed-in-page',
+    'declared-reference',
+    'browser-resource-entry',
+    'response-metadata-observed',
+    'relationship-inferred',
+    'access-not-checked',
+  ];
+  const stateSet = new Set([...existingObs.evidenceStates, ...incomingObs.evidenceStates]);
+  existingObs.evidenceStates = canonicalOrder.filter((s) => stateSet.has(s));
+
+  if (incomingObs.mimeType !== undefined && existingObs.mimeType === undefined) {
+    existingObs.mimeType = incomingObs.mimeType;
+  } else if (incomingObs.mimeType !== undefined && existingObs.mimeType !== undefined && incomingObs.mimeType < existingObs.mimeType) {
+    existingObs.mimeType = incomingObs.mimeType;
+  }
+  if (incomingObs.sizeBucket !== undefined && existingObs.sizeBucket === undefined) {
+    existingObs.sizeBucket = incomingObs.sizeBucket;
+  }
+  if (incomingObs.etagShape !== undefined && existingObs.etagShape === undefined) {
+    existingObs.etagShape = incomingObs.etagShape;
+  }
+
+  // Deterministic observationKind & observedVia selection regardless of arrival order:
+  // response-metadata > declared-reference > resource-timing-entry
+  const kindRank = (k: MediaObservationMetadata['observationKind']): number =>
+    k === 'response-metadata' ? 3 : (k === 'declared-reference' ? 2 : 1);
+  if (kindRank(incomingObs.observationKind) > kindRank(existingObs.observationKind)) {
+    existingObs.observationKind = incomingObs.observationKind;
+  }
+  if (incomingObs.observedVia !== existingObs.observedVia) {
+    if (existingObs.observedVia === 'resource-timing' || (incomingObs.observedVia !== 'resource-timing' && incomingObs.observedVia < existingObs.observedVia)) {
+      existingObs.observedVia = incomingObs.observedVia;
+    }
+  }
+  if (incomingObs.sourceName !== undefined && (existingObs.sourceName === undefined || incomingObs.sourceName < existingObs.sourceName)) {
+    existingObs.sourceName = incomingObs.sourceName;
+  }
+
+  if (incomingObs.relationType !== undefined && existingObs.relationType === undefined) {
+    existingObs.relationType = incomingObs.relationType;
+    existingObs.relationStrength = incomingObs.relationStrength;
+    existingObs.relatedSanitizedUrl = incomingObs.relatedSanitizedUrl;
+  }
+
+  // Merge matchedRules and recompute deterministic primary rule, potential, confidence, excerpt & verdict
+  const combinedRuleMap = new Map<string, NonNullable<MediaObservationMetadata['matchedRules']>[number]>();
+  for (const r of [...(existingObs.matchedRules ?? []), ...(incomingObs.matchedRules ?? [])]) {
+    if (!combinedRuleMap.has(r.ruleId)) {
+      combinedRuleMap.set(r.ruleId, r);
+    }
+  }
+  const mergedSelection = selectPrimaryRuleFromMatches(Array.from(combinedRuleMap.values()));
+  existingObs.matchedRules = mergedSelection.matchedRules.slice(0, 12);
+
+  baseLead.ruleId = mergedSelection.primaryRuleId;
+  baseLead.potential = mergedSelection.potential;
+  baseLead.confidence = existingObs.classificationConflict === true
+    ? 0.55
+    : (existingObs.mimeType !== undefined ? 0.9 : 0.8);
+  baseLead.tags = Array.from(new Set([...baseLead.tags, ...incomingLead.tags])).sort().slice(0, 20);
+  baseLead.needs = Array.from(new Set([...baseLead.needs, ...incomingLead.needs])).sort();
+  baseLead.doesNotProve = Array.from(new Set([...baseLead.doesNotProve, ...incomingLead.doesNotProve])).sort();
+
+  const rebuiltExcerpt = buildDeterministicMediaExcerpt(existingObs);
+  const excerptRes = sanitizeEvidenceExcerpt(rebuiltExcerpt, MAX_EVIDENCE_EXCERPT_CHARS);
+  baseLead.evidence = {
+    ...baseLead.evidence,
+    context: `Observed via ${existingObs.observedVia}${existingObs.mimeType !== undefined ? `; MIME: ${existingObs.mimeType}` : '; MIME: unknown'}${existingObs.sensitiveQueryKeyPresent ? `; redacted tokenized query (${existingObs.signedUrlFamily})` : ''}`,
+    ...(excerptRes !== undefined ? { sanitizedExcerpt: excerptRes.excerpt } : {}),
+  };
+  baseLead.timestamp = Math.max(baseLead.timestamp, incomingLead.timestamp);
+  baseLead.verdict = verifyLeadPassive(baseLead);
+}
+
 export class MediaInventoryStore {
   private readonly tabBuckets = new Map<number, TabMediaDocumentBucket>();
   private readonly dismissals = new Map<string, MediaDismissalRecord>();
+  /** Ephemeral in-memory dismissals for incognito / unknown-privacy tabs; never persisted or visible to regular tabs. */
+  private readonly privateDismissals = new Map<number, Map<string, MediaDismissalRecord>>();
   private dismissalsLoaded = false;
 
   private hasStorageLocal(): boolean {
@@ -268,6 +440,7 @@ export class MediaInventoryStore {
           routeGeneration,
           rawObserved: 0,
           collectorDropped: 0,
+          admissionDroppedByClass: createEmptyClassCounts(),
           timingBufferFull: false,
           isIncognito,
           items: new Map(),
@@ -277,6 +450,7 @@ export class MediaInventoryStore {
         return fresh;
       }
       // Same document, possible SPA route change: preserve document caps & counters!
+      if (isIncognito) existing.isIncognito = true;
       existing.routeGeneration = Math.max(existing.routeGeneration, routeGeneration);
       existing.updatedAt = Date.now();
       return existing;
@@ -292,7 +466,10 @@ export class MediaInventoryStore {
           oldestTab = k;
         }
       }
-      if (oldestTab !== undefined) this.tabBuckets.delete(oldestTab);
+      if (oldestTab !== undefined) {
+        this.tabBuckets.delete(oldestTab);
+        this.privateDismissals.delete(oldestTab);
+      }
     }
 
     const bucket: TabMediaDocumentBucket = {
@@ -301,6 +478,7 @@ export class MediaInventoryStore {
       routeGeneration,
       rawObserved: 0,
       collectorDropped: 0,
+      admissionDroppedByClass: createEmptyClassCounts(),
       timingBufferFull: false,
       isIncognito,
       items: new Map(),
@@ -310,7 +488,7 @@ export class MediaInventoryStore {
     return bucket;
   }
 
-  /** Ingests classified/correlated F8 media leads for a document, enforcing per-document & per-class quotas. */
+  /** Ingests classified/correlated F8 media leads for a document, enforcing cumulative per-document & per-class admission quotas. */
   public ingestDocumentBatch(params: {
     tabId: number;
     origin: string;
@@ -341,63 +519,78 @@ export class MediaInventoryStore {
     bucket.collectorDropped += Math.max(0, collectorDropped);
     if (timingBufferFull) bucket.timingBufferFull = true;
 
+    const pendingNew: Array<{ key: string; lead: Lead; variants: Set<string> }> = [];
+    const seenNewKeys = new Set<string>();
+
     for (const { lead, variantHash } of entries) {
       const obs = sanitizeMediaObservation(lead.mediaObservation, { includeIdentity: true });
       if (!obs) continue;
       const key = obs.identity ?? lead.id;
       const existing = bucket.items.get(key);
       if (existing !== undefined) {
-        existing.variants.add(variantHash);
-        const existingObs = existing.lead.mediaObservation;
-        if (existingObs) {
-          existingObs.variantCount = existing.variants.size;
-          if (obs.observationKind === 'response-metadata' && existingObs.observationKind !== 'response-metadata') {
-            existingObs.observationKind = 'response-metadata';
-            if (obs.mimeType !== undefined) existingObs.mimeType = obs.mimeType;
-            if (obs.sizeBucket !== undefined) existingObs.sizeBucket = obs.sizeBucket;
-            if (obs.etagShape !== undefined) existingObs.etagShape = obs.etagShape;
-            if (!existingObs.evidenceStates.includes('response-metadata-observed')) {
-              existingObs.evidenceStates = [...existingObs.evidenceStates, 'response-metadata-observed'];
-            }
-          }
-          if (obs.relationType !== undefined && existingObs.relationType === undefined) {
-            existingObs.relationType = obs.relationType;
-            existingObs.relationStrength = obs.relationStrength;
-            existingObs.relatedSanitizedUrl = obs.relatedSanitizedUrl;
-          }
-        }
-        existing.lead.timestamp = Math.max(existing.lead.timestamp, lead.timestamp);
+        mergeLeadIntoExisting(existing, lead, obs, variantHash);
+        continue;
+      }
+
+      const cleanLoc = maskLocation(obs.sanitizedUrl);
+      const excerptResult =
+        typeof lead.evidence.sanitizedExcerpt === 'string' && lead.evidence.sanitizedExcerpt.length > 0
+          ? sanitizeEvidenceExcerpt(
+              lead.evidence.sanitizedExcerpt,
+              MAX_EVIDENCE_EXCERPT_CHARS,
+              lead.evidence.excerptTruncated === true,
+            )
+          : undefined;
+      const cleanLead: Lead = {
+        ...lead,
+        family: 'F8',
+        subtype: typeof lead.subtype === 'string' && lead.subtype.length > 0 ? lead.subtype : 'media-resource',
+        resourceClass: obs.resourceClass,
+        evidence: {
+          preview: maskSecret(obs.sanitizedUrl),
+          location: cleanLoc.length > 0 ? cleanLoc : maskSecret(obs.sanitizedUrl),
+          ...(lead.evidence.context !== undefined && lead.evidence.context.length > 0
+            ? { context: redactAllSecrets(lead.evidence.context.slice(0, 600)) }
+            : {}),
+          ...(lead.evidence.extractedNames !== undefined
+            ? { extractedNames: lead.evidence.extractedNames.slice(0, 12).map((n) => redactAllSecrets(n.slice(0, 150))) }
+            : {}),
+          ...(excerptResult !== undefined ? { sanitizedExcerpt: excerptResult.excerpt } : {}),
+          ...(excerptResult !== undefined && excerptResult.truncated ? { excerptTruncated: true } : {}),
+        },
+        mediaObservation: obs,
+      };
+
+      const pendingIdx = seenNewKeys.has(key)
+        ? pendingNew.findIndex((p) => p.key === key)
+        : -1;
+      if (pendingIdx >= 0) {
+        const prev = pendingNew[pendingIdx];
+        if (prev) mergeLeadIntoExisting(prev, cleanLead, obs, variantHash);
       } else {
-        const cleanLoc = maskLocation(obs.sanitizedUrl);
-        const excerptResult =
-          typeof lead.evidence.sanitizedExcerpt === 'string' && lead.evidence.sanitizedExcerpt.length > 0
-            ? sanitizeEvidenceExcerpt(
-                lead.evidence.sanitizedExcerpt,
-                MAX_EVIDENCE_EXCERPT_CHARS,
-                lead.evidence.excerptTruncated === true,
-              )
-            : undefined;
-        const cleanLead: Lead = {
-          ...lead,
-          family: 'F8',
-          subtype: typeof lead.subtype === 'string' && lead.subtype.length > 0 ? lead.subtype : 'media-resource',
-          resourceClass: obs.resourceClass,
-          evidence: {
-            preview: maskSecret(obs.sanitizedUrl),
-            location: cleanLoc.length > 0 ? cleanLoc : maskSecret(obs.sanitizedUrl),
-            ...(lead.evidence.context !== undefined && lead.evidence.context.length > 0
-              ? { context: redactAllSecrets(lead.evidence.context.slice(0, 600)) }
-              : {}),
-            ...(lead.evidence.extractedNames !== undefined
-              ? { extractedNames: lead.evidence.extractedNames.slice(0, 12).map((n) => redactAllSecrets(n.slice(0, 150))) }
-              : {}),
-            ...(excerptResult !== undefined ? { sanitizedExcerpt: excerptResult.excerpt } : {}),
-            ...(excerptResult !== undefined && excerptResult.truncated ? { excerptTruncated: true } : {}),
-          },
-          mediaObservation: obs,
-        };
-        const variants = new Set<string>([variantHash]);
-        bucket.items.set(key, { lead: cleanLead, variants });
+        seenNewKeys.add(key);
+        pendingNew.push({ key, lead: cleanLead, variants: new Set<string>([variantHash]) });
+      }
+    }
+
+    if (pendingNew.length > 0) {
+      // Pre-count current retained class distribution to enforce cumulative per-document admission caps in RAM.
+      const existingByKey = new Map<string, { lead: Lead; variants: Set<string> }>();
+      for (const [k, v] of bucket.items) existingByKey.set(k, v);
+      for (const p of pendingNew) existingByKey.set(p.key, { lead: p.lead, variants: p.variants });
+
+      const allCandidates = Array.from(existingByKey.values()).map((e) => e.lead);
+      const { retained } = enforceMediaDocumentQuotas(allCandidates, bucket.rawObserved, bucket.collectorDropped);
+      const retainedIds = new Set(retained.map((l) => l.mediaObservation?.identity ?? l.id));
+
+      bucket.items.clear();
+      for (const [k, v] of existingByKey) {
+        if (retainedIds.has(k)) {
+          bucket.items.set(k, v);
+        } else {
+          const clsBucket = mapClassToQuotaBucket(String(v.lead.resourceClass ?? 'unknown'));
+          bucket.admissionDroppedByClass[clsBucket] += 1;
+        }
       }
     }
 
@@ -436,9 +629,22 @@ export class MediaInventoryStore {
       : Array.from(this.tabBuckets.values()).find((b) => b.origin === origin);
 
     const now = Date.now();
-    const activeDismissals = Array.from(this.dismissals.values()).filter(
+    const isIncogTab =
+      bucket?.isIncognito === true ||
+      (tabId !== undefined && this.privateDismissals.has(tabId));
+
+    const regularDismissals = Array.from(this.dismissals.values()).filter(
       (d) => d.topOrigin === origin && d.expiresAt > now && d.specVersion === MEDIA_SPEC_VERSION,
     );
+    const privMap = tabId !== undefined ? this.privateDismissals.get(tabId) : undefined;
+    const privateTabDismissals = privMap !== undefined
+      ? Array.from(privMap.values()).filter(
+          (d) => d.topOrigin === origin && d.expiresAt > now && d.specVersion === MEDIA_SPEC_VERSION,
+        )
+      : [];
+    const activeDismissals = isIncogTab
+      ? [...regularDismissals, ...privateTabDismissals]
+      : regularDismissals;
 
     if (!enabled || !bucket) {
       return {
@@ -469,11 +675,29 @@ export class MediaInventoryStore {
     }
 
     const allLeads = Array.from(bucket.items.values()).map((e) => e.lead);
-    const { retained, overflow, countsByClass } = enforceMediaDocumentQuotas(
+    const { retained, overflow: selectionOverflow, countsByClass } = enforceMediaDocumentQuotas(
       allLeads,
       bucket.rawObserved,
       bucket.collectorDropped,
     );
+
+    const droppedByClass: Record<MediaQuotaBucket, number> = {
+      documents: bucket.admissionDroppedByClass.documents + selectionOverflow.droppedByClass.documents,
+      manifestsAndSidecars: bucket.admissionDroppedByClass.manifestsAndSidecars + selectionOverflow.droppedByClass.manifestsAndSidecars,
+      audioVideo: bucket.admissionDroppedByClass.audioVideo + selectionOverflow.droppedByClass.audioVideo,
+      images: bucket.admissionDroppedByClass.images + selectionOverflow.droppedByClass.images,
+      unknownOther: bucket.admissionDroppedByClass.unknownOther + selectionOverflow.droppedByClass.unknownOther,
+    };
+    const droppedTotal =
+      Object.values(droppedByClass).reduce((sum, n) => sum + n, 0) +
+      Math.max(0, bucket.collectorDropped);
+    const overflow = {
+      rawObserved: bucket.rawObserved,
+      retainedTotal: retained.length,
+      droppedTotal,
+      droppedByClass,
+      incomplete: droppedTotal > 0 || bucket.rawObserved > MEDIA_LIMITS.maxRawPerDocument,
+    };
 
     const blindSpots = [
       ...unsupportedSources,
@@ -512,6 +736,7 @@ export class MediaInventoryStore {
     identity: string;
     sanitizedUrl: string;
     tabId?: number | undefined;
+    isIncognito?: boolean | undefined;
     ttlMs?: number | undefined;
   }): Promise<void> {
     await this.ensureDismissalsLoaded();
@@ -528,17 +753,40 @@ export class MediaInventoryStore {
       dismissedAt: now,
       expiresAt: now + ttl,
     };
-    this.dismissals.set(key, record);
 
-    const isIncog = params.tabId !== undefined && this.tabBuckets.get(params.tabId)?.isIncognito === true;
-    if (!isIncog) {
-      await this.persistDismissals();
+    const bucket = params.tabId !== undefined ? this.tabBuckets.get(params.tabId) : undefined;
+    const unknownPrivacyForTab = params.tabId !== undefined && bucket === undefined && params.isIncognito !== false;
+    const isPrivateSession =
+      params.isIncognito === true ||
+      bucket?.isIncognito === true ||
+      unknownPrivacyForTab;
+
+    if (isPrivateSession) {
+      const privKey = params.tabId ?? -1;
+      let tabPriv = this.privateDismissals.get(privKey);
+      if (!tabPriv) {
+        tabPriv = new Map();
+        this.privateDismissals.set(privKey, tabPriv);
+      }
+      tabPriv.set(key, record);
+      return;
     }
+
+    this.dismissals.set(key, record);
+    await this.persistDismissals();
   }
 
-  public async restoreMedia(topOrigin: string, resourceClass: string, identity: string): Promise<void> {
+  public async restoreMedia(
+    topOrigin: string,
+    resourceClass: string,
+    identity: string,
+    tabId?: number,
+  ): Promise<void> {
     await this.ensureDismissalsLoaded();
     const key = buildMediaDismissalKey(topOrigin, resourceClass, identity);
+    if (tabId !== undefined) {
+      this.privateDismissals.get(tabId)?.delete(key);
+    }
     if (this.dismissals.delete(key)) {
       await this.persistDismissals();
     }
@@ -546,17 +794,29 @@ export class MediaInventoryStore {
 
   public async clearAllDismissals(): Promise<void> {
     this.dismissals.clear();
+    this.privateDismissals.clear();
     if (this.hasStorageLocal()) {
       await chrome.storage.local.remove([MEDIA_DISMISSALS_STORAGE_KEY]).catch(() => undefined);
     }
   }
 
+  public clearIncognitoDismissals(): void {
+    this.privateDismissals.clear();
+    for (const [k, b] of this.tabBuckets) {
+      if (b.isIncognito) {
+        this.tabBuckets.delete(k);
+      }
+    }
+  }
+
   public clearTab(tabId: number): void {
     this.tabBuckets.delete(tabId);
+    this.privateDismissals.delete(tabId);
   }
 
   public clearAll(): void {
     this.tabBuckets.clear();
+    this.privateDismissals.clear();
   }
 }
 

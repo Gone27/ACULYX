@@ -9,13 +9,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { CORPUS_VERSION, FEATURE_SCHEMA_VERSION, FEATURE_NAMES, LABELED_CORPUS } from './corpus.mjs';
+import { CORPUS_VERSION, FEATURE_SCHEMA_VERSION, FEATURE_NAMES, FEATURE_MONOTONICITY, LABELED_CORPUS } from './corpus.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '../..');
 
-export const MODEL_VERSION = '1.0.0';
+export const MODEL_VERSION = '1.1.0';
 export const LOW_ABSTENTION_THRESHOLD = 0.38;
 export const HIGH_ABSTENTION_THRESHOLD = 0.62;
 
@@ -87,11 +87,22 @@ function trainLogisticRegression(trainRows, { epochs = 900, lr = 0.35, l2 = 0.02
     bias -= lr * (gradB / n);
     for (let i = 0; i < weights.length; i++) {
       weights[i] -= lr * (gradW[i] / n + l2 * weights[i]);
+      const sign = FEATURE_MONOTONICITY[FEATURE_NAMES[i]] ?? 0;
+      if (sign === 1 && weights[i] < 0) weights[i] = 0;
+      else if (sign === -1 && weights[i] > 0) weights[i] = 0;
+    }
+  }
+
+  const roundedWeights = weights.map((w) => Math.round(w * 1_000_000) / 1_000_000);
+  for (let i = 0; i < roundedWeights.length; i++) {
+    const sign = FEATURE_MONOTONICITY[FEATURE_NAMES[i]] ?? 0;
+    if ((sign === 1 && roundedWeights[i] < 0) || (sign === -1 && roundedWeights[i] > 0)) {
+      throw new Error(`Monotonicity constraint violated for "${FEATURE_NAMES[i]}": weight=${roundedWeights[i]}, constraint=${sign}`);
     }
   }
 
   return {
-    weights: weights.map((w) => Math.round(w * 1_000_000) / 1_000_000),
+    weights: roundedWeights,
     bias: Math.round(bias * 1_000_000) / 1_000_000,
   };
 }
@@ -106,14 +117,17 @@ function evaluateSplit(rows, predictorFn) {
   let fp = 0;
   let fn = 0;
   let tn = 0;
-  let abstained = 0;
+  let abstainedOnLabeled = 0;
+  let uncertainLabelRows = 0;
+  let abstainedOnUncertain = 0;
   let brierSum = 0;
   let brierCount = 0;
 
   for (const row of rows) {
     const res = predictorFn(row);
     if (row.label === 'uncertain') {
-      if (res.priority === 'uncertain') abstained++;
+      uncertainLabelRows++;
+      if (res.priority === 'uncertain') abstainedOnUncertain++;
       continue;
     }
 
@@ -124,7 +138,7 @@ function evaluateSplit(rows, predictorFn) {
     }
 
     if (res.priority === 'uncertain') {
-      abstained++;
+      abstainedOnLabeled++;
       if (y === 1) fn++;
       else tn++;
       continue;
@@ -137,6 +151,7 @@ function evaluateSplit(rows, predictorFn) {
     else tn++;
   }
 
+  const labeledRows = rows.length - uncertainLabelRows;
   const posTotal = tp + fn;
   const negTotal = fp + tn;
   const predPosTotal = tp + fp;
@@ -145,14 +160,19 @@ function evaluateSplit(rows, predictorFn) {
   const f1 = precision + recall > 0 ? (2 * precision * recall) / (precision + recall) : 0;
   const fpr = negTotal > 0 ? fp / negTotal : 0;
   const fnr = posTotal > 0 ? fn / posTotal : 0;
+  const coverageOnLabeled = labeledRows > 0 ? Math.round(((labeledRows - abstainedOnLabeled) / labeledRows) * 1000) / 1000 : 0;
 
   return {
     totalRows: rows.length,
+    labeledRows,
+    uncertainLabelRows,
     tp,
     fp,
     fn,
     tn,
-    abstained,
+    abstained: abstainedOnLabeled,
+    abstainedOnUncertain,
+    coverageOnLabeled,
     precision: Math.round(precision * 1000) / 1000,
     precision95CI: wilson95CI(tp, predPosTotal),
     recall: Math.round(recall * 1000) / 1000,
@@ -251,11 +271,15 @@ export interface MlModelArtifact {
   readonly highThreshold: number;
   readonly holdoutMetrics: {
     readonly totalRows: number;
+    readonly labeledRows: number;
+    readonly uncertainLabelRows: number;
     readonly tp: number;
     readonly fp: number;
     readonly fn: number;
     readonly tn: number;
     readonly abstained: number;
+    readonly abstainedOnUncertain: number;
+    readonly coverageOnLabeled: number;
     readonly precision: number;
     readonly precision95CI: { readonly low: number; readonly high: number };
     readonly recall: number;

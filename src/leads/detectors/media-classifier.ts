@@ -17,6 +17,7 @@ import {
   type MediaResourceClass,
   type MediaQuotaBucket,
   type MediaSignedUrlFamily,
+  type MediaRuleMatch,
   type MediaObservationMetadata,
   type MediaOverflowSummary,
   type RawDomResourceCandidate,
@@ -163,6 +164,9 @@ export interface ClassifiedMediaCandidate {
   hasSensitiveContextClue: boolean;
   dispositionFilename?: string | undefined;
   dispositionMismatch?: boolean | undefined;
+  basenameMismatch?: boolean | undefined;
+  hasSuffixOrHostedClassification?: boolean | undefined;
+  hasMimeClassification?: boolean | undefined;
 }
 
 /** Normalize Media MIME type cleanly (strip parameters after `;`, trim, lowercase). */
@@ -200,11 +204,12 @@ export function classifyMimeType(mime: string): {
 /** Single-pass safe URI component decoding for the final filename segment ONLY (§16.1/16.8). */
 function safeDecodeSingleSegment(segment: string): string {
   if (!segment) return '';
-  // Reject double-encoded dots/slashes for suffix promotion safety; still return single decoded if valid UTF-8
+  // Intentionally decodes once only (never recursive); unresolved double-encoded dots/slashes
+  // fail suffix validation cleanly, and malformed percent encodings fail closed.
   try {
     return decodeURIComponent(segment);
   } catch {
-    return segment;
+    return '';
   }
 }
 
@@ -227,7 +232,8 @@ export function extractSuffixFromFilename(filename: string): {
 } {
   if (!filename || filename.length > 512) return {};
   const trimmed = filename.trim();
-  // Exclude dotfiles ('.pdf') and trailing dots ('file.')
+  // Reject control characters / NUL bytes (e.g. %00 spoofing) as well as dotfiles and trailing dots.
+  if (trimmed.includes('\0') || /[\x00-\x1f]/.test(trimmed)) return {};
   if (trimmed.startsWith('.') || trimmed.endsWith('.')) return {};
   const dotIdx = trimmed.lastIndexOf('.');
   if (dotIdx <= 0 || dotIdx === trimmed.length - 1) return {};
@@ -284,11 +290,13 @@ function inspectQueryClues(searchParams: URLSearchParams): {
   representationFlags: string[];
   listingQueryClue: boolean;
   expiryBucket: 'none' | 'short' | 'medium' | 'long' | 'unknown';
+  nonSecretVariantInput: string;
 } {
   let keyCount = 0;
   let sensitive = false;
   let listingQueryClue = false;
   const repFlags: string[] = [];
+  const queryKeyNames: string[] = [];
 
   let hasAmzSig = false;
   let hasGoogSig = false;
@@ -302,6 +310,7 @@ function inspectQueryClues(searchParams: URLSearchParams): {
     keyCount += 1;
     if (keyCount > 64) break;
     const k = rawK.toLowerCase();
+    queryKeyNames.push(k);
     const v = rawV.trim();
 
     if (k.startsWith('x-amz-')) {
@@ -326,14 +335,21 @@ function inspectQueryClues(searchParams: URLSearchParams): {
 
     if (LISTING_QUERY_KEYS.has(k)) listingQueryClue = true;
 
-    const kv = `${k}=${v.toLowerCase()}`;
+    const vl = v.toLowerCase();
+    const kv = `${k}=${vl}`;
     if (MEDIA_REPRESENTATION_FLAGS.has(kv)) {
       repFlags.push(kv);
-    } else if (k === 'format' && (v.toLowerCase() === 'pdf' || v.toLowerCase() === 'docx' || v.toLowerCase() === 'zip')) {
-      repFlags.push(`format=${v.toLowerCase()}`);
-    } else if ((k === 'w' || k === 'h' || k === 'width' || k === 'height') && /^\d+$/.test(v)) {
+    } else if (
+      k === 'format' &&
+      (vl === 'pdf' || vl === 'docx' || vl === 'zip' || vl === 'mp4' || vl === 'm3u8' || vl === 'mpd' || vl === 'xlsx' || vl === 'csv')
+    ) {
+      repFlags.push(`format=${vl}`);
+    } else if ((k === 'w' || k === 'h' || k === 'width' || k === 'height') && /^\d{1,5}$/.test(v)) {
       const dim = Number.parseInt(v, 10);
       if (dim >= 1200) repFlags.push(`${k}>=1200`);
+    } else if ((k === 'q' || k === 'quality') && /^\d{1,3}$/.test(v)) {
+      const q = Number.parseInt(v, 10);
+      if (q >= 85 && q <= 100) repFlags.push('quality>=85');
     }
   }
 
@@ -359,13 +375,17 @@ function inspectQueryClues(searchParams: URLSearchParams): {
     }
   }
 
+  const dedupFlags = [...new Set(repFlags)].slice(0, 8);
+  const nonSecretVariantInput = `${[...new Set(queryKeyNames)].sort().join(',')}|${signedUrlFamily}|${expiryBucket}|${dedupFlags.join(',')}`;
+
   return {
     hadQuery: keyCount > 0,
     sensitiveQueryKeyPresent: sensitive,
     signedUrlFamily,
-    representationFlags: [...new Set(repFlags)].slice(0, 8),
+    representationFlags: dedupFlags,
     listingQueryClue,
     expiryBucket,
+    nonSecretVariantInput,
   };
 }
 
@@ -413,7 +433,6 @@ export function sanitizeMediaCandidate(rawUrl: string): SanitizedMediaUrlResult 
   parsed.hash = '';
 
   const queryClues = inspectQueryClues(parsed.searchParams);
-  const rawSearch = parsed.search;
   parsed.search = '';
 
   const sanitizedPath = sanitizeUrlPath(parsed.pathname);
@@ -430,7 +449,7 @@ export function sanitizeMediaCandidate(rawUrl: string): SanitizedMediaUrlResult 
     sanitizedPath,
     sanitizedUrl,
     identity: '', // filled once resourceClass is determined
-    variantHash: sha256Hex(`${parsed.origin}${parsed.pathname}${rawSearch}`).slice(0, 16),
+    variantHash: sha256Hex(`${parsed.origin}${parsed.pathname}|${queryClues.nonSecretVariantInput}`).slice(0, 16),
     decodedBasename,
     hadQuery: queryClues.hadQuery,
     sensitiveQueryKeyPresent: queryClues.sensitiveQueryKeyPresent,
@@ -548,6 +567,13 @@ export function classifyMediaCandidate(
     sanitized.representationFlags.length > 0 ||
     sanitized.signedUrlFamily !== 'none';
 
+  const basenameMismatch = Boolean(
+    cdFilename !== undefined &&
+    cdFilename.length > 0 &&
+    sanitized.decodedBasename.length > 0 &&
+    cdFilename.toLowerCase() !== sanitized.decodedBasename.toLowerCase(),
+  );
+
   return {
     sanitized,
     resourceClass,
@@ -562,6 +588,9 @@ export function classifyMediaCandidate(
     hasSensitiveContextClue,
     dispositionFilename: cdFilename,
     dispositionMismatch,
+    basenameMismatch,
+    hasSuffixOrHostedClassification: effectiveSuffix.resourceClass !== undefined || sanitized.hostedService,
+    hasMimeClassification: mimeResult.resourceClass !== undefined && mimeResult.isGenericBinary !== true,
   };
 }
 
@@ -646,6 +675,125 @@ export function enforceMediaDocumentQuotas(
   };
 }
 
+export interface MediaRuleEvaluation {
+  primaryRuleId: string;
+  potential: Lead['potential'];
+  matchedRules: MediaRuleMatch[];
+}
+
+const RULE_PRIORITY_ORDER: readonly string[] = [
+  'MEDIA-TOKEN-001',
+  'MEDIA-QRY-004',
+  'MEDIA-CONTEXT-001',
+  'MEDIA-CLASS-002',
+  'MEDIA-CLASS-001',
+  'MEDIA-OBS-001',
+];
+
+export function sortMatchedMediaRules(matches: readonly MediaRuleMatch[]): MediaRuleMatch[] {
+  return [...matches].sort((a, b) => {
+    const idxA = RULE_PRIORITY_ORDER.indexOf(a.ruleId);
+    const idxB = RULE_PRIORITY_ORDER.indexOf(b.ruleId);
+    const rankA = idxA === -1 ? RULE_PRIORITY_ORDER.length : idxA;
+    const rankB = idxB === -1 ? RULE_PRIORITY_ORDER.length : idxB;
+    if (rankA !== rankB) return rankA - rankB;
+    return a.ruleId.localeCompare(b.ruleId);
+  });
+}
+
+export function selectPrimaryRuleFromMatches(matches: readonly MediaRuleMatch[]): {
+  primaryRuleId: string;
+  potential: Lead['potential'];
+  matchedRules: MediaRuleMatch[];
+} {
+  const ordered = sortMatchedMediaRules(matches);
+  const primaryRuleId = ordered[0]?.ruleId ?? 'MEDIA-OBS-001';
+  const hasActionableClue = ordered.some(
+    (m) => m.ruleId === 'MEDIA-TOKEN-001' || m.ruleId === 'MEDIA-QRY-004' || m.ruleId === 'MEDIA-CONTEXT-001',
+  );
+  return {
+    primaryRuleId,
+    potential: hasActionableClue ? 'low' : 'info',
+    matchedRules: ordered,
+  };
+}
+
+/**
+ * Evaluates all independent media classification/context/token rules without letting one
+ * signal hide another. Emits deterministic rule metadata for a single deduplicated lead.
+ */
+export function evaluateMediaRules(classified: ClassifiedMediaCandidate): MediaRuleEvaluation {
+  const matchedRules: MediaRuleMatch[] = [];
+
+  if (classified.sanitized.signedUrlFamily !== 'none') {
+    matchedRules.push({
+      ruleId: 'MEDIA-TOKEN-001',
+      category: 'token',
+      detail: `Tokenized/signed query signature (${classified.sanitized.signedUrlFamily}); access not checked`,
+    });
+  }
+
+  if (classified.sanitized.listingQueryClue) {
+    matchedRules.push({
+      ruleId: 'MEDIA-QRY-004',
+      category: 'query',
+      detail: 'Object-listing query parameter clue detected',
+    });
+  }
+
+  const hasNameOrFlagContext =
+    SENSITIVE_NAME_HINT_RE.test(classified.sanitized.decodedBasename) ||
+    SENSITIVE_NAME_HINT_RE.test(classified.sanitized.sanitizedPath) ||
+    (classified.dispositionFilename !== undefined && SENSITIVE_NAME_HINT_RE.test(classified.dispositionFilename)) ||
+    classified.sanitized.representationFlags.length > 0;
+  if (hasNameOrFlagContext) {
+    matchedRules.push({
+      ruleId: 'MEDIA-CONTEXT-001',
+      category: 'context',
+      detail: classified.sanitized.representationFlags.length > 0
+        ? `Sensitive name/path hint or representation flag (${classified.sanitized.representationFlags.join(', ')})`
+        : 'Sensitive filename or path naming hint observed',
+    });
+  }
+
+  if (classified.classificationConflict) {
+    matchedRules.push({
+      ruleId: 'MEDIA-OBS-001',
+      category: 'conflict',
+      detail: `Suffix/MIME disagreement (${classified.suffixClass ?? 'unknown'} vs ${classified.normalizedMime ?? 'unknown'}); retained as unknown`,
+    });
+  } else {
+    if (classified.hasMimeClassification === true) {
+      matchedRules.push({
+        ruleId: 'MEDIA-CLASS-002',
+        category: 'class',
+        detail: `Classified via MIME (${classified.normalizedMime ?? 'unknown'})`,
+      });
+    }
+    if (classified.hasSuffixOrHostedClassification === true) {
+      matchedRules.push({
+        ruleId: 'MEDIA-CLASS-001',
+        category: 'class',
+        detail: classified.sanitized.hostedService
+          ? 'Classified via hosted document route'
+          : `Classified via suffix (.${classified.suffixClass ?? 'unknown'})`,
+      });
+    }
+  }
+
+  if (matchedRules.length === 0) {
+    matchedRules.push({
+      ruleId: 'MEDIA-OBS-001',
+      category: 'observation',
+      detail: classified.sanitized.isOpaqueBlob
+        ? 'Opaque blob reference observed (transfer/source unverified)'
+        : 'Passive media/resource observation fallback',
+    });
+  }
+
+  return selectPrimaryRuleFromMatches(matchedRules);
+}
+
 /** Pure builder helper mapping ClassifiedMediaCandidate into ResourceObservationV1 summary. */
 export function buildObservationSummary(
   classified: ClassifiedMediaCandidate,
@@ -656,13 +804,17 @@ export function buildObservationSummary(
   now: number,
   responseHint?: MediaResponseMetadataHint,
 ): MediaObservationMetadata {
+  const declaredReferenceObserved = raw.observationKind === 'declared-reference';
+  const resourceTimingEntryObserved = raw.observationKind === 'resource-timing-entry';
+  const responseMetadataObserved = responseHint !== undefined || raw.observationKind === 'response-metadata';
+
   const evidenceStates: MediaObservationMetadata['evidenceStates'] = ['observed-in-page'];
-  if (raw.observationKind === 'declared-reference') evidenceStates.push('declared-reference');
-  if (raw.observationKind === 'resource-timing-entry') evidenceStates.push('browser-resource-entry');
-  if (responseHint !== undefined || raw.observationKind === 'response-metadata') {
-    evidenceStates.push('response-metadata-observed');
-  }
+  if (declaredReferenceObserved) evidenceStates.push('declared-reference');
+  if (resourceTimingEntryObserved) evidenceStates.push('browser-resource-entry');
+  if (responseMetadataObserved) evidenceStates.push('response-metadata-observed');
   evidenceStates.push('access-not-checked');
+
+  const ruleEval = evaluateMediaRules(classified);
 
   return {
     mediaSpecVersion: MEDIA_SPEC_VERSION,
@@ -694,6 +846,11 @@ export function buildObservationSummary(
     ...(responseHint?.contentLengthBucket ? { sizeBucket: responseHint.contentLengthBucket } : {}),
     ...(responseHint?.etagValidatorShape ? { etagShape: responseHint.etagValidatorShape } : {}),
     ...(classified.dispositionMismatch === true ? { dispositionMismatch: true } : {}),
+    ...(classified.basenameMismatch === true ? { basenameMismatch: true } : {}),
+    declaredReferenceObserved,
+    resourceTimingEntryObserved,
+    responseMetadataObserved,
+    matchedRules: ruleEval.matchedRules,
     evidenceStates,
     scopeStatus,
     documentGeneration,

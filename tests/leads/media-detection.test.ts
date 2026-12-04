@@ -5,9 +5,14 @@ import {
   classifyMediaCandidate,
   sanitizeMediaCandidate,
   enforceMediaDocumentQuotas,
+  buildObservationSummary,
+  evaluateMediaRules,
 } from '../../src/leads/detectors/media-classifier';
 import {
   parseContentDispositionFilename,
+  parseSizeBucketFromHeaders,
+  parseLinkEntries,
+  parseObservedRenditionClues,
   extractMediaResponseHint,
   correlateMediaObservations,
 } from '../../src/leads/detectors/media-correlation';
@@ -15,6 +20,7 @@ import {
   MEDIA_SPEC_VERSION,
   MEDIA_LIMITS,
   MEDIA_DISMISSAL_TTL_MS,
+  MEDIA_ALLOWED_JSONLD_KEYS,
   type DomResourceCollectionPayload,
   type RawDomResourceCandidate,
 } from '../../src/leads/media-contracts';
@@ -23,7 +29,7 @@ import { LeadStore } from '../../src/leads/store/lead-store';
 import { formatLeadsReportJson, formatLeadsReportMarkdown, formatLeadsReportSarif } from '../../src/leads/export/export';
 import { verifyLeadPassive } from '../../src/leads/verify';
 import { computeScore } from '../../src/rules/scoring';
-import { collectDomLeads, parseSrcsetAttribute, collectMediaObservations } from '../../src/content/dom-collector';
+import { collectDomLeads, parseSrcsetAttribute, collectMediaObservations, MEDIA_ALLOWED_JSONLD_KEYS_S2 } from '../../src/content/dom-collector';
 import { handleDomLeadsCollected, processMediaObservations, clearAllMediaResponseHints } from '../../src/background/leads-handler';
 import { CapturePolicy } from '../../src/background/capture-policy';
 import { setTabGeneration, clearTabGenerations } from '../../src/background/generations';
@@ -543,5 +549,568 @@ describe('P0/P1 Media & Document Detection Contracts, Security, and Classificati
     processMediaObservations(77, 'https://app.example', payload, { ...DEFAULT_SETTINGS, mediaDetectionEnabled: false });
     expect(globalMediaStore.getTabInventory(77, 'https://app.example', false).mediaLeads).toHaveLength(0);
     expect(sanitizeMediaCandidate('javascript:alert(1)')).toBeNull();
+  });
+
+  it('prevents cross-origin ETag joins, keeps same-origin validator matches weak, and scopes renditions by collection directory', () => {
+    const buildLeadWithUrl = (id: string, rawUrl: string, extras: Partial<Lead> = {}): Lead => {
+      const cls = classifyMediaCandidate(makeCandidate({ rawUrl }));
+      if (!cls) throw new Error(`Failed to classify ${rawUrl}`);
+      return {
+        id,
+        ruleId: 'MEDIA-OBS-001',
+        family: 'F8',
+        subtype: 'media-resource',
+        resourceClass: cls.resourceClass,
+        tier: 'whisper',
+        potential: 'info',
+        confidence: 0.7,
+        title: cls.sanitized.sanitizedUrl,
+        needs: [],
+        doesNotProve: [],
+        evidence: { preview: maskSecret(cls.sanitized.sanitizedUrl), location: maskLocation(cls.sanitized.sanitizedUrl) },
+        tags: [],
+        scopeStatus: 'in-scope',
+        timestamp: 1000,
+        origin: cls.sanitized.origin,
+        url: cls.sanitized.sanitizedUrl,
+        sourceSensor: 'S2',
+        ...extras,
+        mediaObservation: {
+          mediaSpecVersion: MEDIA_SPEC_VERSION,
+          resourceClass: cls.resourceClass,
+          subtype: 'media-resource',
+          observedVia: 'dom-attribute',
+          observationKind: 'declared-reference',
+          sanitizedUrl: cls.sanitized.sanitizedUrl,
+          identity: cls.sanitized.identity,
+          evidenceStage: 'classified',
+          hadQuery: false,
+          sensitiveQueryKeyPresent: false,
+          queryRedacted: false,
+          signedUrlFamily: 'none',
+          evidenceStates: ['observed-in-page', 'access-not-checked'],
+          scopeStatus: 'in-scope',
+          documentGeneration: 1,
+          routeGeneration: 1,
+          observedAt: 1000,
+        },
+      };
+    };
+
+    // Equal ETag across different origins MUST NOT correlate
+    const aSameOrigin1 = buildLeadWithUrl('e1', 'https://cdn.example/a.pdf');
+    const aSameOrigin2 = buildLeadWithUrl('e2', 'https://cdn.example/b.pdf');
+    const bCrossOrigin = buildLeadWithUrl('e3', 'https://other.example/c.pdf');
+
+    // Differing directories with same stem MUST NOT correlate by rendition stem
+    const userAvatarThumb = buildLeadWithUrl('r1', 'https://media.example/users/1/avatar-thumb.png');
+    const productAvatarFull = buildLeadWithUrl('r2', 'https://media.example/products/9/avatar-full.png');
+    const loneThumb = buildLeadWithUrl('r3', 'https://media.example/gallery/cover-thumb.jpg');
+
+    correlateMediaObservations([
+      ...(aSameOrigin1.mediaObservation ? [{ lead: aSameOrigin1, obs: aSameOrigin1.mediaObservation, etagDigest: 'deadbeef12345678' }] : []),
+      ...(aSameOrigin2.mediaObservation ? [{ lead: aSameOrigin2, obs: aSameOrigin2.mediaObservation, etagDigest: 'deadbeef12345678' }] : []),
+      ...(bCrossOrigin.mediaObservation ? [{ lead: bCrossOrigin, obs: bCrossOrigin.mediaObservation, etagDigest: 'deadbeef12345678' }] : []),
+      ...(userAvatarThumb.mediaObservation ? [{ lead: userAvatarThumb, obs: userAvatarThumb.mediaObservation }] : []),
+      ...(productAvatarFull.mediaObservation ? [{ lead: productAvatarFull, obs: productAvatarFull.mediaObservation }] : []),
+      ...(loneThumb.mediaObservation ? [{ lead: loneThumb, obs: loneThumb.mediaObservation }] : []),
+    ]);
+
+    expect(aSameOrigin1.mediaObservation?.relationStrength).toBe('weak');
+    expect(aSameOrigin1.evidence.context).toContain('Same-origin validator match');
+    expect(aSameOrigin1.tier).toBe('whisper'); // Correlation never inflates tier
+    expect(bCrossOrigin.mediaObservation?.relationType).toBeUndefined();
+    expect(bCrossOrigin.tags).not.toContain('shared-etag-shape');
+
+    expect(userAvatarThumb.mediaObservation?.relationType).toBeUndefined();
+    expect(productAvatarFull.mediaObservation?.relationType).toBeUndefined();
+    expect(loneThumb.tags).toContain('original-not-observed');
+    expect(loneThumb.needs.some((n) => n.includes('original not observed'))).toBe(true);
+
+    // Pure rendition clue extraction over observed URLs only
+    expect(parseObservedRenditionClues('https://media.example/assets/hero_1080p.mp4')?.tokenClass).toBe('rendition-tier');
+    expect(parseObservedRenditionClues('https://media.example/assets/hero-large.jpg')?.tokenClass).toBe('size-variant');
+  });
+
+  it('enforces encoding/obfuscation matrix, query flags, Content-Range/Link validation, and JSON-LD allowlist alignment', () => {
+    const encodingCases: Array<[string, string]> = [
+      ['https://app.example/docs/q4%2Epdf', 'pdf'],
+      ['https://app.example/docs/q4%252Epdf', 'unknown'],
+      ['https://app.example/docs/report%00.pdf', 'unknown'],
+      ['https://app.example/docs/report.pd\u217C', 'unknown'],
+      ['https://app.example/docs/bad%E0%A4%A.pdf', 'unknown'],
+      ['https://app.example/foo.pdf/thumbnail', 'unknown'],
+    ];
+    for (const [rawUrl, expectedClass] of encodingCases) {
+      expect(classifyMediaCandidate(makeCandidate({ rawUrl }))?.resourceClass).toBe(expectedClass);
+    }
+
+    // Expanded representation/resizer flags retain derived booleans/buckets ONLY without storing variantHash or token canaries
+    const tokenCanary = 'CANARY_SIGNING_SECRET_XYZ';
+    const res = classifyMediaCandidate(
+      makeCandidate({ rawUrl: `https://app.example/exports/deck.mp4?size=original&q=95&format=mp4&token=${tokenCanary}` }),
+    );
+    expect(res?.resourceClass).toBe('video');
+    expect(res?.sanitized.representationFlags).toEqual(expect.arrayContaining(['size=original', 'quality>=85', 'format=mp4']));
+    expect(JSON.stringify(res?.sanitized.sanitizedUrl)).not.toContain(tokenCanary);
+
+    // Validated Content-Range and rel-aware Link parsing
+    expect(parseSizeBucketFromHeaders({ 'content-range': 'bytes 0-1023/2097152' })).toBe('large');
+    expect(parseSizeBucketFromHeaders({ 'content-range': 'bytes 500-100/2000' })).toBe('unknown'); // start > end
+    expect(parseSizeBucketFromHeaders({ 'content-range': 'invalid/999999' })).toBe('unknown');
+    expect(parseLinkEntries('<https://cdn.example/a.m3u8>; rel="preload"; as=fetch, <https://cdn.example/nav>; rel=next')).toEqual([
+      { target: 'https://cdn.example/a.m3u8', rel: ['preload'] },
+      { target: 'https://cdn.example/nav', rel: ['next'] },
+    ]);
+
+    // Unsupported rels (e.g. rel=next) filtered out of extractMediaResponseHint().linkTargets
+    expect(extractMediaResponseHint('https://cdn.example/page', 200, {
+      link: '<https://cdn.example/a.m3u8>; rel="preload"; as=fetch, <https://cdn.example/nav>; rel=next',
+    }).linkTargets).toEqual(['https://cdn.example/a.m3u8']);
+
+    // Two unrelated contentUrl items in same JSON-LD group stay weak/same-page-context (never promoted to strong explicit-reference)
+    const jl1 = classifyMediaCandidate(makeCandidate({ rawUrl: 'https://cdn.example/media/one.mp4', observedVia: 'json-ld', groupId: 'g-cooccur', relationHint: 'original' }));
+    const jl2 = classifyMediaCandidate(makeCandidate({ rawUrl: 'https://cdn.example/media/two.mp4', observedVia: 'json-ld', groupId: 'g-cooccur', relationHint: 'original' }));
+    if (jl1 && jl2) {
+      const mkLead = (id: string, cls: typeof jl1): Lead => ({
+        id, ruleId: 'MEDIA-OBS-001', family: 'F8', subtype: 'media-resource', resourceClass: cls.resourceClass,
+        tier: 'observed', potential: 'info', confidence: 0.8, title: cls.sanitized.sanitizedUrl,
+        needs: [], doesNotProve: [], evidence: { preview: maskSecret(cls.sanitized.sanitizedUrl), location: maskLocation(cls.sanitized.sanitizedUrl) },
+        tags: [], scopeStatus: 'in-scope', timestamp: 1, origin: cls.sanitized.origin, url: cls.sanitized.sanitizedUrl, sourceSensor: 'S2',
+        mediaObservation: {
+          mediaSpecVersion: MEDIA_SPEC_VERSION, resourceClass: cls.resourceClass, subtype: 'media-resource',
+          observedVia: 'json-ld', observationKind: 'declared-reference', sanitizedUrl: cls.sanitized.sanitizedUrl,
+          identity: cls.sanitized.identity, evidenceStage: 'classified', hadQuery: false, sensitiveQueryKeyPresent: false,
+          queryRedacted: false, signedUrlFamily: 'none', evidenceStates: ['observed-in-page', 'access-not-checked'],
+          scopeStatus: 'in-scope', documentGeneration: 1, routeGeneration: 1, observedAt: 1,
+        },
+      });
+      const lead1 = mkLead('j1', jl1);
+      const lead2 = mkLead('j2', jl2);
+      if (lead1.mediaObservation && lead2.mediaObservation) {
+        correlateMediaObservations([
+          { lead: lead1, obs: lead1.mediaObservation, groupId: 'g-cooccur', relationHint: 'original' },
+          { lead: lead2, obs: lead2.mediaObservation, groupId: 'g-cooccur', relationHint: 'original' },
+        ]);
+        expect(lead2.mediaObservation.relationType).toBe('same-page-context');
+        expect(lead2.mediaObservation.relationStrength).toBe('weak');
+      }
+    }
+
+    // JSON-LD contract parity between media-contracts.ts and dom-collector.ts
+    expect(Array.from(MEDIA_ALLOWED_JSONLD_KEYS).sort()).toEqual(Array.from(MEDIA_ALLOWED_JSONLD_KEYS_S2).sort());
+  });
+
+  it('keeps resource timing separate from fetched proofs and omits variantHash/policy canaries from persistence and exports', () => {
+    const policyCanary = 'CANARY_CF_POLICY_B64_SECRET';
+    const timingCandidate = makeCandidate({
+      rawUrl: `https://cdn.example/streams/master.m3u8?Policy=${policyCanary}&Key-Pair-Id=KCANARY&Signature=SIGCANARY`,
+      observedVia: 'resource-timing',
+      observationKind: 'resource-timing-entry',
+      sourceName: 'performance.resource',
+      initiatorType: 'fetch',
+    });
+
+    const payload: DomResourceCollectionPayload = {
+      mediaSpecVersion: MEDIA_SPEC_VERSION,
+      documentGeneration: 1,
+      routeGeneration: 1,
+      rawCandidateCount: 1,
+      droppedAtCollector: 0,
+      candidates: [timingCandidate],
+    };
+
+    clearAllMediaResponseHints();
+    processMediaObservations(91, 'https://cdn.example', payload, { ...DEFAULT_SETTINGS, mediaDetectionEnabled: true, leadsEnabled: true });
+    const inv = globalMediaStore.getTabInventory(91, 'https://cdn.example', true);
+    expect(inv.mediaLeads).toHaveLength(1);
+    const lead = inv.mediaLeads[0];
+    expect(lead?.mediaObservation?.observationKind).toBe('resource-timing-entry');
+    expect(lead?.mediaObservation?.resourceTimingEntryObserved).toBe(true);
+    expect(lead?.mediaObservation?.evidenceStates).toContain('browser-resource-entry');
+    expect(lead?.mediaObservation?.evidenceStates).toContain('access-not-checked');
+    expect((lead?.mediaObservation as unknown as Record<string, unknown>)?.fetched).toBeUndefined();
+    expect((lead?.mediaObservation as unknown as Record<string, unknown>)?.variantHash).toBeUndefined();
+
+    const sarifStr = formatLeadsReportSarif(inv.mediaLeads);
+    const serializedAll = JSON.stringify(inv) + formatLeadsReportJson(inv.mediaLeads) + formatLeadsReportMarkdown(inv.mediaLeads) + sarifStr;
+    expect(serializedAll).not.toContain(policyCanary);
+    expect(serializedAll).not.toContain('SIGCANARY');
+    expect(serializedAll).not.toContain('variantHash');
+
+    const sarif = JSON.parse(sarifStr) as {
+      runs: Array<{ results: Array<{ locations: Array<{ physicalLocation: { artifactLocation: { uri: string } } }>; properties: { matchedRules?: unknown[] } }> }>;
+    };
+    const uri = sarif.runs[0]?.results[0]?.locations[0]?.physicalLocation.artifactLocation.uri ?? '';
+    expect(uri).not.toContain(policyCanary);
+    expect(uri).not.toContain('Policy=');
+  });
+
+  it('retains all matchedRules on one deduplicated lead (signed payroll.pdf vs signed image vs conflict), merges declaration+timing, and survives 1900-image flood', () => {
+    const awsSigCanary = 'CANARY_PAYROLL_SIG_11223344';
+    const pathSecretCanary = 'a1b2c3d4e5f678901234567890abcdef';
+    const batch: RawDomResourceCandidate[] = [
+      // Signed payroll PDF: MUST emit ONE lead retaining MEDIA-TOKEN-001, MEDIA-CONTEXT-001, MEDIA-CLASS-001
+      makeCandidate({
+        rawUrl: `https://corp.example/hr/${pathSecretCanary}/payroll.pdf?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=${awsSigCanary}`,
+        observedVia: 'dom-attribute',
+        observationKind: 'declared-reference',
+        sourceName: 'a.href',
+      }),
+      // Matching resource-timing entry for the SAME signed payroll.pdf
+      makeCandidate({
+        rawUrl: `https://corp.example/hr/${pathSecretCanary}/payroll.pdf?X-Amz-Signature=CANARY_SECOND_VARIANT_99`,
+        observedVia: 'resource-timing',
+        observationKind: 'resource-timing-entry',
+        sourceName: 'performance.resource',
+        initiatorType: 'link',
+      }),
+      // Ordinary signed image: MUST retain MEDIA-TOKEN-001 and MEDIA-CLASS-001 without spurious MEDIA-CONTEXT-001
+      makeCandidate({
+        rawUrl: 'https://cdn.example/img/avatar.png?X-Amz-Signature=IMG_SIG_CANARY',
+        observedVia: 'dom-attribute',
+        observationKind: 'declared-reference',
+        sourceName: 'img.src',
+      }),
+      // Ordinary unsigned payroll.pdf: stays low (never inflated to medium without corroboration)
+      makeCandidate({
+        rawUrl: 'https://corp.example/templates/sample-payroll.pdf',
+        observedVia: 'dom-attribute',
+        observationKind: 'declared-reference',
+        sourceName: 'a.href',
+      }),
+      // MIME/suffix conflict: stays unknown with conflict rule match
+      makeCandidate({
+        rawUrl: 'https://corp.example/assets/cover.jpg',
+        declaredMime: 'application/pdf',
+        observedVia: 'dom-attribute',
+        observationKind: 'declared-reference',
+        sourceName: 'a.href',
+      }),
+    ];
+
+    // High-volume 1,900-image flood to confirm quota bounds preserve all high-signal documents
+    for (let i = 0; i < 1900; i += 1) {
+      batch.push(makeCandidate({
+        rawUrl: `https://corp.example/gallery/pic-${i}.jpg`,
+        observedVia: 'dom-attribute',
+        observationKind: 'declared-reference',
+        sourceName: 'img.src',
+      }));
+    }
+
+    const payload: DomResourceCollectionPayload = {
+      mediaSpecVersion: MEDIA_SPEC_VERSION,
+      documentGeneration: 1,
+      routeGeneration: 1,
+      rawCandidateCount: batch.length,
+      droppedAtCollector: 0,
+      candidates: batch,
+    };
+
+    clearAllMediaResponseHints();
+    processMediaObservations(95, 'https://corp.example', payload, { ...DEFAULT_SETTINGS, mediaDetectionEnabled: true, leadsEnabled: true });
+    const inv = globalMediaStore.getTabInventory(95, 'https://corp.example', true);
+
+    expect(inv.mediaCoverage.countsByClass.images).toBe(MEDIA_LIMITS.quotas.images);
+    expect(inv.mediaCoverage.overflow.incomplete).toBe(true);
+
+    const signedPayrollLeads = inv.mediaLeads.filter((l) => l.url.includes('/payroll.pdf'));
+    expect(signedPayrollLeads).toHaveLength(1);
+    const sp = signedPayrollLeads[0];
+    expect(sp?.ruleId).toBe('MEDIA-TOKEN-001');
+    expect(sp?.potential).toBe('low');
+    const spRules = (sp?.mediaObservation?.matchedRules ?? []).map((m) => m.ruleId);
+    expect(spRules).toEqual(expect.arrayContaining(['MEDIA-TOKEN-001', 'MEDIA-CONTEXT-001', 'MEDIA-CLASS-001']));
+    expect(sp?.mediaObservation?.declaredReferenceObserved).toBe(true);
+    expect(sp?.mediaObservation?.resourceTimingEntryObserved).toBe(true);
+    expect(sp?.mediaObservation?.initiatorType).toBe('link');
+    expect(sp?.mediaObservation?.evidenceStates).toContain('access-not-checked');
+
+    const signedImg = inv.mediaLeads.find((l) => l.url.includes('/avatar.png'));
+    const signedImgRules = (signedImg?.mediaObservation?.matchedRules ?? []).map((m) => m.ruleId);
+    expect(signedImgRules).toEqual(expect.arrayContaining(['MEDIA-TOKEN-001', 'MEDIA-CLASS-001']));
+    expect(signedImgRules).not.toContain('MEDIA-CONTEXT-001');
+
+    const templatePdf = inv.mediaLeads.find((l) => l.url.includes('sample-payroll.pdf'));
+    expect(templatePdf?.potential).toBe('low');
+    expect(templatePdf?.mediaObservation?.resourceTimingEntryObserved).toBe(false);
+    expect((templatePdf?.mediaObservation?.matchedRules ?? []).map((m) => m.ruleId)).toEqual(
+      expect.arrayContaining(['MEDIA-CONTEXT-001', 'MEDIA-CLASS-001']),
+    );
+
+    const conflictLead = inv.mediaLeads.find((l) => l.url.includes('cover.jpg'));
+    expect(conflictLead?.mediaObservation?.classificationConflict).toBe(true);
+    expect(conflictLead?.resourceClass).toBe('unknown');
+    expect(conflictLead?.mediaObservation?.matchedRules?.[0]?.category).toBe('conflict');
+
+    // Canaries must never leak through SARIF, JSON, or Markdown export (including properties & artifactLocation.uri)
+    const exportedAll =
+      formatLeadsReportJson(inv.mediaLeads) +
+      formatLeadsReportMarkdown(inv.mediaLeads) +
+      formatLeadsReportSarif(inv.mediaLeads);
+    expect(exportedAll).not.toContain(awsSigCanary);
+    expect(exportedAll).not.toContain(pathSecretCanary);
+    expect(exportedAll).not.toContain('IMG_SIG_CANARY');
+    expect(exportedAll).not.toContain('CANARY_SECOND_VARIANT_99');
+
+    expect(computeScore([])).toMatchObject({ grade: 'A', score: 100 });
+  });
+
+  it('enforces cumulative SPA admission caps, isolates/clears incognito dismissals, merges duplicates deterministically, and blocks cross-format rendition links', async () => {
+    // 1. Cumulative SPA admission caps across route transitions under one documentGeneration
+    const store = new MediaInventoryStore();
+    for (let routeGen = 1; routeGen <= 3; routeGen += 1) {
+      const routeBatch: Array<{ lead: Lead; variantHash: string }> = [];
+      for (let i = 0; i < 1000; i += 1) {
+        const rawUrl = `https://spa.example/gallery/r${routeGen}-pic-${i}.jpg`;
+        const c = classifyMediaCandidate(makeCandidate({ rawUrl, sourceName: 'img.src' }));
+        if (!c) continue;
+        const obs = buildObservationSummary(c, makeCandidate({ rawUrl, sourceName: 'img.src' }), 'in-scope', 1, routeGen, 1000);
+        routeBatch.push({
+          variantHash: c.sanitized.variantHash,
+          lead: {
+            id: `img-${routeGen}-${i}`,
+            ruleId: 'MEDIA-CLASS-001',
+            family: 'F8',
+            subtype: 'media-resource',
+            resourceClass: c.resourceClass,
+            tier: 'observed',
+            potential: 'info',
+            confidence: 0.8,
+            title: c.sanitized.sanitizedUrl,
+            needs: [],
+            doesNotProve: [],
+            evidence: { preview: maskSecret(c.sanitized.sanitizedUrl), location: maskLocation(c.sanitized.sanitizedUrl) },
+            tags: ['media-resource'],
+            scopeStatus: 'in-scope',
+            timestamp: 1000,
+            origin: 'https://spa.example',
+            url: c.sanitized.sanitizedUrl,
+            sourceSensor: 'S2',
+            mediaObservation: obs,
+          },
+        });
+      }
+      store.ingestDocumentBatch({
+        tabId: 500,
+        origin: 'https://spa.example',
+        documentGeneration: 1,
+        routeGeneration: routeGen,
+        rawCandidateCount: routeBatch.length,
+        collectorDropped: 0,
+        entries: routeBatch,
+      });
+    }
+
+    // Route 4 adds a document (open document quota 0/150) which must survive while images stay cumulatively capped at 75
+    const docCls = classifyMediaCandidate(makeCandidate({ rawUrl: 'https://spa.example/docs/board-pack.pdf', sourceName: 'a.href' }));
+    if (!docCls) throw new Error('Expected doc classification');
+    store.ingestDocumentBatch({
+      tabId: 500,
+      origin: 'https://spa.example',
+      documentGeneration: 1,
+      routeGeneration: 4,
+      rawCandidateCount: 1,
+      collectorDropped: 0,
+      entries: [{
+        variantHash: docCls.sanitized.variantHash,
+        lead: {
+          id: 'doc-r4',
+          ruleId: 'MEDIA-CLASS-001',
+          family: 'F8',
+          subtype: 'media-resource',
+          resourceClass: docCls.resourceClass,
+          tier: 'observed',
+          potential: 'info',
+          confidence: 0.8,
+          title: docCls.sanitized.sanitizedUrl,
+          needs: [],
+          doesNotProve: [],
+          evidence: { preview: maskSecret(docCls.sanitized.sanitizedUrl), location: maskLocation(docCls.sanitized.sanitizedUrl) },
+          tags: ['media-resource'],
+          scopeStatus: 'in-scope',
+          timestamp: 1000,
+          origin: 'https://spa.example',
+          url: docCls.sanitized.sanitizedUrl,
+          sourceSensor: 'S2',
+          mediaObservation: buildObservationSummary(docCls, makeCandidate({ rawUrl: 'https://spa.example/docs/board-pack.pdf' }), 'in-scope', 1, 4, 1000),
+        },
+      }],
+    });
+
+    const spaInv = store.getTabInventory(500, 'https://spa.example', true);
+    expect(spaInv.mediaCoverage.countsByClass.images).toBe(MEDIA_LIMITS.quotas.images); // 75
+    expect(spaInv.mediaCoverage.countsByClass.documents).toBe(1);
+    expect(spaInv.mediaCoverage.overflow.rawObserved).toBe(3001);
+    expect(spaInv.mediaCoverage.overflow.droppedByClass.images).toBe(3000 - MEDIA_LIMITS.quotas.images);
+
+    // 2. Incognito dismissal isolation & purge (never persists or leaks to same-origin regular tab)
+    const prevChrome = (globalThis as { chrome?: unknown }).chrome;
+    const setSpy = vi.fn().mockResolvedValue(undefined);
+    (globalThis as { chrome?: unknown }).chrome = {
+      storage: {
+        local: {
+          get: vi.fn().mockResolvedValue({}),
+          set: setSpy,
+          remove: vi.fn().mockResolvedValue(undefined),
+        },
+      },
+    };
+    try {
+      const privDoc = makeCandidate({ rawUrl: 'https://spa.example/docs/private-memo.pdf', sourceName: 'a.href' });
+      const privCls = classifyMediaCandidate(privDoc);
+      if (!privCls) throw new Error('Expected privCls');
+      store.ingestDocumentBatch({
+        tabId: 501,
+        origin: 'https://spa.example',
+        documentGeneration: 1,
+        routeGeneration: 1,
+        rawCandidateCount: 1,
+        collectorDropped: 0,
+        isIncognito: true,
+        entries: [{
+          variantHash: privCls.sanitized.variantHash,
+          lead: {
+            id: 'priv-1',
+            ruleId: 'MEDIA-CONTEXT-001',
+            family: 'F8',
+            subtype: 'media-resource',
+            resourceClass: privCls.resourceClass,
+            tier: 'observed',
+            potential: 'low',
+            confidence: 0.8,
+            title: privCls.sanitized.sanitizedUrl,
+            needs: [],
+            doesNotProve: [],
+            evidence: { preview: maskSecret(privCls.sanitized.sanitizedUrl), location: maskLocation(privCls.sanitized.sanitizedUrl) },
+            tags: ['media-resource'],
+            scopeStatus: 'in-scope',
+            timestamp: 1000,
+            origin: 'https://spa.example',
+            url: privCls.sanitized.sanitizedUrl,
+            sourceSensor: 'S2',
+            mediaObservation: buildObservationSummary(privCls, privDoc, 'in-scope', 1, 1, 1000),
+          },
+        }],
+      });
+
+      await store.dismissMedia({
+        topOrigin: 'https://spa.example',
+        resourceClass: 'pdf',
+        identity: privCls.sanitized.identity,
+        sanitizedUrl: privCls.sanitized.sanitizedUrl,
+        tabId: 501,
+        isIncognito: true,
+      });
+      // Unknown privacy context (missing bucket without explicit isIncognito: false) must also fail closed without persisting
+      await store.dismissMedia({
+        topOrigin: 'https://spa.example',
+        resourceClass: 'pdf',
+        identity: privCls.sanitized.identity,
+        sanitizedUrl: privCls.sanitized.sanitizedUrl,
+        tabId: 599,
+      });
+      expect(setSpy).not.toHaveBeenCalled();
+
+      expect(store.getTabInventory(501, 'https://spa.example', true).mediaDismissals).toHaveLength(1);
+      expect(store.getTabInventory(500, 'https://spa.example', true).mediaDismissals).toHaveLength(0);
+      store.clearIncognitoDismissals();
+      expect(store.getTabInventory(501, 'https://spa.example', true).mediaDismissals).toHaveLength(0);
+    } finally {
+      (globalThis as { chrome?: unknown }).chrome = prevChrome;
+    }
+
+    // 3. Deterministic duplicate-lead summaries across variant arrival orders
+    const rawUnsigned = 'https://perm.example/hr/payroll.pdf';
+    const rawSigned = 'https://perm.example/hr/payroll.pdf?X-Amz-Signature=PERM_CANARY_1';
+    const makeEnvLead = (rawUrl: string, kind: 'declared-reference' | 'resource-timing-entry'): { lead: Lead; variantHash: string } => {
+      const cand = makeCandidate({
+        rawUrl,
+        observedVia: kind === 'resource-timing-entry' ? 'resource-timing' : 'dom-attribute',
+        observationKind: kind,
+        initiatorType: kind === 'resource-timing-entry' ? 'fetch' : undefined,
+      });
+      const cls = classifyMediaCandidate(cand);
+      if (!cls) throw new Error(`Bad URL ${rawUrl}`);
+      const obs = buildObservationSummary(cls, cand, 'in-scope', 1, 1, 1000);
+      const ev = evaluateMediaRules(cls);
+      return {
+        variantHash: cls.sanitized.variantHash,
+        lead: {
+          id: `ld-${kind}`,
+          ruleId: ev.primaryRuleId,
+          family: 'F8',
+          subtype: 'media-resource',
+          resourceClass: cls.resourceClass,
+          tier: 'observed',
+          potential: ev.potential,
+          confidence: 0.8,
+          title: 'PDF Resource Reference Observed: payroll.pdf',
+          needs: [],
+          doesNotProve: [],
+          evidence: { preview: maskSecret(cls.sanitized.sanitizedUrl), location: maskLocation(cls.sanitized.sanitizedUrl) },
+          tags: ['media-resource', `via:${cand.observedVia}`],
+          scopeStatus: 'in-scope',
+          timestamp: 1000,
+          origin: 'https://perm.example',
+          url: cls.sanitized.sanitizedUrl,
+          sourceSensor: 'S2',
+          mediaObservation: obs,
+        },
+      };
+    };
+
+    const storeAB = new MediaInventoryStore();
+    const storeBA = new MediaInventoryStore();
+    const itemA = makeEnvLead(rawUnsigned, 'resource-timing-entry');
+    const itemB = makeEnvLead(rawSigned, 'declared-reference');
+
+    storeAB.ingestDocumentBatch({ tabId: 1, origin: 'https://perm.example', documentGeneration: 1, routeGeneration: 1, rawCandidateCount: 1, collectorDropped: 0, entries: [itemA] });
+    storeAB.ingestDocumentBatch({ tabId: 1, origin: 'https://perm.example', documentGeneration: 1, routeGeneration: 1, rawCandidateCount: 1, collectorDropped: 0, entries: [itemB] });
+
+    storeBA.ingestDocumentBatch({ tabId: 2, origin: 'https://perm.example', documentGeneration: 1, routeGeneration: 1, rawCandidateCount: 1, collectorDropped: 0, entries: [itemB] });
+    storeBA.ingestDocumentBatch({ tabId: 2, origin: 'https://perm.example', documentGeneration: 1, routeGeneration: 1, rawCandidateCount: 1, collectorDropped: 0, entries: [itemA] });
+
+    const leadAB = storeAB.getTabInventory(1, 'https://perm.example', true).mediaLeads[0];
+    const leadBA = storeBA.getTabInventory(2, 'https://perm.example', true).mediaLeads[0];
+    expect(leadAB?.ruleId).toBe(leadBA?.ruleId);
+    expect(leadAB?.ruleId).toBe('MEDIA-TOKEN-001');
+    expect(leadAB?.potential).toBe(leadBA?.potential);
+    expect(leadAB?.mediaObservation?.matchedRules).toEqual(leadBA?.mediaObservation?.matchedRules);
+    expect(leadAB?.evidence.sanitizedExcerpt).toBe(leadBA?.evidence.sanitizedExcerpt);
+    expect(leadAB?.mediaObservation?.declaredReferenceObserved).toBe(true);
+    expect(leadAB?.mediaObservation?.resourceTimingEntryObserved).toBe(true);
+
+    // 4. Compatible format & token-role rendition correlation (positive vs cross-format & ambiguous negatives)
+    const mkRendLead = (id: string, rawUrl: string): Lead => {
+      const c = classifyMediaCandidate(makeCandidate({ rawUrl }));
+      if (!c) throw new Error(`Bad rendition URL ${rawUrl}`);
+      return {
+        id, ruleId: 'MEDIA-CLASS-001', family: 'F8', subtype: 'media-resource', resourceClass: c.resourceClass,
+        tier: 'observed', potential: 'info', confidence: 0.8, title: c.sanitized.sanitizedUrl, needs: [], doesNotProve: [],
+        evidence: { preview: maskSecret(c.sanitized.sanitizedUrl), location: maskLocation(c.sanitized.sanitizedUrl) },
+        tags: [], scopeStatus: 'in-scope', timestamp: 1, origin: c.sanitized.origin, url: c.sanitized.sanitizedUrl, sourceSensor: 'S2',
+        mediaObservation: buildObservationSummary(c, makeCandidate({ rawUrl }), 'in-scope', 1, 1, 1),
+      };
+    };
+
+    const posThumb = mkRendLead('pos1', 'https://rend.example/assets/hero-thumb.jpg');
+    const posOrig = mkRendLead('pos2', 'https://rend.example/assets/hero-original.jpg');
+    const crossFmtThumb = mkRendLead('cf1', 'https://rend.example/docs/report-thumb.png');
+    const crossFmtPdf = mkRendLead('cf2', 'https://rend.example/docs/report-original.pdf');
+    const ambigThumb = mkRendLead('amb1', 'https://rend.example/ambig/banner-thumb.jpg');
+    const ambigOrig1 = mkRendLead('amb2', 'https://rend.example/ambig/banner-original.jpg');
+    const ambigOrig2 = mkRendLead('amb3', 'https://rend.example/ambig/banner-master.jpg');
+
+    const corrEntries = [posThumb, posOrig, crossFmtThumb, crossFmtPdf, ambigThumb, ambigOrig1, ambigOrig2]
+      .flatMap((l) => (l.mediaObservation ? [{ lead: l, obs: l.mediaObservation }] : []));
+    correlateMediaObservations(corrEntries);
+
+    expect(posThumb.mediaObservation?.relationType).toBe('weak-rendition-name');
+    expect(posThumb.mediaObservation?.relatedSanitizedUrl).toBe('https://rend.example/assets/hero-original.jpg');
+    expect(crossFmtThumb.mediaObservation?.relationType).toBeUndefined();
+    expect(crossFmtPdf.mediaObservation?.relationType).toBeUndefined();
+    expect(ambigThumb.mediaObservation?.relationType).toBeUndefined();
   });
 });

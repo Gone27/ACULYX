@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { calculateLeadPriority, rankLeads } from '../../src/leads/ranking/ranking';
 import { evaluateChains, CHAINS } from '../../src/leads/chains/chains';
+import { verifyLeadPassive } from '../../src/leads/verify/passive';
 import type { Lead } from '../../src/leads/types';
 import { maskSecret, maskLocation } from '../../src/leads/sieve/mask';
 
@@ -107,29 +108,66 @@ describe('Chains Correlator Engine', () => {
     expect(ids).toContain('CH-007');
   });
 
-  it('upgrades whisper leads to strong when chain conditions are met', () => {
-    // CH-001 needs: ['open-redirect-param', 'oauth-flow'], sameApex: true
-    const lead1 = createMockLead({
-      id: 'lead-1',
-      ruleId: 'PAR-002',
-      tags: ['open-redirect-param'],
-      tier: 'whisper',
-      origin: 'https://auth.example.com',
-    });
-    const lead2 = createMockLead({
-      id: 'lead-2',
-      ruleId: 'AUTH-001',
-      tags: ['oauth-flow'],
-      tier: 'observed',
-      origin: 'https://login.example.com',
-    });
+  it('attaches chain metadata and priority boost without inflating tier, confidence, or verdict across chains', () => {
+    const chainFixtures: Array<{ chainId: string; leadA: Lead; leadB: Lead }> = [
+      {
+        chainId: 'CH-001',
+        leadA: createMockLead({
+          id: 'ch1-a', ruleId: 'PAR-002', tags: ['open-redirect-param'],
+          tier: 'whisper', confidence: 0.65, origin: 'https://auth.example.com',
+        }),
+        leadB: createMockLead({
+          id: 'ch1-b', ruleId: 'AUTH-001', tags: ['oauth-flow'],
+          tier: 'observed', confidence: 0.95, origin: 'https://login.example.com',
+        }),
+      },
+      {
+        chainId: 'CH-002',
+        leadA: createMockLead({
+          id: 'ch2-a', ruleId: 'COR-001', tags: ['cors-reflection'],
+          tier: 'weak', confidence: 0.65, origin: 'https://api.example.com',
+        }),
+        leadB: createMockLead({
+          id: 'ch2-b', ruleId: 'END-001', tags: ['api-endpoint'],
+          tier: 'observed', confidence: 0.9, origin: 'https://api.example.com',
+        }),
+      },
+      {
+        chainId: 'CH-003',
+        leadA: createMockLead({
+          id: 'ch3-a', ruleId: 'CSP-101', tags: ['csp-bypass'],
+          tier: 'strong', confidence: 0.8, origin: 'https://app.example.com',
+        }),
+        leadB: createMockLead({
+          id: 'ch3-b', ruleId: 'PAR-003', tags: ['reflected-input'],
+          tier: 'whisper', confidence: 0.6, origin: 'https://app.example.com',
+        }),
+      },
+    ];
 
-    const result = evaluateChains([lead1, lead2]);
-    expect(result.activeChains.length).toBeGreaterThanOrEqual(1);
+    for (const { chainId, leadA, leadB } of chainFixtures) {
+      const verdictBeforeA = verifyLeadPassive(leadA);
+      const verdictBeforeB = verifyLeadPassive(leadB);
+      const priorityBeforeA = calculateLeadPriority(leadA);
 
-    // lead1 was whisper, now upgraded to strong because it is part of CH-001
-    const updatedLead1 = result.leads.find(l => l.id === 'lead-1');
-    expect(updatedLead1?.tier).toBe('strong');
-    expect(updatedLead1?.chainIds).toContain('CH-001');
+      const result = evaluateChains([leadA, leadB]);
+      expect(result.activeChains.some((c) => c.chain.id === chainId)).toBe(true);
+
+      const afterA = result.leads.find((l) => l.id === leadA.id);
+      const afterB = result.leads.find((l) => l.id === leadB.id);
+      expect(afterA?.chainIds).toContain(chainId);
+      expect(afterB?.chainIds).toContain(chainId);
+
+      // Priority-only invariant: tier, confidence, and verdict MUST remain unchanged
+      expect(afterA?.tier).toBe(leadA.tier);
+      expect(afterA?.confidence).toBe(leadA.confidence);
+      expect(afterB?.tier).toBe(leadB.tier);
+      expect(afterB?.confidence).toBe(leadB.confidence);
+      if (afterA && afterB) {
+        expect(verifyLeadPassive(afterA).status).toBe(verdictBeforeA.status);
+        expect(verifyLeadPassive(afterB).status).toBe(verdictBeforeB.status);
+        expect(calculateLeadPriority(afterA)).toBeGreaterThan(priorityBeforeA);
+      }
+    }
   });
 });

@@ -401,6 +401,24 @@ describe('Detector F8: Third-Party & Recon Feed', () => {
     expect(bucketLead?.scopeStatus).toBe('out-of-scope');
     expect(bucketLead?.origin).not.toBe('https://target.com');
   });
+
+  it('parses AWS path-style, Azure container, and Cloudflare R2 bucket-path topology while rejecting lookalikes', () => {
+    const content = [
+      'https://s3.us-east-1.amazonaws.com/corp-backups/2026/db.zip',
+      'https://contoso.blob.core.windows.net/payroll-exports/q4.pdf',
+      'https://acct123.r2.cloudflarestorage.com/private-media/video.mp4',
+      'https://s3.amazonaws.com.attacker.example/fake-bucket/test.zip',
+    ].join(' ');
+
+    const leads = detectReconLeads(content, 'https://target.com', 'in-scope');
+    const cldLeads = leads.filter((l) => l.ruleId === 'CLD-001');
+
+    expect(cldLeads).toHaveLength(3);
+    expect(cldLeads.some((l) => l.tags.includes('aws') && l.evidence.extractedNames?.includes('corp-backups') === true)).toBe(true);
+    expect(cldLeads.some((l) => l.tags.includes('azure') && l.evidence.extractedNames?.includes('contoso') === true && l.evidence.extractedNames?.includes('payroll-exports') === true)).toBe(true);
+    expect(cldLeads.some((l) => l.tags.includes('cloudflare-r2') && l.evidence.extractedNames?.includes('acct123') === true && l.evidence.extractedNames?.includes('private-media') === true)).toBe(true);
+    expect(cldLeads.some((l) => l.url.includes('attacker.example'))).toBe(false);
+  });
 });
 
 describe('Sensor S3: Main-World Events (Untrusted Tagging & Bounds)', () => {

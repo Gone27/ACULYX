@@ -26,6 +26,23 @@ export const FEATURE_NAMES = [
   'hasRichSanitizedContext',
 ];
 
+export const FEATURE_MONOTONICITY = {
+  isScopeInScope: 1,
+  isScopeOutOfScope: -1,
+  isObservedTier: 1,
+  isWhisperOrWeak: -1,
+  confidenceScore: 1,
+  isHighOrCriticalPotential: 1,
+  isSecretOrAuthOrBodyFamily: 1,
+  hasMediaObservation: 0,
+  mediaIsDocumentOrManifest: 1,
+  mediaIsBareImage: -1,
+  hasSensitiveContextOrTokenClue: 1,
+  hasClassificationOrDispositionConflict: 0,
+  hasCorrelatedRelationOrChain: 0,
+  hasRichSanitizedContext: 0,
+};
+
 function makeRow({
   id,
   split,

@@ -86,6 +86,21 @@ export type MediaEvidenceStage =
   | 'correlated'
   | 'potential-exposure';
 
+export type MediaRuleCategory =
+  | 'token'
+  | 'query'
+  | 'context'
+  | 'class'
+  | 'conflict'
+  | 'header'
+  | 'observation';
+
+export interface MediaRuleMatch {
+  ruleId: string;
+  category: MediaRuleCategory;
+  detail: string;
+}
+
 export const VALID_MEDIA_CLASSES: ReadonlySet<string> = new Set<MediaResourceClass>([
   'image',
   'audio',
@@ -233,10 +248,19 @@ export const MEDIA_SENSITIVE_QUERY_KEYS: ReadonlySet<string> = new Set([
 /** Allowed non-secret representation query flags (§16.11). */
 export const MEDIA_REPRESENTATION_FLAGS: ReadonlySet<string> = new Set([
   'download=1',
+  'download=true',
   'raw=1',
+  'raw=true',
   'dl=1',
+  'dl=true',
   'original=1',
+  'original=true',
   'full=1',
+  'full=true',
+  'size=large',
+  'size=original',
+  'size=full',
+  'size=raw',
 ]);
 
 /** Exact hosted office/doc service hostnames (never substring match `google.com`). */
@@ -321,6 +345,12 @@ export interface MediaObservationMetadata {
   sizeBucket?: 'tiny' | 'small' | 'medium' | 'large' | 'xlarge' | 'unknown' | undefined;
   etagShape?: 'weak' | 'strong' | 'unknown' | undefined;
   dispositionMismatch?: boolean | undefined;
+  basenameMismatch?: boolean | undefined;
+  declaredReferenceObserved?: boolean | undefined;
+  /** True when seen in PerformanceResourceTiming; false means absent from bounded timing buffer, NOT un-fetched. */
+  resourceTimingEntryObserved?: boolean | undefined;
+  responseMetadataObserved?: boolean | undefined;
+  matchedRules?: MediaRuleMatch[] | undefined;
   relationType?: MediaRelationType | undefined;
   relationStrength?: MediaRelationStrength | undefined;
   relatedSanitizedUrl?: string | undefined;

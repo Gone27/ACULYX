@@ -2445,6 +2445,18 @@ document.addEventListener('DOMContentLoaded', () => {
         ? `MIME: ${obs.mimeType}${hasConflict ? ' (CONFLICT)' : ''}`
         : 'MIME: unknown';
       provRow.appendChild(mimeChip);
+      if (obs.declaredReferenceObserved === true && obs.resourceTimingEntryObserved === false && obs.responseMetadataObserved !== true) {
+        const noTimingChip = document.createElement('span');
+        noTimingChip.className = 'media-chip';
+        noTimingChip.textContent = 'no timing entry observed';
+        provRow.appendChild(noTimingChip);
+      }
+      if (Array.isArray(obs.matchedRules) && obs.matchedRules.length > 0) {
+        const rulesChip = document.createElement('span');
+        rulesChip.className = 'media-chip';
+        rulesChip.textContent = `rules: ${obs.matchedRules.map((m) => m.ruleId).join(', ')}`;
+        provRow.appendChild(rulesChip);
+      }
       if (typeof obs.initiatorType === 'string' && obs.initiatorType.length > 0) {
         const initChip = document.createElement('span');
         initChip.className = 'media-chip';

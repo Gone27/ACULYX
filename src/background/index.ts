@@ -1234,6 +1234,7 @@ chrome.tabs.onRemoved.addListener((tabId: number): void => {
 
 async function clearIncognitoSessionRecords(): Promise<void> {
   try {
+    globalMediaStore.clearIncognitoDismissals();
     await TriageStore.clearAll({ isIncognitoOnly: true });
     const all = await chrome.storage.session.get(null);
     const toRemove = Object.entries(all)
@@ -1864,6 +1865,7 @@ chrome.runtime.onMessage.addListener(
       const validatedMessage: DomLeadsCollectedMessage = {
         ...message,
         tabId,
+        isIncognito: _sender.tab.incognito === true || incognitoTabIds.has(tabId),
         url: tabUrl,
         origin: safeOrigin,
       };
@@ -2097,12 +2099,17 @@ chrome.runtime.onMessage.addListener(
             typeof message.sanitizedUrl === 'string' &&
             message.sanitizedUrl.length > 0
           ) {
+            const dismissTabId = message.tabId;
+            const dismissIncognito = dismissTabId !== undefined
+              ? (incognitoTabIds.has(dismissTabId) || tabStates.get(dismissTabId)?.isIncognito === true)
+              : false;
             await globalMediaStore.dismissMedia({
               topOrigin: message.topOrigin,
               resourceClass: message.resourceClass,
               identity: message.identity,
               sanitizedUrl: message.sanitizedUrl,
-              tabId: message.tabId,
+              tabId: dismissTabId,
+              isIncognito: dismissIncognito,
             });
           } else if (
             message.action === 'restore' &&
@@ -2113,7 +2120,7 @@ chrome.runtime.onMessage.addListener(
             typeof message.identity === 'string' &&
             message.identity.length > 0
           ) {
-            await globalMediaStore.restoreMedia(message.topOrigin, message.resourceClass, message.identity);
+            await globalMediaStore.restoreMedia(message.topOrigin, message.resourceClass, message.identity, message.tabId);
           }
           const updated = getLeadsState(message.tabId, message.topOrigin, currentSettings);
           portRegistry.broadcastAll(updated);

@@ -504,6 +504,10 @@ export function formatLeadsReportSarif(leads: Lead[]): string {
                   observationKind: lead.mediaObservation.observationKind,
                   sanitizedUrl: lead.mediaObservation.sanitizedUrl,
                   classificationConflict: lead.mediaObservation.classificationConflict ?? false,
+                  declaredReferenceObserved: lead.mediaObservation.declaredReferenceObserved ?? false,
+                  resourceTimingEntryObserved: lead.mediaObservation.resourceTimingEntryObserved ?? false,
+                  responseMetadataObserved: lead.mediaObservation.responseMetadataObserved ?? false,
+                  matchedRules: lead.mediaObservation.matchedRules ?? [],
                   relationType: lead.mediaObservation.relationType,
                   relationStrength: lead.mediaObservation.relationStrength,
                 }

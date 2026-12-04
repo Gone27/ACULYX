@@ -18,6 +18,7 @@ export { globalLeadStore, globalMediaStore };
 import {
   classifyMediaCandidate,
   buildObservationSummary,
+  evaluateMediaRules,
 } from '../leads/detectors/media-classifier';
 import {
   correlateMediaObservations,
@@ -603,6 +604,7 @@ export async function handleDomLeadsCollected(
       settings,
       msg.documentGeneration ?? data.mediaObservations.documentGeneration ?? 1,
       msg.routeGeneration ?? data.mediaObservations.routeGeneration ?? 1,
+      msg.isIncognito === true,
     );
   }
 
@@ -680,22 +682,9 @@ export function processMediaObservations(
 
     const obs = buildObservationSummary(classified, raw, assetScope, docGen, routeGen, now, hint);
 
-    let ruleId = 'MEDIA-OBS-001';
-    let potential: Lead['potential'] = 'info';
-    if (classified.sanitized.signedUrlFamily !== 'none') {
-      ruleId = 'MEDIA-TOKEN-001';
-      potential = 'low';
-    } else if (classified.sanitized.listingQueryClue) {
-      ruleId = 'MEDIA-QRY-004';
-      potential = 'low';
-    } else if (classified.hasSensitiveContextClue) {
-      ruleId = 'MEDIA-CONTEXT-001';
-      potential = 'low';
-    } else if (classified.classificationSource === 'mime') {
-      ruleId = 'MEDIA-CLASS-002';
-    } else if (classified.classificationSource === 'suffix' || classified.classificationSource === 'hosted-route') {
-      ruleId = 'MEDIA-CLASS-001';
-    }
+    const ruleEval = evaluateMediaRules(classified);
+    const ruleId = ruleEval.primaryRuleId;
+    const potential = ruleEval.potential;
 
     const classLabel = classified.resourceClass.toUpperCase();
     const title = classified.classificationConflict
@@ -712,9 +701,11 @@ export function processMediaObservations(
       ...obs,
       mediaSpecVersion: MEDIA_SPEC_VERSION,
     };
+    const matchedRuleList = ruleEval.matchedRules.map((m) => `${m.ruleId} (${m.category})`).join(', ');
     const mediaExcerpt = [
       `Resource class: ${classified.resourceClass} (${classified.classificationSource})`,
       `Sanitized URL: ${obs.sanitizedUrl}`,
+      `Matched rules: ${matchedRuleList}`,
       `Observed via: ${raw.observedVia} (${raw.sourceName}) | Kind: ${obs.observationKind}`,
       `MIME: ${obs.mimeType ?? 'unknown'}${typeof obs.suffixClass === 'string' && obs.suffixClass.length > 0 ? ` | Suffix: .${obs.suffixClass}` : ''}${obs.classificationConflict === true ? ' (MIME/suffix mismatch)' : ''}`,
       `Query/Token Clues: ${obs.signedUrlFamily}${obs.sensitiveQueryKeyPresent ? ' (query values redacted)' : ''}`,
