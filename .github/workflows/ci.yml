@@ -121,7 +121,7 @@ jobs:
     name: Upload SARIF to Code Scanning
     needs: [validate]
     runs-on: ubuntu-latest
-    if: always() && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
+    if: needs.validate.result == 'success' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
     permissions:
       security-events: write
       actions: read

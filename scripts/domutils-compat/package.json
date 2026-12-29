@@ -1,0 +1,12 @@
+{
+  "name": "@aculyx/domutils-compat",
+  "version": "3.2.2",
+  "description": "Compatibility surface for tools written against domutils 3.2.2, implemented with domutils 4",
+  "private": true,
+  "type": "module",
+  "main": "index.js",
+  "dependencies": {
+    "domhandler": "^5.0.3",
+    "domutils": "^4.1.2"
+  }
+}
