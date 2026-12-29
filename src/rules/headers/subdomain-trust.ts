@@ -251,7 +251,7 @@ export function checkSubdomainTrust(
   // SUB-005: Cookie Tossing / Shadowing Risk (Sensitive cookies lack __Host- prefix)
   const unshieldedSensitiveCookies: string[] = [];
   for (const cookie of cookies) {
-    if (isSensitiveCookie(cookie.name, alwaysSensitive, alwaysIgnore).isSensitive && !cookie.name.startsWith('__Host-')) {
+    if (isSensitiveCookie(cookie.name, alwaysSensitive, alwaysIgnore).isSensitive && !cookie.name.toLowerCase().startsWith('__host-')) {
       unshieldedSensitiveCookies.push(cookie.name);
     }
   }

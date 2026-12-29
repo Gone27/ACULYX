@@ -7,6 +7,7 @@
   <link rel="stylesheet" href="../shared/design-tokens.css">
   <link rel="stylesheet" href="../shared/motion.css">
   <link rel="stylesheet" href="popup.css">
+  <link rel="stylesheet" href="../shared/privacy-notice.css">
 </head>
 <body>
   <!-- Header bar -->
@@ -14,13 +15,18 @@
     <div class="popup-brand">
       <img class="header-wordmark" src="../assets/aculyx-wordmark.png" alt="ACULYX — Header &amp; Cookie Security Checker" width="1024" height="395">
     </div>
-    <a href="" id="settings-link" class="settings-icon" title="Settings" aria-label="Extension Settings">⚙</a>
+    <a href="" id="settings-link" class="settings-icon" title="Open panel settings" aria-label="Open panel settings">⚙</a>
   </header>
+
+  <details id="privacy-notice" hidden>
+    <summary aria-live="polite" aria-atomic="true"></summary>
+    <div></div>
+  </details>
 
   <!-- Segmented Control [ Hygiene | Leads ] -->
   <nav class="popup-nav-segmented" role="tablist" aria-label="Scanner Mode">
-    <button class="nav-segment active" id="tab-btn-hygiene" role="tab" aria-selected="true" aria-controls="hygiene-view">Hygiene</button>
-    <button class="nav-segment" id="tab-btn-leads" role="tab" aria-selected="false" aria-controls="leads-view">Leads</button>
+    <button class="nav-segment active" id="tab-btn-hygiene" type="button" tabindex="0" role="tab" aria-selected="true" aria-controls="hygiene-view">Hygiene</button>
+    <button class="nav-segment" id="tab-btn-leads" type="button" tabindex="-1" role="tab" aria-selected="false" aria-controls="leads-view">Leads</button>
   </nav>
 
   <!-- Special condition notice (localhost, PDF, conflict, etc.) -->
@@ -52,7 +58,7 @@
 
   <!-- Explicit Gating Messages -->
   <div class="state-message state-not-monitored">
-    <p>ACULYX is not monitoring this site.</p>
+    <p>ACULYX is not monitoring this site. Choose whether to grant access or leave it off.</p>
   </div>
   <div class="state-message state-permission-denied">
     <p>Permission was denied. Click "Monitor this site" to try again.</p>
@@ -61,7 +67,7 @@
     <p>Access granted. Reload the page to start capturing headers.</p>
   </div>
   <div class="state-message state-capturing">
-    <p>Capturing security telemetry…</p>
+    <p>Observing browser activity on this site…</p>
   </div>
   <div class="state-message state-paused-conflict">
     <p>⚠ Capture paused — broad and per-site permissions conflict.</p>
@@ -70,7 +76,7 @@
     <p>⚠ All-sites permission missing. Monitoring is paused.</p>
   </div>
   <div class="state-message state-restricted">
-    <p>This page cannot be inspected.</p>
+    <p>This page cannot be inspected. Open a regular web page to check its coverage.</p>
   </div>
   <div class="state-message" id="state-message" role="status" aria-live="polite">
     <svg class="shuriken-loader" id="popup-scan-shuriken" viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" hidden>
@@ -83,12 +89,12 @@
   <!-- Monitor this site button -->
   <div class="monitor-section" id="monitor-section" hidden>
     <button class="btn-primary" id="monitor-btn" aria-label="Monitor this site" title="Request browser access for this scheme and host across all ports">Monitor this site</button>
-    <p class="monitor-hint">Grants read-only header and cookie capture for this scheme and host (all ports).</p>
+    <p class="monitor-hint">Allows observation on this scheme and host across all ports. Revoke access in your browser at any time.</p>
   </div>
 
   <!-- Main View Panels -->
   <!-- Hygiene View -->
-  <div id="hygiene-view" class="tab-view active" role="tabpanel" aria-labelledby="tab-btn-hygiene">
+  <div id="hygiene-view" class="tab-view active" role="tabpanel" tabindex="0" aria-labelledby="tab-btn-hygiene">
     <!-- Top 3 Findings Teaser -->
     <div class="findings-section" id="findings-section" hidden role="region" aria-label="Security Findings">
       <div class="findings-header">
@@ -100,7 +106,7 @@
   </div>
 
   <!-- Leads View -->
-  <div id="leads-view" class="tab-view leads-tab-view" role="tabpanel" aria-labelledby="tab-btn-leads" hidden>
+  <div id="leads-view" class="tab-view leads-tab-view" role="tabpanel" tabindex="0" aria-labelledby="tab-btn-leads" hidden>
     <div class="leads-header-bar">
       <div class="leads-title-group">
         <span class="leads-accent-dot"></span>

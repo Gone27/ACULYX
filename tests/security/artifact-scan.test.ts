@@ -59,18 +59,17 @@ const FIREFOX_OPTIONAL_PERMISSIONS = [
 ].sort();
 
 /**
- * Shared rigorous CSP assertion applied identically to source and compiled manifests
+ * Shared rigorous CSP assertion applied identically to source and compiled unified manifests
  */
-function assertStandardCsp(csp: string | undefined): void {
+function assertUnifiedCsp(csp: string | undefined): void {
   expect(csp).toBeDefined();
   expect(csp).toContain("script-src 'self'");
   expect(csp).toContain("object-src 'none'");
 
-  // Explicit three-origin connect-src allowlist; never broad https: or wildcard
-  expect(csp).toContain("connect-src 'self' https://api.github.com https://api.stripe.com https://slack.com");
-  expect(csp).not.toContain("connect-src https:");
+  // Unified build allows HTTP(S) connections for explicitly activated/confirmed Hunter & provider checks;
+  // Normal mode denies all active Hunter probes in background fail-closed.
+  expect(csp).toContain("connect-src 'self' http: https:");
   expect(csp).not.toContain("connect-src *");
-  expect(csp).not.toContain("http:");
 
   // Assert no remote code or CDN script references
   expect(csp).not.toMatch(/script-src [^;]*https:\/\//);
@@ -99,8 +98,8 @@ describe('Artifact Scan', () => {
         expect(manifest.manifest_version).toBe(3);
       });
 
-      it('enforces secure CSP with provider allowlist and no broad permissions', () => {
-        assertStandardCsp(manifest.content_security_policy?.extension_pages);
+      it('enforces secure CSP with unified connect-src and no remote scripts', () => {
+        assertUnifiedCsp(manifest.content_security_policy?.extension_pages);
       });
 
       it('enforces exact required permission allowlist', () => {
@@ -159,7 +158,6 @@ describe('Artifact Scan', () => {
   const targetBuilds = [
     { name: 'Chrome (dist/)', relPath: '../../dist' },
     { name: 'Firefox (dist-firefox/)', relPath: '../../dist-firefox' },
-    { name: 'Hunter (dist-hunter/)', relPath: '../../dist-hunter' },
   ];
 
   targetBuilds.forEach(({ name, relPath }) => {
@@ -244,55 +242,45 @@ describe('Artifact Scan', () => {
     });
   });
 
-  describe('Built manifest separation and Hunter permission boundary', () => {
-    it('enforces exact permission allowlists and Hunter boundary across compiled manifests', () => {
+  describe('Unified built manifest permission & optional-grant boundaries', () => {
+    it('enforces exact permission allowlists and keeps broad host access optional across compiled manifests', () => {
       const distPath = path.join(__dirname, '../../dist');
       const firefoxDistPath = path.join(__dirname, '../../dist-firefox');
       const hunterDistPath = path.join(__dirname, '../../dist-hunter');
 
       const requireBuild = process.env.REQUIRE_BUILD_ARTIFACTS === 'true';
 
-      if (!fs.existsSync(distPath) || !fs.existsSync(firefoxDistPath) || !fs.existsSync(hunterDistPath)) {
+      // Separate dist-hunter product flavor must no longer exist
+      expect(fs.existsSync(hunterDistPath)).toBe(false);
+
+      if (!fs.existsSync(distPath) || !fs.existsSync(firefoxDistPath)) {
         if (requireBuild) {
-          throw new Error('Expected built directories (dist/, dist-firefox/, dist-hunter/) are missing for boundary scan.');
+          throw new Error('Expected built directories (dist/, dist-firefox/) are missing for boundary scan.');
         }
         return;
       }
 
       const chromeManifest = JSON.parse(fs.readFileSync(path.join(distPath, 'manifest.json'), 'utf-8')) as Manifest;
       const firefoxManifest = JSON.parse(fs.readFileSync(path.join(firefoxDistPath, 'manifest.json'), 'utf-8')) as Manifest;
-      const hunterManifest = JSON.parse(fs.readFileSync(path.join(hunterDistPath, 'manifest.json'), 'utf-8')) as Manifest;
 
-      // 1. Standard Chrome manifest exact permissions & rigorous CSP assertions
+      // 1. Unified Chrome manifest keeps required host_permissions empty and <all_urls> optional
       expect((chromeManifest.permissions ?? []).slice().sort()).toEqual(CHROME_REQUIRED_PERMISSIONS);
       expect(chromeManifest.host_permissions ?? []).toHaveLength(0);
       expect((chromeManifest.optional_host_permissions ?? []).slice().sort()).toEqual(CHROME_OPTIONAL_HOSTS);
       expect(chromeManifest.optional_permissions ?? []).toHaveLength(0);
-      assertStandardCsp(chromeManifest.content_security_policy?.extension_pages);
+      assertUnifiedCsp(chromeManifest.content_security_policy?.extension_pages);
 
-      // 2. Standard Firefox manifest exact permissions & rigorous CSP assertions
+      // 2. Unified Firefox manifest keeps required host_permissions empty and <all_urls> optional
       expect((firefoxManifest.permissions ?? []).slice().sort()).toEqual(FIREFOX_REQUIRED_PERMISSIONS);
       expect(firefoxManifest.host_permissions ?? []).toHaveLength(0);
       expect((firefoxManifest.optional_permissions ?? []).slice().sort()).toEqual(FIREFOX_OPTIONAL_PERMISSIONS);
       expect(firefoxManifest.optional_host_permissions ?? []).toHaveLength(0);
       expect(firefoxManifest.permissions ?? []).not.toContain('sidePanel');
-      assertStandardCsp(firefoxManifest.content_security_policy?.extension_pages);
+      assertUnifiedCsp(firefoxManifest.content_security_policy?.extension_pages);
       expect(firefoxManifest.browser_specific_settings?.gecko?.id).toBe('aculyx@dhyanpatel.com');
       expect(firefoxManifest.browser_specific_settings?.gecko?.strict_min_version).toBe('142.0');
 
-      // 3. Hunter edition: broad host permissions and relaxed connect-src for active probing
-      expect((hunterManifest.permissions ?? []).slice().sort()).toEqual(CHROME_REQUIRED_PERMISSIONS);
-      expect((hunterManifest.host_permissions ?? []).slice().sort()).toEqual(['<all_urls>']);
-      expect((hunterManifest.optional_host_permissions ?? []).slice().sort()).toEqual([
-        'https://api.github.com/*',
-        'https://api.stripe.com/*',
-        'https://slack.com/*',
-      ]);
-      expect(hunterManifest.content_security_policy?.extension_pages).toBe(
-        "script-src 'self'; object-src 'none'; connect-src 'self' http: https:"
-      );
-
-      // 4. Version parity across package.json, source manifests, and compiled distributions
+      // 3. Version parity across package.json, source manifests, and compiled distributions
       const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '../../package.json'), 'utf-8')) as { version: string };
       const rootManifest = readManifest('manifest.json');
       const rootFirefoxManifest = readManifest('manifest.firefox.json');
@@ -300,7 +288,6 @@ describe('Artifact Scan', () => {
       expect(rootFirefoxManifest.version).toBe(pkg.version);
       expect(chromeManifest.version).toBe(pkg.version);
       expect(firefoxManifest.version).toBe(pkg.version);
-      expect(hunterManifest.version).toBe(pkg.version);
     });
 
     it('pins checked-in font SHA-256 checksums, ships NOTICE in distributions, and emits a single Space Grotesk asset', () => {
@@ -323,7 +310,7 @@ describe('Artifact Scan', () => {
       }
 
       const requireBuild = process.env.REQUIRE_BUILD_ARTIFACTS === 'true';
-      for (const distName of ['dist', 'dist-firefox', 'dist-hunter']) {
+      for (const distName of ['dist', 'dist-firefox']) {
         const distPath = path.join(__dirname, '../../', distName);
         if (!fs.existsSync(distPath)) {
           if (requireBuild) throw new Error(`Missing ${distName} for font/notice verification`);

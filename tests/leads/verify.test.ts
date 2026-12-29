@@ -23,6 +23,7 @@ import { formatLeadsReportMarkdown, formatLeadsReportJson, formatLeadsReportSari
 import { maskSecret, maskLocation } from '../../src/leads/sieve/mask';
 import { handleVerifyLead, globalLeadStore } from '../../src/background/leads-handler';
 import { DEFAULT_SETTINGS } from '../../src/shared/constants';
+import { GRAPHQL_INTROSPECTION_BODY } from '../../src/leads/hunter/graphql-contract';
 
 function makeLead(over: Partial<Lead> = {}): Lead {
   return {
@@ -435,10 +436,11 @@ describe('active interpreters (pure)', () => {
     expect(interpretBucketProbe(blocked, 'aws').ran).toBe(false);
   });
 
-  it('cors: reproduced=likely (impact still needs data), nothing reproduced=uncertain, no result=not run', () => {
-    const hit = { targetUrl: 'u', testedOrigin: 'https://evil.tld', confirmedVulnerable: true, details: 'd' };
-    const miss = { targetUrl: 'u', testedOrigin: 'null', confirmedVulnerable: false, details: 'd' };
+  it('cors: reflectedOriginWithAcac=likely (impact unverified), nothing reflected=uncertain, no result=not run', () => {
+    const hit = { targetUrl: 'u', testedOrigin: 'https://evil.tld', originReflectedWithAcac: true, details: 'd' };
+    const miss = { targetUrl: 'u', testedOrigin: 'null', originReflectedWithAcac: false, details: 'd' };
     expect(interpretCorsProbes([hit]).status).toBe('likely');
+    expect(interpretCorsProbes([hit]).summary).toContain('authenticated impact not verified');
     expect(interpretCorsProbes([miss]).status).toBe('uncertain');
     expect(interpretCorsProbes([miss]).missing.some((m) => m.includes('curl -H "Origin: https://evil.tld"'))).toBe(true);
     expect(interpretCorsProbes([]).ran).toBe(false);
@@ -454,6 +456,18 @@ describe('active interpreters (pure)', () => {
     const evil = makeLead({ ruleId: 'CLD-001', tags: ['aws'], evidence: { preview: maskSecret('x'), location: maskLocation('x'), extractedNames: ['a/../../b'] } });
     expect(planBucketUrl(evil)).toBeUndefined();
     expect(activeCapabilityOf(map)).toBe('sourcemap');
+    const endpoint = makeLead({ ruleId: 'END-001', tags: ['endpoint'], url: 'https://app.example.com/app.js' });
+    expect(activeCapabilityOf(endpoint)).toBe('endpoint-catalog');
+    const gql = makeLead({ ruleId: 'END-003', tags: ['graphql'], url: 'https://app.example.com/app.js' });
+    const gqlPlan = planActiveProbe(gql);
+    expect(gqlPlan?.targetUrl).toBe('https://app.example.com/graphql');
+    expect(gqlPlan?.method).toBe('POST');
+    expect(gqlPlan?.requestBody).toBe(GRAPHQL_INTROSPECTION_BODY);
+    expect(gqlPlan?.description).toContain('no mutations');
+    const catalog = planActiveProbe(endpoint);
+    expect(catalog?.probePaths).toEqual(['/.git/config', '/.git/HEAD', '/.env', '/.dockerenv', '/actuator/env', '/actuator/metrics']);
+    expect(catalog?.maxRequests).toBe(6);
+    expect(catalog?.description).toContain('Heap dumps are intentionally excluded');
     expect(activeCapabilityOf(makeLead())).toBe('none');
   });
 });
@@ -473,20 +487,80 @@ describe('active verification honours every Hunter gate', () => {
     };
   }
 
+  it('GraphQL fixed introspection binds exact POST and parses schema without retaining response values', async () => {
+    const lead = makeLead({ ruleId: 'END-003', tags: ['graphql'], url: 'https://app.example.com/assets/app.js' });
+    let captured: { method: string; body?: string; scope: Lead['scopeStatus'] } | undefined;
+    const deps: ActiveVerifyDeps = {
+      resolveScope: () => 'in-scope',
+      probe: (req, scope) => {
+        captured = { method: req.method, body: req.body ?? '', scope };
+        return Promise.resolve({ entry: { id: 'test', timestamp: 1, request: req, response: { status: 200, headers: { 'content-type': 'application/json' }, elapsedMs: 1 }, confirmedByUser: true, scopeStatus: scope }, body: JSON.stringify({ data: { __schema: { types: [{ name: 'Query' }, { name: 'User' }], mutationType: { name: 'Mutation' } } } }) });
+      },
+      corsProbe: () => Promise.resolve([]),
+    };
+    const plan = planActiveProbe(lead);
+    expect(plan).toBeDefined();
+    if (!plan) throw new Error('Expected fixed GraphQL plan');
+    const approved: ApprovedProbePlan = { capability: plan.capability, targetUrl: plan.targetUrl, maxRequests: plan.maxRequests, method: plan.method, requestBody: plan.requestBody, credentials: 'omit', redirect: 'manual' };
+    const verdict = await verifyLeadActive(lead, { ...deps, approvedPlan: approved });
+    expect(captured).toEqual({ method: 'POST', body: GRAPHQL_INTROSPECTION_BODY, scope: 'in-scope' });
+    expect(verdict.status).toBe('likely');
+    expect(verdict.summary).toContain('GraphQL introspection is enabled');
+    expect(verdict.summary).toContain('Query, User');
+    expect(verdict.summary).not.toContain('email');
+    const tampered = await verifyLeadActive(lead, { ...deps, approvedPlan: { ...approved, requestBody: '{"query":"mutation { deleteAll }"}' } });
+    expect(tampered.summary).toContain('does not match');
+  });
+
+  it('endpoint catalog uses the same-origin target and reports only recognized structures', async () => {
+    const lead = makeLead({ ruleId: 'END-001', tags: ['endpoint'], url: 'https://app.example.com/app.js' });
+    let requests = 0;
+    const deps: ActiveVerifyDeps = {
+      resolveScope: (url) => new URL(url).origin === 'https://app.example.com' ? 'in-scope' : 'out-of-scope',
+      probe: (req) => {
+        requests++;
+        const body = req.targetUrl.endsWith('/.git/config') ? '[core]\nrepositoryformatversion = 0\n' : '';
+        return Promise.resolve({ entry: { id: 'test', timestamp: 1, request: req, response: { status: 200, headers: { 'content-type': 'text/plain' }, elapsedMs: 1 }, confirmedByUser: true, scopeStatus: 'in-scope' }, body });
+      },
+      corsProbe: () => Promise.resolve([]),
+    };
+    const plan = planActiveProbe(lead);
+    expect(plan).toBeDefined();
+    if (!plan) throw new Error('Expected endpoint catalog plan');
+    const verdict = await verifyLeadActive(lead, { ...deps, approvedPlan: { capability: plan.capability, targetUrl: plan.targetUrl, maxRequests: plan.maxRequests, probePaths: plan.probePaths, method: plan.method, credentials: 'omit', redirect: 'manual' } });
+    expect(requests).toBe(6);
+    expect(verdict.status).toBe('likely');
+    expect(verdict.summary).toContain('Git repository config signature');
+    expect(verdict.summary).not.toContain('repositoryformatversion = 0');
+  });
+
   it('sends NO request for unknown scope, out-of-scope, unconfirmed, or disabled Hunter - and keeps the passive verdict', async () => {
     let calls = 0;
     globalThis.fetch = () => { calls++; return Promise.resolve(new Response('x')); };
+    const lead = mapLead();
+    const approvedPlan = planActiveProbe(lead);
+    if (!approvedPlan) throw new Error('expected approvedPlan');
     for (const d of [
-      depsFor('unknown', true),
-      depsFor('out-of-scope', true),
-      depsFor('in-scope', false),
-      depsFor('in-scope', true, { enabled: false, maxRequestsPerSecond: 1 }),
+      { ...depsFor('unknown', true), approvedPlan },
+      { ...depsFor('out-of-scope', true), approvedPlan },
+      { ...depsFor('in-scope', false), approvedPlan },
+      { ...depsFor('in-scope', true, { enabled: false, maxRequestsPerSecond: 1 }), approvedPlan },
     ]) {
-      const v = await verifyLeadActive(mapLead(), d);
+      const v = await verifyLeadActive(lead, d);
       expect(v.status).toBe('uncertain');
       expect(v.method).toBe('passive');
       expect(v.summary).toMatch(/Active check not completed/);
     }
+    expect(calls).toBe(0);
+  });
+
+  it('rejects execution with zero requests when approvedPlan is omitted (LEAD-02)', async () => {
+    let calls = 0;
+    globalThis.fetch = () => { calls++; return Promise.resolve(new Response('{"version":3,"sources":[]}')); };
+    const v = await verifyLeadActive(mapLead(), depsFor('in-scope', true));
+    expect(v.status).toBe('uncertain');
+    expect(v.method).toBe('passive');
+    expect(v.summary).toContain('missing approved probe plan');
     expect(calls).toBe(0);
   });
 
@@ -501,7 +575,10 @@ describe('active verification honours every Hunter gate', () => {
         }),
       );
     };
-    const v = await verifyLeadActive(mapLead(), depsFor('in-scope', true));
+    const lead = mapLead();
+    const approvedPlan = planActiveProbe(lead);
+    if (!approvedPlan) throw new Error('expected approvedPlan');
+    const v = await verifyLeadActive(lead, { ...depsFor('in-scope', true), approvedPlan });
     expect(v.status).toBe('confirmed');
     expect(v.method).toBe('active');
     expect(seen?.method).toBe('GET');
@@ -516,7 +593,10 @@ describe('active verification honours every Hunter gate', () => {
       Promise.resolve(
         new Response('<!doctype html><html></html>', { status: 200, headers: { 'content-type': 'text/html' } }),
       );
-    const v = await verifyLeadActive(mapLead(), depsFor('in-scope', true));
+    const lead = mapLead();
+    const approvedPlan = planActiveProbe(lead);
+    if (!approvedPlan) throw new Error('expected approvedPlan');
+    const v = await verifyLeadActive(lead, { ...depsFor('in-scope', true), approvedPlan });
     expect(v.status).toBe('false_positive');
   });
 
@@ -526,7 +606,10 @@ describe('active verification honours every Hunter gate', () => {
       calls++;
       return Promise.resolve(new Response('{"version":3,"sources":[]}'));
     };
-    const v = await verifyLeadActive({ ...mapLead(), triageState: 'false_positive' }, depsFor('in-scope', true));
+    const lead = { ...mapLead(), triageState: 'false_positive' as const };
+    const approvedPlan = planActiveProbe(lead);
+    if (!approvedPlan) throw new Error('expected approvedPlan');
+    const v = await verifyLeadActive(lead, { ...depsFor('in-scope', true), approvedPlan });
     expect(v.status).toBe('false_positive');
     expect(calls).toBe(0);
   });
@@ -899,6 +982,7 @@ describe('store, exports and canary safety', () => {
       if (plan === undefined) throw new Error('plan is undefined');
       const settings = {
         ...DEFAULT_SETTINGS,
+        operatingMode: 'hunter' as const,
         hunterConfig: { enabled: true, maxRequestsPerSecond: 10 },
         activeScopeProfileId: 'default',
         scopeProfiles: [
@@ -954,6 +1038,83 @@ describe('store, exports and canary safety', () => {
 
       expect(verdict?.status).toBe('uncertain');
       expect(verdict?.summary).toContain('does not match');
+      expect(calls).toBe(0);
+    });
+
+    it('rejects active verification in Normal mode even when hunterConfig.enabled is true', async () => {
+      let calls = 0;
+      globalThis.fetch = () => {
+        calls++;
+        return Promise.resolve(new Response('{"version":3,"sources":["app.ts"],"mappings":"AAAA"}', { status: 200 }));
+      };
+      const lead = mapLead();
+      lead.id = 'LD-BG-NORMAL-MODE';
+      lead.url = 'https://app.example.com/normal-gate.js';
+      lead.evidence = {
+        preview: maskLocation('normal-gate.js.map'),
+        location: maskLocation('https://app.example.com/normal-gate.js'),
+      };
+      globalLeadStore.addLead(lead);
+
+      const settings = {
+        ...DEFAULT_SETTINGS,
+        operatingMode: 'normal' as const,
+        hunterConfig: { enabled: true, maxRequestsPerSecond: 10 },
+        activeScopeProfileId: 'default',
+        scopeProfiles: [
+          {
+            id: 'default',
+            name: 'Default',
+            rules: [{ type: 'include' as const, pattern: 'app.example.com' }],
+          },
+        ],
+      };
+
+      const plan = planActiveProbe(lead);
+      if (!plan) throw new Error('expected plan');
+      const verdict = await handleVerifyLead(lead.id, settings, true, {
+        capability: plan.capability,
+        targetUrl: plan.targetUrl,
+        maxRequests: plan.maxRequests,
+        method: plan.method,
+        credentials: plan.credentials,
+        redirect: plan.redirect,
+      });
+      expect(calls).toBe(0);
+      expect(verdict?.method).toBe('passive');
+    });
+
+    it('rejects background verification with zero requests when approvedPlan is missing even in Hunter mode (LEAD-02)', async () => {
+      let calls = 0;
+      globalThis.fetch = () => {
+        calls++;
+        return Promise.resolve(new Response('{"version":3,"sources":["app.ts"],"mappings":"AAAA"}', { status: 200 }));
+      };
+      const lead = mapLead();
+      lead.id = 'LD-BG-NO-PLAN';
+      lead.url = 'https://app.example.com/no-plan-gate.js';
+      lead.evidence = {
+        preview: maskLocation('no-plan-gate.js.map'),
+        location: maskLocation('https://app.example.com/no-plan-gate.js'),
+      };
+      globalLeadStore.addLead(lead);
+
+      const settings = {
+        ...DEFAULT_SETTINGS,
+        operatingMode: 'hunter' as const,
+        hunterConfig: { enabled: true, maxRequestsPerSecond: 10 },
+        activeScopeProfileId: 'default',
+        scopeProfiles: [
+          {
+            id: 'default',
+            name: 'Default',
+            rules: [{ type: 'include' as const, pattern: 'app.example.com' }],
+          },
+        ],
+      };
+
+      const verdict = await handleVerifyLead(lead.id, settings, true, undefined);
+      expect(verdict).toBeUndefined();
       expect(calls).toBe(0);
     });
   });

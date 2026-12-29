@@ -32,6 +32,7 @@ function createMockZipBuffer(files: { name: string; content: string | Buffer; me
     const compressedData = isDeflate ? zlib.deflateRawSync(rawContent) : rawContent;
     const compressionMethod = isDeflate ? 8 : 0;
     const nameBuf = Buffer.from(file.name, 'utf8');
+    const crc32 = zlib.crc32(rawContent) >>> 0;
 
     // Local header: 30 bytes + nameLen + data
     const localHeader = Buffer.alloc(30 + nameBuf.length + compressedData.length);
@@ -41,7 +42,7 @@ function createMockZipBuffer(files: { name: string; content: string | Buffer; me
     localHeader.writeUInt16LE(compressionMethod, 8); // method
     localHeader.writeUInt16LE(0, 10); // time
     localHeader.writeUInt16LE(0, 12); // date
-    localHeader.writeUInt32LE(0, 14); // crc32 (mock 0 for simple test)
+    localHeader.writeUInt32LE(crc32, 14); // crc32
     localHeader.writeUInt32LE(compressedData.length, 18); // comp size
     localHeader.writeUInt32LE(rawContent.length, 22); // uncomp size
     localHeader.writeUInt16LE(nameBuf.length, 26); // name length
@@ -59,7 +60,7 @@ function createMockZipBuffer(files: { name: string; content: string | Buffer; me
     centralHeader.writeUInt16LE(compressionMethod, 10); // method
     centralHeader.writeUInt16LE(0, 12); // time
     centralHeader.writeUInt16LE(0, 14); // date
-    centralHeader.writeUInt32LE(0, 16); // crc32
+    centralHeader.writeUInt32LE(crc32, 16); // crc32
     centralHeader.writeUInt32LE(compressedData.length, 20); // comp size
     centralHeader.writeUInt32LE(rawContent.length, 24); // uncomp size
     centralHeader.writeUInt16LE(nameBuf.length, 28); // name length
@@ -322,6 +323,7 @@ describe('Release ZIP Packaging & Verifier', () => {
           manifest_version: 3,
           name: 'ACULYX',
           version: REPO_VERSION,
+          background: { service_worker: 'service-worker-loader.js', type: 'module' },
           action: { default_popup: 'popup.html' },
           content_security_policy: {
             extension_pages: "script-src 'self'; object-src 'none'; connect-src 'none'",
@@ -329,7 +331,12 @@ describe('Release ZIP Packaging & Verifier', () => {
         };
         const mockZip = createMockZipBuffer([
           { name: 'manifest.json', content: JSON.stringify(validManifest), method: 8 },
-          { name: 'popup.html', content: '<html><body>Popup</body></html>', method: 0 },
+          { name: 'service-worker-loader.js', content: 'import "./chunks/sw-core.js";', method: 8 },
+          { name: 'chunks/sw-core.js', content: 'console.log("sw");', method: 8 },
+          { name: 'popup.html', content: '<html><head><link rel="stylesheet" href="/assets/popup.css"><script type="module" src="/chunks/popup.js"></script></head><body>Popup</body></html>', method: 0 },
+          { name: 'chunks/popup.js', content: 'console.log("popup");', method: 8 },
+          { name: 'assets/popup.css', content: '@font-face{src:url("/assets/font.woff2") format("woff2")}', method: 8 },
+          { name: 'assets/font.woff2', content: 'WOFF2DATA', method: 0 },
           { name: 'NOTICE', content: REPO_NOTICE, method: 8 },
         ]);
         const zipPath = path.join(tmpDir, 'test-chrome-valid.zip');
@@ -338,6 +345,31 @@ describe('Release ZIP Packaging & Verifier', () => {
         const result = verifyZipArchive(zipPath, 'chrome', { smokeExtract: true });
         expect(result.success).toBe(true);
         expect(result.errors).toHaveLength(0);
+      });
+
+      it('rejects chrome zip when a manifest-referenced or transitive runtime file is missing', () => {
+        const chromeManifest = {
+          manifest_version: 3,
+          name: 'ACULYX',
+          version: REPO_VERSION,
+          background: { service_worker: 'service-worker-loader.js', type: 'module' },
+          options_ui: { page: 'src/options/options.html' },
+          content_security_policy: {
+            extension_pages: "script-src 'self'; object-src 'none'; connect-src 'none'",
+          },
+        };
+        const missingSwZip = createMockZipBuffer([
+          { name: 'manifest.json', content: JSON.stringify(chromeManifest), method: 0 },
+          { name: 'src/options/options.html', content: '<html><script type="module" src="/chunks/missing-opt.js"></script></html>', method: 0 },
+          { name: 'NOTICE', content: REPO_NOTICE, method: 0 },
+        ]);
+        const zipPath = path.join(tmpDir, 'test-chrome-missing-runtime.zip');
+        fs.writeFileSync(zipPath, missingSwZip);
+
+        const result = verifyZipArchive(zipPath, 'chrome');
+        expect(result.success).toBe(false);
+        expect(result.errors.some((err: string) => err.includes('service-worker-loader.js'))).toBe(true);
+        expect(result.errors.some((err: string) => err.includes('chunks/missing-opt.js'))).toBe(true);
       });
     });
 
@@ -386,6 +418,35 @@ describe('Release ZIP Packaging & Verifier', () => {
         expect(result.errors.some((err: string) => err.includes('sidePanel'))).toBe(true);
       });
 
+      it('rejects firefox zip when a manifest-referenced script or popup entrypoint is missing', () => {
+        const firefoxManifest = {
+          manifest_version: 3,
+          name: 'ACULYX',
+          version: REPO_VERSION,
+          browser_specific_settings: {
+            gecko: {
+              id: 'aculyx@dhyanpatel.com',
+              strict_min_version: '142.0',
+            },
+          },
+          background: { scripts: ['service-worker-loader.js'], type: 'module' },
+          permissions: ['storage', 'tabs'],
+          action: { default_popup: 'src/popup/popup.html' },
+        };
+        const mockZip = createMockZipBuffer([
+          { name: 'manifest.json', content: JSON.stringify(firefoxManifest), method: 0 },
+          { name: 'service-worker-loader.js', content: 'import "./chunks/missing-bg.js";', method: 0 },
+          { name: 'NOTICE', content: REPO_NOTICE, method: 0 },
+        ]);
+        const zipPath = path.join(tmpDir, 'test-firefox-missing-runtime.zip');
+        fs.writeFileSync(zipPath, mockZip);
+
+        const result = verifyZipArchive(zipPath, 'firefox');
+        expect(result.success).toBe(false);
+        expect(result.errors.some((err: string) => err.includes('src/popup/popup.html'))).toBe(true);
+        expect(result.errors.some((err: string) => err.includes('chunks/missing-bg.js'))).toBe(true);
+      });
+
       it('accepts valid flat Firefox AMO archive', () => {
         const validFirefoxManifest = {
           manifest_version: 3,
@@ -397,11 +458,13 @@ describe('Release ZIP Packaging & Verifier', () => {
               strict_min_version: '140.0',
             },
           },
+          background: { scripts: ['service-worker-loader.js'], type: 'module' },
           permissions: ['storage', 'tabs'],
           action: { default_popup: 'popup.html' },
         };
         const mockZip = createMockZipBuffer([
           { name: 'manifest.json', content: JSON.stringify(validFirefoxManifest), method: 8 },
+          { name: 'service-worker-loader.js', content: 'console.log("bg");', method: 8 },
           { name: 'popup.html', content: '<html><body>Firefox Popup</body></html>', method: 0 },
           { name: 'NOTICE', content: REPO_NOTICE, method: 8 },
         ]);
@@ -602,6 +665,14 @@ describe('Release ZIP Packaging & Verifier', () => {
 
     describe('pack-release exclusions and workspace fixture integration', () => {
       it('isExcludedFile correctly identifies sensitive files, local configs, and temporary dirs', () => {
+        for (const privateFile of [
+          'docs/.aculyx-review-registry/state.json', 'docs/group-abcdef1234567890/sample.json',
+          'scripts/ml/aculyx-local-reviews (1).json', 'tests/reviews-0123456789abcdef.csv',
+          'docs/review-candidate.json', 'scripts/review-report-abc.json', 'tests/__pycache__/test.pyc',
+        ]) {
+          expect(isExcludedFile(privateFile, 'source')).toBe(true);
+          expect(isExcludedFile(privateFile, 'full')).toBe(true);
+        }
         expect(isExcludedFile('.env', 'source')).toBe(true);
         expect(isExcludedFile('.env.production', 'source')).toBe(true);
         expect(isExcludedFile('auth.local', 'source')).toBe(true);
@@ -752,6 +823,132 @@ describe('Release ZIP Packaging & Verifier', () => {
           expect(() => packTarget('full', outDir, { overwrite: true })).toThrow(/Run "npm run build"/);
         }
       }, 30_000);
+
+      it('ACULYX-03: excludes and rejects SSH/cloud credentials (.azure, .config/gcloud, .kube), private keys, and stray root files', () => {
+        for (const sensitive of [
+          '.npmrc',
+          '.pypirc',
+          '.netrc',
+          '.git-credentials',
+          '.aws/credentials',
+          '.azure/accessTokens.json',
+          '.config/gcloud/application_default_credentials.json',
+          '.kube/config',
+          '.ssh/id_rsa',
+          'certs/server.pem',
+          'keys/signing.key',
+          'keys/store.p12',
+          'id_ed25519',
+          'credentials.json',
+          'stray_untracked_dump.txt',
+        ]) {
+          expect(isExcludedFile(sensitive, 'source')).toBe(true);
+          expect(isExcludedFile(sensitive, 'full')).toBe(true);
+        }
+
+        const mockZipWithCloudCred = createMockZipBuffer([
+          { name: 'package.json', content: `{"version":"${REPO_VERSION}"}` },
+          { name: 'manifest.json', content: `{"manifest_version":3,"version":"${REPO_VERSION}"}` },
+          { name: 'NOTICE', content: REPO_NOTICE },
+          { name: 'src/index.ts', content: 'export {};' },
+          { name: '.config/gcloud/application_default_credentials.json', content: '{"type":"authorized_user"}' },
+        ]);
+        const badZipPath = path.join(tmpDir, 'bad-cloud-secret.zip');
+        fs.writeFileSync(badZipPath, mockZipWithCloudCred);
+        const res = verifyZipArchive(badZipPath, 'source');
+        expect(res.success).toBe(false);
+        expect(res.errors.some((e) => e.includes('gcloud'))).toBe(true);
+      });
+
+      it('ACULYX-04: independently catches payload CRC-32 tampering, local-vs-central mismatch, declared size tampering, truncated data, and missing EOCD', () => {
+        const cleanZip = createMockZipBuffer([
+          { name: 'package.json', content: `{"version":"${REPO_VERSION}"}` },
+          { name: 'manifest.json', content: `{"manifest_version":3,"version":"${REPO_VERSION}"}` },
+          { name: 'NOTICE', content: REPO_NOTICE },
+          { name: 'src/index.ts', content: 'export const x = 42;' },
+        ]);
+
+        // Helper: find Central Directory offset of last entry (src/index.ts)
+        const findLastCdOffset = (buf: Buffer): number => {
+          const sig = Buffer.from([0x50, 0x4b, 0x01, 0x02]);
+          let pos = 0;
+          let lastCd = -1;
+          while ((pos = buf.indexOf(sig, pos)) !== -1) {
+            lastCd = pos;
+            pos += 4;
+          }
+          return lastCd;
+        };
+
+        // 1. Local vs Central CRC mismatch only
+        const localOnlyMismatch = Buffer.from(cleanZip);
+        const entries = parseZipEntries(localOnlyMismatch);
+        const last = entries[entries.length - 1];
+        if (!last) throw new Error('Expected entry');
+        const origLocalCrc = localOnlyMismatch.readUInt32LE(last.localHeaderOffset + 14);
+        localOnlyMismatch.writeUInt32LE((origLocalCrc ^ 0xffffffff) >>> 0, last.localHeaderOffset + 14);
+        const localMismatchPath = path.join(tmpDir, 'local-mismatch.zip');
+        fs.writeFileSync(localMismatchPath, localOnlyMismatch);
+        const localRes = verifyZipArchive(localMismatchPath, 'source', { smokeExtract: false });
+        expect(localRes.success).toBe(false);
+        expect(localRes.errors.some((e) => /Local vs Central size\/CRC metadata mismatch/i.test(e))).toBe(true);
+
+        // 2. Both Local AND Central CRC corrupted vs payload -> catches payload CRC-32 mismatch
+        const payloadCrcTampered = Buffer.from(localOnlyMismatch);
+        const lastCd = findLastCdOffset(payloadCrcTampered);
+        payloadCrcTampered.writeUInt32LE((origLocalCrc ^ 0xffffffff) >>> 0, lastCd + 16);
+        const badCrcPath = path.join(tmpDir, 'payload-crc-mismatch.zip');
+        fs.writeFileSync(badCrcPath, payloadCrcTampered);
+        const crcRes = verifyZipArchive(badCrcPath, 'source', { smokeExtract: false });
+        expect(crcRes.success).toBe(false);
+        expect(crcRes.errors.some((e) => /CRC-32 mismatch/i.test(e))).toBe(true);
+
+        // 3. Declared uncompressed size mutated identically in BOTH Local and Central headers
+        const badSizeZip = Buffer.from(cleanZip);
+        badSizeZip.writeUInt32LE(999, last.localHeaderOffset + 22);
+        badSizeZip.writeUInt32LE(999, findLastCdOffset(badSizeZip) + 24);
+        const badSizePath = path.join(tmpDir, 'uncomp-size-mismatch.zip');
+        fs.writeFileSync(badSizePath, badSizeZip);
+        const sizeRes = verifyZipArchive(badSizePath, 'source', { smokeExtract: false });
+        expect(sizeRes.success).toBe(false);
+        expect(sizeRes.errors.some((e) => /Uncompressed size mismatch/i.test(e))).toBe(true);
+
+        // 4. Inflate / compressed payload overrun (compressedSize pushed past centralDirOffset)
+        const truncatedPayloadZip = Buffer.from(cleanZip);
+        truncatedPayloadZip.writeUInt32LE(last.compressedSize + 50, last.localHeaderOffset + 18);
+        truncatedPayloadZip.writeUInt32LE(last.compressedSize + 50, findLastCdOffset(truncatedPayloadZip) + 20);
+        const truncPayloadPath = path.join(tmpDir, 'truncated-payload.zip');
+        fs.writeFileSync(truncPayloadPath, truncatedPayloadZip);
+        const truncPayloadRes = verifyZipArchive(truncPayloadPath, 'source', { smokeExtract: false });
+        expect(truncPayloadRes.success).toBe(false);
+        expect(truncPayloadRes.errors.some((e) => /Compressed payload out of bounds/i.test(e))).toBe(true);
+
+        // 5. Missing EOCD record
+        const truncatedZip = cleanZip.subarray(0, cleanZip.length - 10);
+        const truncPath = path.join(tmpDir, 'no-eocd.zip');
+        fs.writeFileSync(truncPath, truncatedZip);
+        const eocdRes = verifyZipArchive(truncPath, 'source', { smokeExtract: false });
+        expect(eocdRes.success).toBe(false);
+        expect(eocdRes.errors.some((e) => /EOCD/i.test(e))).toBe(true);
+      });
+
+      it('ACULYX-05: collectFiles sorts deterministically in UTF-16 code-point order and rebuilds identically', () => {
+        const sortFixture = path.join(tmpDir, 'sort-fixture');
+        fs.mkdirSync(path.join(sortFixture, 'src', 'a'), { recursive: true });
+        fs.writeFileSync(path.join(sortFixture, 'src', 'Z.ts'), 'z');
+        fs.writeFileSync(path.join(sortFixture, 'src', 'a', '1.ts'), '1');
+        fs.writeFileSync(path.join(sortFixture, 'src', '_util.ts'), 'u');
+
+        const collected = collectFiles(sortFixture, 'full').map((f: { relPath: string }) => f.relPath);
+        expect(collected).toEqual(['src/Z.ts', 'src/_util.ts', 'src/a/1.ts']);
+
+        const zip1 = path.join(tmpDir, 'det-1.zip');
+        const zip2 = path.join(tmpDir, 'det-2.zip');
+        const files = collectFiles(sortFixture, 'full');
+        writeZipArchive(files, zip1, { overwrite: true });
+        writeZipArchive(files, zip2, { overwrite: true });
+        expect(fs.readFileSync(zip1).equals(fs.readFileSync(zip2))).toBe(true);
+      });
     });
   });
 });

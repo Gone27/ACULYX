@@ -33,6 +33,10 @@
       Response bodies are inspected strictly in-memory. Raw bodies are never persisted or exported. Only masked evidence leads are preserved.
     </div>
 
+    <div class="capture-status" id="capture-status" role="status" aria-live="polite">
+      Checking current tab policy…
+    </div>
+
     <main class="panel-main">
       <div class="leads-table-container">
         <table class="leads-table">
@@ -49,7 +53,7 @@
           </thead>
           <tbody id="leads-tbody">
             <tr id="empty-row" class="empty-row">
-              <td colspan="7">Listening for network responses... No body leads detected yet.</td>
+              <td colspan="7">Body inspection paused.</td>
             </tr>
           </tbody>
         </table>

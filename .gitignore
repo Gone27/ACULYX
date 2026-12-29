@@ -12,3 +12,10 @@ playwright-report/
 test-results/
 .agents/
 ORIGINAL_REQUEST.md
+.aculyx-review-registry/
+group-????????????????/
+reviews-*.csv
+aculyx-local-reviews*.json
+review-candidate*.json
+review-report*.json
+__pycache__/

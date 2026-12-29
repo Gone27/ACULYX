@@ -13,16 +13,19 @@
 import { describe, it, expect } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
+import { SETTINGS_GLOSSARY } from '../src/shared/settings-glossary';
 
 describe('ACULYX UI Fix Plan — Sidepanel Verification', () => {
   const htmlPath = path.resolve(__dirname, '../src/sidepanel/sidepanel.html');
   const cssPath = path.resolve(__dirname, '../src/sidepanel/sidepanel.css');
   const tsPath = path.resolve(__dirname, '../src/sidepanel/sidepanel.ts');
+  const fullSettingsPath = path.resolve(__dirname, '../src/sidepanel/settings-full.ts');
   const tokensPath = path.resolve(__dirname, '../src/shared/design-tokens.css');
 
   const html = fs.readFileSync(htmlPath, 'utf-8');
   const css = fs.readFileSync(cssPath, 'utf-8');
   const ts = fs.readFileSync(tsPath, 'utf-8');
+  const fullSettingsTs = fs.readFileSync(fullSettingsPath, 'utf-8');
   const tokens = fs.readFileSync(tokensPath, 'utf-8');
 
   describe('1. Vulnerability Radar Legibility & Accessibility', () => {
@@ -67,6 +70,20 @@ describe('ACULYX UI Fix Plan — Sidepanel Verification', () => {
     });
   });
 
+  describe('1a. Findings queue ordering', () => {
+    it('uses a session-local ID checkpoint for New Only while preserving worker priority and pin independence', () => {
+      const queueViewTs = fs.readFileSync(path.resolve(__dirname, '../src/leads/ranking/queue-view.ts'), 'utf8');
+      expect(html).toContain('id="leads-set-checkpoint"');
+      expect(html).toContain('id="leads-checkpoint-status"');
+      expect(ts).toContain('sessionStorage.setItem(`aculyx-novelty-checkpoint:${scope}`');
+      expect(queueViewTs).toContain("if (newOnly) {\n        const kind = classifyLeadNovelty(lead, checkpoint);");
+      expect(queueViewTs).toContain('if (a.pinned === true && b.pinned !== true) return -1;');
+      expect(queueViewTs).toContain('const priorityDelta = (b.priority ?? 0) - (a.priority ?? 0);');
+      expect(queueViewTs).toContain('return b.timestamp - a.timestamp || a.id.localeCompare(b.id);');
+      expect(queueViewTs).not.toContain('if (newOnly && lead.pinned === true) return false;');
+    });
+  });
+
   describe('2. In-Panel Settings Overlay', () => {
     it('has #view-settings overlay inside sidepanel.html', () => {
       expect(html).toContain('id="view-settings"');
@@ -94,18 +111,71 @@ describe('ACULYX UI Fix Plan — Sidepanel Verification', () => {
       expect(html).toContain('id="sp-setting-motion"');
     });
 
-    it('provides Save, Discard, and full Options page link', () => {
+    it('provides Save, Discard, Stay, and in-panel Scope navigation without calling openOptionsPage', () => {
+      const popupTs = fs.readFileSync(path.resolve(__dirname, '../src/popup/popup.ts'), 'utf-8');
       expect(html).toContain('id="sp-settings-save-btn"');
       expect(html).toContain('id="sp-settings-discard-btn"');
       expect(html).toContain('id="sp-open-full-options-btn"');
+      expect(html).toContain('id="confirm-modal-save-btn"');
+      expect(ts).not.toMatch(/openOptionsPage\s*\(/);
+      expect(fullSettingsTs).not.toMatch(/openOptionsPage\s*\(/);
+      expect(popupTs).not.toMatch(/openOptionsPage\s*\(/);
     });
 
-    it('implements dirty-state, appearance preview, and confirmation in sidepanel.ts', () => {
-      expect(ts).toContain('openInPanelSettings');
-      expect(ts).toContain('saveInPanelSettings');
-      expect(ts).toContain('discardInPanelSettings');
-      expect(ts).toContain('isInPanelSettingsDirty');
-      expect(ts).toContain('previewAppearance');
+    it('renders every SETTINGS_GLOSSARY term ID in sidepanel.html and wires matching glossary slots in options.html', () => {
+      const optionsHtml = fs.readFileSync(path.resolve(__dirname, '../src/options/options.html'), 'utf-8');
+      const optionsTs = fs.readFileSync(path.resolve(__dirname, '../src/options/options.ts'), 'utf-8');
+
+      for (const termId of Object.keys(SETTINGS_GLOSSARY)) {
+        expect(
+          html.includes(`data-glossary-slot="${termId}"`),
+          `Expected data-glossary-slot="${termId}" in sidepanel.html`,
+        ).toBe(true);
+      }
+
+      const requiredOptionsTerms = [
+        'per-site-opt-in',
+        'all-sites',
+        'host-permission',
+        'origin',
+        'severity-filter',
+        'site-grade',
+        'researcher-triage',
+        'cookie-sensitivity-rules',
+        'data-retention',
+        'incognito-isolation',
+        'scope-profile',
+        'lead-radar',
+        'deep-parameter-analysis',
+        'reconnaissance-memory',
+        'operating-mode',
+        'active-hunter-probe',
+        'rate-limit',
+        'program-headers',
+        'credential-liveness',
+        'media-passive-inventory',
+        'ml-shadow-scoring',
+        'review-dataset',
+        'evaluation-mode',
+      ];
+      for (const termId of requiredOptionsTerms) {
+        expect(
+          optionsHtml.includes(`data-glossary-slot="${termId}"`),
+          `Expected data-glossary-slot="${termId}" in options.html`,
+        ).toBe(true);
+      }
+      expect(optionsHtml).toContain('id="options-compat-banner"');
+      expect(optionsTs).toContain('mountGlossaryButtons(document)');
+    });
+
+    it('implements dirty-state, appearance preview, glossary popovers, and Hunter transition in sidepanel controllers', () => {
+      expect(ts).toContain('initFullSidepanelSettings');
+      expect(ts).toContain('openFullSettings');
+      expect(ts).toContain('promptUnsavedSettings');
+      expect(fullSettingsTs).toContain('closeIfCleanOrPrompt');
+      expect(fullSettingsTs).toContain('isDirty');
+      expect(fullSettingsTs).toContain('previewAppearance');
+      expect(fullSettingsTs).toContain('playNinjaTransition');
     });
   });
 
@@ -177,6 +247,28 @@ describe('ACULYX UI Fix Plan — Sidepanel Verification', () => {
     it('provides radar blip entrance animation', () => {
       expect(css).toContain('@keyframes blipEntrance');
       expect(css).toMatch(/\.radar-blip\s*\{[^}]*animation:\s*blipEntrance/);
+    });
+  });
+
+  describe('6. Account comparison privacy controls', () => {
+    it('uses password inputs, explicit authorization consent, and a labelled result region', () => {
+      expect(html).toContain('id="auth-compare-a" type="password" autocomplete="new-password"');
+      expect(html).toContain('id="auth-compare-b" type="password" autocomplete="new-password"');
+      expect(html).toContain('id="auth-compare-confirm" type="checkbox"');
+      expect(html).toContain('id="auth-compare-result" aria-live="polite"');
+    });
+
+    it('requires consent before enabling the request action and clears both header fields after use and close', () => {
+      expect(html).toContain('id="auth-compare-run" disabled');
+      expect(ts).toContain('!confirm.checked');
+      expect(ts).toContain('authA.value = \'\'');
+      expect(ts).toContain('authB.value = \'\'');
+      expect(ts).toContain("type: 'HUNTER_AUTH_COMPARE'");
+    });
+
+    it('renders only the structural result via textContent rather than HTML interpretation', () => {
+      expect(ts).toContain('result.textContent = JSON.stringify(response?.result');
+      expect(ts).not.toContain('result.innerHTML');
     });
   });
 });

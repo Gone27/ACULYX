@@ -1,47 +1,26 @@
 /**
- * Controlled, authorized, privacy-safe dataset for ACULYX Phase 3 & Phase 4 evaluation.
+ * Synthetic, authored, privacy-safe fixture dataset for ACULYX local shadow-model plumbing
+ * and regression verification only. NOT an independently sourced or production benchmark.
  *
  * All rows contain strictly non-secret allowlisted metadata features — never raw URLs,
  * signed query tokens, cookie values, or credentials. Splits are grouped strictly by
  * `siteTemplateId` so related pages from the same template never leak across train/val/holdout.
  */
 
+import fs from 'node:fs';
+
+const SHARED_ML_SCHEMA = JSON.parse(
+  fs.readFileSync(new URL('./schema.json', import.meta.url), 'utf8'),
+);
+
 export const CORPUS_VERSION = '1.0.0';
-export const FEATURE_SCHEMA_VERSION = '1.0.0';
+export const FEATURE_SCHEMA_VERSION = SHARED_ML_SCHEMA.featureSchemaVersion;
+export const CORPUS_NATURE = 'synthetic-authored-fixture';
+export const GENERALIZATION_CLAIM = 'none — synthetic authored fixtures for local plumbing and regression checks only; not independently sourced or production-validated';
 
-export const FEATURE_NAMES = [
-  'isScopeInScope',
-  'isScopeOutOfScope',
-  'isObservedTier',
-  'isWhisperOrWeak',
-  'confidenceScore',
-  'isHighOrCriticalPotential',
-  'isSecretOrAuthOrBodyFamily',
-  'hasMediaObservation',
-  'mediaIsDocumentOrManifest',
-  'mediaIsBareImage',
-  'hasSensitiveContextOrTokenClue',
-  'hasClassificationOrDispositionConflict',
-  'hasCorrelatedRelationOrChain',
-  'hasRichSanitizedContext',
-];
+export const FEATURE_NAMES = SHARED_ML_SCHEMA.featureNames;
 
-export const FEATURE_MONOTONICITY = {
-  isScopeInScope: 1,
-  isScopeOutOfScope: -1,
-  isObservedTier: 1,
-  isWhisperOrWeak: -1,
-  confidenceScore: 1,
-  isHighOrCriticalPotential: 1,
-  isSecretOrAuthOrBodyFamily: 1,
-  hasMediaObservation: 0,
-  mediaIsDocumentOrManifest: 1,
-  mediaIsBareImage: -1,
-  hasSensitiveContextOrTokenClue: 1,
-  hasClassificationOrDispositionConflict: 0,
-  hasCorrelatedRelationOrChain: 0,
-  hasRichSanitizedContext: 0,
-};
+export const FEATURE_MONOTONICITY = SHARED_ML_SCHEMA.monotonicity;
 
 function makeRow({
   id,
@@ -164,9 +143,8 @@ export const LABELED_CORPUS = [
   makeRow({ id: 'va-15', split: 'val', siteTemplateId: 'tpl-dev-sandbox', label: 'low-review', provenance: 'synthetic-dev-weak-form', isScopeInScope: 1, isWhisperOrWeak: 1, confidenceScore: 0.5, isSecretOrAuthOrBodyFamily: 1 }),
   makeRow({ id: 'va-16', split: 'val', siteTemplateId: 'tpl-dev-sandbox', label: 'uncertain', provenance: 'synthetic-dev-unknown-scope-doc', isScopeInScope: 0, isScopeOutOfScope: 0, isObservedTier: 1, confidenceScore: 0.7, hasMediaObservation: 1, mediaIsDocumentOrManifest: 1, hasSensitiveContextOrTokenClue: 1 }),
 
-  // ── SEALED HOLDOUT SPLIT (4 unseen site templates — zero overlap) ──────────
-  // Includes signed documents/manifests rated low/medium heuristic potential (`isHighOrCriticalPotential: 0`)
-  // where baseline heuristic (`potential === 'high' | 'critical'`) misses them, demonstrating clear gain!
+  // ── SYNTHETIC HOLDOUT FIXTURE SPLIT (4 distinct templates — NOT a real-world generalization benchmark) ──
+  // Hand-authored synthetic fixture cases exercising low/medium heuristic documents alongside normal baselines.
   makeRow({ id: 'ho-01', split: 'holdout', siteTemplateId: 'tpl-health-portal', label: 'high-review', provenance: 'holdout-health-f1-secret', isScopeInScope: 1, isObservedTier: 1, confidenceScore: 0.99, isHighOrCriticalPotential: 1, isSecretOrAuthOrBodyFamily: 1 }),
   makeRow({ id: 'ho-02', split: 'holdout', siteTemplateId: 'tpl-health-portal', label: 'high-review', provenance: 'holdout-health-signed-pdf', isScopeInScope: 1, isObservedTier: 1, confidenceScore: 0.86, isHighOrCriticalPotential: 0, hasMediaObservation: 1, mediaIsDocumentOrManifest: 1, hasSensitiveContextOrTokenClue: 1, hasRichSanitizedContext: 1 }),
   makeRow({ id: 'ho-03', split: 'holdout', siteTemplateId: 'tpl-health-portal', label: 'high-review', provenance: 'holdout-health-stack-trace', isScopeInScope: 1, isObservedTier: 1, confidenceScore: 0.95, isHighOrCriticalPotential: 1, isSecretOrAuthOrBodyFamily: 1, hasRichSanitizedContext: 1 }),

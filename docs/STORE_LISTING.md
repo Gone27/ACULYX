@@ -46,7 +46,7 @@ Because ACULYX observes responses in the browser you are already using, it can a
 
 - **🔒 Zero-Telemetry Guarantee & Controlled Probes:**
   - Standard operation runs 100% locally with zero analytics, telemetry, or remote reporting.
-  - If the optional credential liveness check is turned on by the user, outbound requests are strictly limited to the specific official provider API (`api.github.com`, `api.stripe.com`, `slack.com`), protected by explicit runtime user confirmation, restricted CSP, and optional host permissions.
+  - If the optional credential liveness check is turned on by the user, or if the user switches from **Normal** mode to **Hunter** mode inside the sidepanel, outbound requests remain strictly limited to confirmed vendor checks (`api.github.com`, `api.stripe.com`, `slack.com`) or explicitly confirmed, scope-verified target probes protected by runtime optional host permissions.
   - Cookie values, auth tokens, passwords, and sensitive bodies are never stored, displayed in plain text, or exported.
 
 - **📊 Modern Cyber-Inspired UI:**
@@ -70,16 +70,15 @@ Because ACULYX observes responses in the browser you are already using, it can a
 - **`scripting`**: Injects client-side DOM inspection sensors (S2/S3) on user-monitored tabs to analyze DOM sinks and subresource integrity.
 - **`storage`**: Saves local user preferences, scope profiles, researcher triage notes, and bounded score history entirely on the user's device.
 - **`alarms`**: Triggers periodic local cache pruning and data retention cleanup without running background threads.
-- **`optional_permissions` / `optional_host_permissions` (`https://api.github.com/*`, `https://api.stripe.com/*`, `https://slack.com/*`, `<all_urls>`)**: Only requested upon explicit user consent per-site, when all-sites monitoring is activated, or when the user manually initiates an authenticated credential liveness check for a supported provider.
+- **`optional_permissions` / `optional_host_permissions` (`https://api.github.com/*`, `https://api.stripe.com/*`, `https://slack.com/*`, `<all_urls>`)**: Never requested at install time; only requested upon explicit user consent per-site, when all-sites monitoring is activated, when switching into Hunter mode for scoped targets, or when the user manually initiates an authenticated credential liveness check for a supported provider.
 
 ---
 
 ## 7. Reviewer Notes (Chrome Web Store & Mozilla AMO)
 
-- **Use of `eval` in `main-world-hooks.ts`**:
-  ACULYX wraps `window.eval` in the page's MAIN execution world strictly as a passive taint-tracking sensor. It observes calls made by the web page to detect unvalidated string execution. ACULYX **never** generates, compiles, or executes dynamic code via `eval()`. The original function is invoked with unmodified arguments, and only a sanitized event type is relayed to the extension.
+- Deep Mode observes selected DOM writes and string timer arguments. Direct page eval calls are outside its coverage.
 - **Gated Passive Reconnaissance**:
   Query parameter harvesting (S1) is strictly gated by the user's capture policy and defined scope. Unmonitored, unknown, or out-of-scope hosts are completely ignored and never stored in memory or persistence.
-- **Zero-Telemetry Guarantee & Strict Host Boundaries**:
-  All extension pages enforce strict CSP and connect to no external analytics or telemetry services. Outbound connections are prohibited except for the optional, user-confirmed credential check which targets only the three declared provider APIs.
+- **Zero-Telemetry Guarantee & Strict Mode Boundaries**:
+  All extension pages prohibit remote scripts (`script-src 'self'; object-src 'none'`) and connect to no analytics or telemetry services. Fresh installs start in **Normal** mode where active Hunter probes are fail-closed; outbound requests occur only for user-confirmed vendor credential checks or (when **Hunter** mode is explicitly activated with runtime host permissions) per-probe confirmed, in-scope target checks.
 

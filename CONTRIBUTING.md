@@ -15,10 +15,9 @@ Thank you for your interest in contributing to ACULYX! We welcome contributions 
 | Command | Purpose |
 |---|---|
 | `npm run dev` | Starts Vite development server with Hot Module Replacement |
-| `npm run build` | Builds Chrome MV3 extension into `dist/` |
+| `npm run build` | Builds unified Chrome MV3 extension into `dist/` |
 | `npm run build:firefox` | Builds Firefox MV3 extension into `dist-firefox/` |
-| `npm run build:hunter` | Builds Hunter Edition into `dist-hunter/` |
-| `npm run build:all` | Builds all 3 extension distributions in a single coordinated run |
+| `npm run build:all` | Builds both extension distributions (`dist/` and `dist-firefox/`) |
 | `npm run typecheck` | Validates TypeScript types (`tsc --noEmit`) |
 | `npm run lint` | Runs ESLint across `src/` and `tests/` (enforces zero warnings) |
 | `npm test` | Executes full Vitest unit, scope, fuzz, and integration suites |

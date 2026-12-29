@@ -9,11 +9,14 @@ export interface TabStateUpdateMessage {
 }
 
 export interface RequestStateMessage {
+  protocol?: 1;
   type: 'REQUEST_STATE';
   tabId: number;
 }
 
 export interface StateResponseMessage {
+  protocol?: 1;
+  unavailable?: true;
   type: 'STATE_RESPONSE';
   state: TabState | null;
 }
@@ -106,18 +109,67 @@ export interface ResetAllDataResponse {
   error?: string;
 }
 
+/** Session history exposes aggregate retention data only, never the records or their IDs. */
+export interface SessionHistorySummary {
+  count: number;
+  pinned: number;
+  firstSeen: number | null;
+  lastSeen: number | null;
+  observations: Partial<Record<import('../leads/types').LeadSensor, number>>;
+  capped: boolean;
+  evicted: number;
+  evictedPinned: number;
+  notice: string;
+  revision: string;
+}
+
+export type SessionHistoryMessage =
+  | { type: 'SESSION_HISTORY'; action: 'summary'; tabId: number; origin: string }
+  | { type: 'SESSION_HISTORY'; action: 'clear'; tabId: number; origin: string; revision: string }
+  | { type: 'SESSION_HISTORY_RESULT'; ok: true; summary: SessionHistorySummary }
+  | { type: 'SESSION_HISTORY_RESULT'; ok: false };
+
 export interface GetCollectorGateMessage {
   type: 'GET_COLLECTOR_GATE';
-  url?: string;
+  requestId: string;
+  routeGeneration: number;
 }
 
 export interface GetCollectorGateResponse {
   type: 'GET_COLLECTOR_GATE_RESPONSE';
+  approval?: DomApproval;
   leadsAllowed: boolean;
   mediaAllowed: boolean;
+  hydrationAllowed?: boolean;
+}
+
+export interface DomApproval {
+  requestId: string;
+  binding: string;
+  generation: number;
+  routeGeneration: number;
+  revision: number;
+  expiresAt: number;
+}
+
+export interface RecheckCollectorGateMessage {
+  type: 'RECHECK_COLLECTOR_GATE';
+  stage: 'read' | 'send';
+  approval: DomApproval;
+  leadsAllowed: boolean;
+  mediaAllowed: boolean;
+  hydrationAllowed: boolean;
+}
+
+export interface RecheckCollectorGateResponse {
+  type: 'RECHECK_COLLECTOR_GATE_RESPONSE';
+  allowed: boolean;
+  stage: 'read' | 'send';
+  requestId: string;
 }
 
 export interface DomLeadsCollectedMessage {
+  approval?: DomApproval;
   type: 'DOM_LEADS_COLLECTED';
   tabId?: number;
   isIncognito?: boolean;
@@ -134,17 +186,18 @@ export interface DomLeadsCollectedMessage {
       inputs?: Array<{ name?: string | undefined; type?: string | undefined }> | undefined;
     }>;
     iframes: Array<{ src: string; sandbox: string; allow: string }>;
-    scripts: Array<{ src: string; inlineContent?: string; sourceMappingURL?: string }>;
-    links: Array<{ href: string; rel?: string }>;
-    metaTags: Array<{ name: string; content: string; generator?: string }>;
+    scripts: Array<{ src: string; inlineContent?: string | undefined; sourceMappingURL?: string | undefined }>;
+    links: Array<{ href: string; rel?: string | undefined }>;
+    metaTags: Array<{ name: string; content: string; generator?: string | undefined }>;
     comments: string[];
     hydrationGlobals: {
-      nextData?: string;
-      nuxt?: string;
-      initialState?: string;
-      apolloState?: string;
-      env?: string;
+      nextData?: string | undefined;
+      nuxt?: string | undefined;
+      initialState?: string | undefined;
+      apolloState?: string | undefined;
+      env?: string | undefined;
     };
+    /** Validated lowercase hostnames extracted from PerformanceResourceTiming entries (never raw URLs, credentials, paths, queries, or fragments). */
     resourceTiming: string[];
     storageKeyNames: {
       localStorage: string[];
@@ -202,12 +255,16 @@ export interface MainWorldLeadsEventMessage {
 }
 
 export interface GetLeadsStateMessage {
+  protocol?: 1;
   type: 'GET_LEADS_STATE';
   tabId?: number | undefined;
   origin?: string | undefined;
 }
 
 export interface LeadStateUpdateMessage {
+  protocol?: 1;
+  unavailable?: true;
+  retention?: { total: number; pinned: number; notice: string; issue?: import('./local-status').SessionIssue };
   type: 'LEAD_STATE_UPDATE';
   tabId?: number | undefined;
   origin: string;
@@ -228,7 +285,7 @@ export interface LeadStateUpdateMessage {
 
 export interface MediaDismissActionMessage {
   type: 'MEDIA_DISMISS_ACTION';
-  action: 'dismiss' | 'restore' | 'clear_all';
+  action: 'dismiss' | 'restore' | 'clear_all' | 'detach_relation';
   tabId?: number | undefined;
   topOrigin?: string | undefined;
   resourceClass?: string | undefined;
@@ -244,9 +301,11 @@ export interface MediaDismissActionResponse {
 
 export interface LeadActionMessage {
   type: 'LEAD_ACTION';
+  tabId: number;
   leadId: string;
   action: 'pin' | 'unpin' | 'triage';
   triageState?: import('../leads/types').Lead['triageState'] | undefined;
+  triageReason?: import('../leads/types').Lead['triageReason'];
   pinned?: boolean | undefined;
   origin?: string | undefined;
 }
@@ -304,10 +363,71 @@ export interface HunterVerifyLeadResponse {
   verdict?: import('../leads/types').LeadVerdict | undefined;
 }
 
-export interface DevToolsLeadsCollectedMessage {
-  type: 'DEVTOOLS_LEADS_COLLECTED';
+/** Two explicit transient Authorization values for read-only, scope-rechecked comparison. */
+export interface HunterAuthCompareMessage {
+  type: 'HUNTER_AUTH_COMPARE';
+  targetUrl: string;
+  authorizationA: string;
+  authorizationB: string;
+  confirmedByUser: boolean;
+}
+
+export interface HunterAuthCompareResponse {
+  type: 'HUNTER_AUTH_COMPARE_RESPONSE';
+  result: import('../leads/verify/auth-comparison').AuthComparisonResult;
+}
+
+interface DevToolsSubmission {
   tabId?: number;
+  requestOrigin: string;
+  resource: string;
+  stamp: string;
+}
+
+export interface DevToolsLeadsCollectedMessage extends DevToolsSubmission {
+  type: 'DEVTOOLS_LEADS_COLLECTED';
   leads: import('../leads/types').Lead[];
+}
+
+export interface GetDevToolsCaptureGateMessage {
+  type: 'GET_DEVTOOLS_CAPTURE_GATE';
+  tabId: number;
+  requestOrigin: string;
+}
+
+export interface GetDevToolsCaptureGateResponse {
+  type: 'GET_DEVTOOLS_CAPTURE_GATE_RESPONSE';
+  allowed: boolean;
+}
+
+export interface GetDevToolsPolicySnapshotMessage {
+  type: 'GET_DEVTOOLS_POLICY_SNAPSHOT';
+  tabId: number;
+}
+
+export interface DevToolsPolicySnapshot {
+  stamp: string;
+  tabId: number;
+  tabOrigin: string;
+  navigationGeneration: number;
+  policyRevision: number;
+  settingsRevision: string;
+  permissionRevision: string;
+  profileRevision: string;
+  monitoringMode: 'off' | 'per-site' | 'all-sites';
+  broadGrantActive: boolean;
+  grantedOrigins: string[];
+  profileStatus: 'profile-not-configured' | 'profile-valid' | 'profile-unresolved';
+  scopeRules: Array<{ pattern: string; type: 'include' | 'exclude' }>;
+  isIncognito: boolean;
+  isRestricted: boolean;
+  pageCaptureAllowed: boolean;
+}
+
+export interface GetDevToolsPolicySnapshotResponse {
+  type: 'GET_DEVTOOLS_POLICY_SNAPSHOT_RESPONSE';
+  snapshot?: DevToolsPolicySnapshot;
+  denied: boolean;
 }
 
 export interface TriggerLeadsScanMessage {
@@ -372,6 +492,7 @@ export type ExtensionMessage =
   | PermissionsChangedMessage
   | SettingsChangedMessage
   | SettingsChangedResponse
+  | { type: 'PRIVACY_CHANGED' }
   | ServiceWorkerStatusMessage
   | MetaCspFoundMessage
   | SriScanMessage
@@ -381,9 +502,13 @@ export type ExtensionMessage =
   | GeneratePocResponse
   | ResetAllDataMessage
   | ResetAllDataResponse
+  | SessionHistoryMessage
   | GetCollectorGateMessage
   | GetCollectorGateResponse
+  | RecheckCollectorGateMessage
+  | RecheckCollectorGateResponse
   | DomLeadsCollectedMessage
+  | { type: 'COLLECTION_RECEIVED' }
   | MainWorldLeadsEventMessage
   | GetLeadsStateMessage
   | LeadStateUpdateMessage
@@ -399,6 +524,18 @@ export type ExtensionMessage =
   | HunterRunProbeResponse
   | HunterVerifyLeadMessage
   | HunterVerifyLeadResponse
+  | HunterAuthCompareMessage
+  | HunterAuthCompareResponse
+  | import('./reporting/disposition').DispositionRequest
+  | import('./reporting/disposition').DispositionReply
+  | { type: 'REVIEW_DATA_SYNC'; reply: import('./reporting/disposition').DispositionReply }
+  | GetDevToolsCaptureGateMessage
+  | GetDevToolsCaptureGateResponse
+  | GetDevToolsPolicySnapshotMessage
+  | { type: 'DEVTOOLS_ACCEPTED'; stamp: string; leads: import('../leads/types').Lead[] }
+  | GetDevToolsPolicySnapshotResponse
+  | (DevToolsSubmission & { type: 'VALIDATE_DEVTOOLS_SUBMISSION' })
+  | { type: 'DEVTOOLS_SUBMISSION_READY'; stamp: string }
   | DevToolsLeadsCollectedMessage
   | TriggerLeadsScanMessage
   | TriggerLeadsScanResponse

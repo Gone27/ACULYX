@@ -15,6 +15,13 @@
 import { describe, it, expect } from 'vitest';
 import { BroadcastCoalescer, WriteBatcher } from '../src/shared/coalescer';
 import { boundBodyByUtf8Bytes, detectBodyLeads, MAX_BODY_BYTES } from '../src/leads/detectors/f7-body';
+import {
+  computePairedShadowCost,
+  computePercentileStats,
+  computeRelativeChange,
+  computeRetainedMemory,
+  summarizePerformanceRuns,
+} from '../scripts/perf/summarize.mjs';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -311,5 +318,49 @@ describe('Performance & Bounds: F7 detectBodyLeads 512 KiB UTF-8 byte cap', () =
     expect(gql).toBeDefined();
     expect(gql?.doesNotProve.join(' ')).toContain('truncated');
     expect(gql?.url).not.toContain('secret=123');
+  });
+});
+
+describe('Performance Summarizer & Gate Formulas (V5 Section 4)', () => {
+  it('computes exact median, ceil(0.95*n) p95, relative change, retained memory, and paired negative deltas', () => {
+    // 25 samples -> p95 is 1-based position ceil(0.95*25)=24
+    const samples = Array.from({ length: 25 }, (_, i) => i + 1);
+    const stats = computePercentileStats(samples);
+    expect(stats).toEqual({ count: 25, median: 13, p95: 24, max: 25, min: 1 });
+
+    // Even count averages middle two
+    expect(computePercentileStats([10, 20, 30, 40]).median).toBe(25);
+
+    // Worked Section 4 example: baseline p95=40ms, candidate p95=50ms -> +25%
+    expect(computeRelativeChange(40, 50)).toEqual({ kind: 'percent', percent: 25, absoluteDiff: 10 });
+    expect(computeRelativeChange(0, 12)).toEqual({ kind: 'zero_baseline', percent: null, absoluteDiff: 12 });
+
+    expect(computeRetainedMemory(1000, 1450)).toBe(450);
+    expect(computeRetainedMemory(null, 1450)).toBe('unavailable');
+
+    const paired = computePairedShadowCost([10, 10, 10], [9, 11, 12]);
+    expect(paired.deltas).toEqual([-1, 1, 2]);
+    expect(paired.stats.min).toBe(-1);
+
+    const summary = summarizePerformanceRuns([
+      {
+        build_id: 'candidate-2.0.6',
+        browser: 'chromium',
+        workload: 'W2',
+        seed: 1,
+        run: 1,
+        sample: 1,
+        cold_or_warm: 'warm',
+        duration_ms: null,
+        bytes: null,
+        baseline_heap_bytes: null,
+        peak_heap_bytes: null,
+        settled_heap_bytes: null,
+        longest_task_ms: 60,
+        status: 'timeout',
+      },
+    ], { minWarmSamplesPerRun: 25 });
+    expect(summary.unverifiedCount).toBe(1);
+    expect(summary.gateViolations.some((g) => g.gate === 'long_tasks_over_50ms')).toBe(true);
   });
 });

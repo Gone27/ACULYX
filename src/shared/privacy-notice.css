@@ -1,0 +1,37 @@
+#privacy-notice {
+  flex: 0 0 auto;
+  max-height: 35vh;
+  overflow: auto;
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  background: var(--bg-card);
+  color: var(--text);
+  border-block-end: 1px solid var(--border);
+  border-inline-start: 4px solid var(--color-pass);
+}
+#privacy-notice[hidden] { display: none; }
+#privacy-notice.attention { border-inline-start-color: var(--sc-medium, #ffb74d); }
+#privacy-notice summary { cursor: pointer; padding: 9px 13px; font-weight: 650; }
+#privacy-notice :focus-visible { outline: 2px solid currentColor; outline-offset: -3px; }
+#privacy-notice > div { padding: 0 13px 10px; }
+#privacy-notice p { margin: 0 0 7px; }
+#privacy-notice .privacy-source {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 7px 0;
+  border-top: 1px solid var(--border);
+}
+#privacy-notice span { flex: 1 1 115px; min-width: 0; }
+#privacy-notice button {
+  color: inherit;
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+  padding: 7px 10px;
+  font: inherit;
+  border-radius: var(--radius);
+  cursor: pointer;
+}
+#privacy-notice button:hover { background: var(--bg-hover); }

@@ -133,10 +133,10 @@ describe('P1/P2 Cookie Security Rule Matrix', () => {
       expectedFails: ['COOK-005'],
     },
     {
-      name: 'prefix matching is case-sensitive: __host-sid does not trigger __Host- COOK-005',
+      name: 'prefix matching is ASCII case-insensitive per RFC 6265bis §5.4: __host-sid triggers __Host- COOK-005',
       cookie: makeCookie({ name: '__host-sid', domainAttributePresent: true, path: '/app', secure: true, httpOnly: true }),
       isHttps: true,
-      expectedFails: [],
+      expectedFails: ['COOK-005'],
     },
     {
       name: '__Secure- without Secure fires COOK-006',
@@ -265,8 +265,18 @@ describe('P1 CACHE-001 Header & Cookie Matrix', () => {
       expectedCache001: false,
     },
     {
-      name: 'Quoted directive no-cache="Set-Cookie" exempts response',
+      name: 'Quoted directive no-cache="Set-Cookie" does not prevent cache storage and fires CACHE-001',
       rawHeaders: [{ name: 'Cache-Control', value: 'public, no-cache="Set-Cookie"' }, sensitiveRaw],
+      expectedCache001: true,
+    },
+    {
+      name: 'Cache-Control: no-cache alone allows shared storage with revalidation and fires CACHE-001',
+      rawHeaders: [{ name: 'Cache-Control', value: 'no-cache' }, sensitiveRaw],
+      expectedCache001: true,
+    },
+    {
+      name: 'Cache-Control: private setting sensitive cookie passes shared-cache check',
+      rawHeaders: [{ name: 'Cache-Control', value: 'private' }, sensitiveRaw],
       expectedCache001: false,
     },
     {
@@ -448,9 +458,12 @@ describe('P1 CSP & XFO Interaction Matrix', () => {
     }));
     expect(wildcardFraming.findings.some((f) => f.ruleId === 'CSP-005W')).toBe(true);
 
-    // XFO-001 is skipped when CSP already defines frame-ancestors
-    const xfoWithFrameAncestors = checkXfo(makeHop('https://app.example/', {}), wildcardFraming.directives);
-    expect(xfoWithFrameAncestors).toEqual([]);
+    // XFO-001 is skipped only when CSP defines a restrictive frame-ancestors policy (not frame-ancestors *)
+    const xfoWithWildcardFrameAncestors = checkXfo(makeHop('https://app.example/', {}), wildcardFraming.directives);
+    expect(xfoWithWildcardFrameAncestors.some((f) => f.ruleId === 'XFO-001')).toBe(true);
+
+    const xfoWithStrictFrameAncestors = checkXfo(makeHop('https://app.example/', {}), withNonce.directives);
+    expect(xfoWithStrictFrameAncestors).toEqual([]);
   });
 
   it('handles malformed CSP strings gracefully without throwing', () => {

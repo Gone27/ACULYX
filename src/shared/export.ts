@@ -1,4 +1,4 @@
-import type { TabState, Finding, CoverageInfo, CookieRecord, ApiEndpointState } from './types';
+import type { TabState, Finding, CoverageInfo, ApiEndpointState } from './types';
 import { sanitizeUrlForStorage, sanitizeCspPolicyForStorage } from '../rules/utils';
 import { redactAllSecrets } from './reporting/report-builder';
 
@@ -37,13 +37,31 @@ export interface SarifLog {
   }>;
 }
 
-/**
- * Recursively sanitizes finding text, evidence, URLs, and metadata before export sinks.
- * Ensures canary tokens and raw secret strings never leak into JSON, Markdown, or SARIF.
- */
+// Keep only named scalar fields. Never spread stored objects into a report.
+// A nested object in a primitive slot may contain arbitrary extra data.
+function fields<T extends object, K extends keyof T>(value: T, ...keys: K[]): Pick<T, K> {
+  const result = {} as Pick<T, K>;
+  for (const key of keys) {
+    const item = value?.[key];
+    if (item === null || typeof item === 'boolean' || typeof item === 'number' || typeof item === 'string') {
+      result[key] = item;
+    }
+  }
+  return result;
+}
+
+function reportOrigin(value: string): string {
+  try {
+    const parsed = new URL(value);
+    return /^https?:$/.test(parsed.protocol) ? parsed.origin : '';
+  } catch {
+    return '';
+  }
+}
+
 export function sanitizeFindingForExport(finding: Finding): Finding {
   const sanitized: Finding = {
-    ...finding,
+    ...fields(finding, 'ruleId', 'category', 'severity', 'confidence', 'provenance', 'outcome', 'scoreEligible', 'scopeStatus'),
     title: redactAllSecrets(finding.title ?? ''),
     evidence: redactAllSecrets(finding.evidence ?? ''),
     recommendation: redactAllSecrets(finding.recommendation ?? ''),
@@ -66,124 +84,57 @@ export function sanitizeFindingForExport(finding: Finding): Finding {
   return sanitized;
 }
 
-interface ExtensibleState {
-  notes?: unknown;
+export function sanitizeTrustForExport(source: TabState['subdomainTrust']): TabState['subdomainTrust'] {
+  return {
+    hasEscalationPath: source?.hasEscalationPath === true,
+    vectors: Array.isArray(source?.vectors)
+      ? source.vectors.map(v => ({
+          ...fields(v, 'risk', 'present'),
+          id: redactAllSecrets(v.id ?? ''),
+          label: redactAllSecrets(v.label ?? ''),
+          detail: redactAllSecrets(v.detail ?? ''),
+        }))
+      : [],
+  };
 }
 
-interface ExtensibleHop {
-  notes?: unknown;
-}
-
-interface ExtensibleVector {
-  extra?: unknown;
-  notes?: unknown;
-}
-
-interface ExtensibleLedgerEntry {
-  action?: unknown;
-}
-
-interface ExtensibleBreakdown {
-  notes?: unknown;
-  description?: unknown;
-}
-
-/**
- * Creates a sanitized deep clone of TabState ensuring all URLs, serviceWorkerUrl,
- * metaCspPolicies, findings, origin, and coverage ledger entries are sanitized without sensitive query params,
- * credentials, or opaque tokens.
- */
+/** Export selected metadata only. Omit header contents and arbitrary extension fields. */
 export function sanitizeStateForExport(state: TabState): TabState {
   const cloned: TabState = {
-    ...state,
-    origin: redactAllSecrets(state.origin ?? ''),
+    coverage: reportCoverage(state.coverage),
+    ...fields(state, 'tabId', 'grade', 'score', 'qualityScore', 'qualityGrade', 'scoreVersion',
+      'monitoredByUser', 'updatedAt', 'navigationGeneration', 'isIncognito', 'scopeStatus'),
+    origin: reportOrigin(state.origin),
     url: sanitizeUrlForStorage(state.url),
     cookies: Array.isArray(state.cookies)
-      ? state.cookies.map((c) => {
-          const copy = { ...c } as CookieRecord & { value?: unknown };
-          delete copy.value;
-          return copy;
-        })
+      ? state.cookies.map(c => ({
+          ...fields(c, 'domainAttributePresent', 'pathAttributePresent', 'secure', 'httpOnly', 'sameSite',
+            'session', 'expiresAt', 'partitioned', 'setByJs', 'isThirdParty', 'evidenceSource'),
+          name: redactAllSecrets(c.name ?? ''),
+          domain: redactAllSecrets(c.domain ?? ''),
+          path: sanitizeUrlForStorage(c.path),
+          ...(typeof c.setterUrl === 'string' ? { setterUrl: sanitizeUrlForStorage(c.setterUrl) } : {}),
+        }))
       : [],
     findings: Array.isArray(state.findings) ? state.findings.map(sanitizeFindingForExport) : [],
     hops: Array.isArray(state.hops)
-      ? state.hops.map((h) => {
-          const sanitizedHeaders: Record<string, string> = {};
-          if (typeof h.headers === 'object' && h.headers !== null) {
-            for (const [k, v] of Object.entries(h.headers)) {
-              sanitizedHeaders[redactAllSecrets(k)] = redactAllSecrets(typeof v === 'string' ? v : String(v));
-            }
-          }
-          const sanitizedRawHeaders = Array.isArray(h.rawHeaders)
-            ? h.rawHeaders.map((rh) => ({
-                name: redactAllSecrets(rh.name ?? ''),
-                value: redactAllSecrets(rh.value ?? ''),
-              }))
-            : [];
-          const hopExt = h as ExtensibleHop;
-          const hopNotes = typeof hopExt.notes === 'string' ? redactAllSecrets(hopExt.notes) : undefined;
-          return {
-            ...h,
-            url: sanitizeUrlForStorage(h.url),
-            headers: sanitizedHeaders,
-            rawHeaders: sanitizedRawHeaders,
-            ...(hopNotes !== undefined ? { notes: hopNotes } : {}),
-          };
-        })
+      ? state.hops.map(h => ({
+          ...fields(h, 'requestMethod', 'requestId', 'status', 'fromCache', 'isHstsUpgrade', 'capturedAt',
+            'headersDiffer', 'timestamp', 'redirectCount', 'generation', 'isSubFrame'),
+          url: sanitizeUrlForStorage(h.url),
+          headers: {},
+          rawHeaders: [],
+        }))
       : [],
     scoreBreakdown: Array.isArray(state.scoreBreakdown)
-      ? state.scoreBreakdown.map((sb) => {
-          const item: Record<string, unknown> = {
-            ruleId: sb.ruleId,
-            title: redactAllSecrets(sb.title ?? ''),
-            severity: sb.severity,
-            weight: sb.weight,
-            penalty: sb.penalty,
-            ...(sb.rawWeight !== undefined ? { rawWeight: sb.rawWeight } : {}),
-            ...(sb.appliedPenalty !== undefined ? { appliedPenalty: sb.appliedPenalty } : {}),
-            ...(sb.cacheDiscount !== undefined ? { cacheDiscount: sb.cacheDiscount } : {}),
-            ...(sb.fromCache !== undefined ? { fromCache: sb.fromCache } : {}),
-          };
-          const sbExt = sb as ExtensibleBreakdown;
-          if (typeof sbExt.notes === 'string') {
-            item.notes = redactAllSecrets(sbExt.notes);
-          }
-          if (typeof sbExt.description === 'string') {
-            item.description = redactAllSecrets(sbExt.description);
-          }
-          return item as unknown as import('./types').ScoreBreakdown;
-        })
+      ? state.scoreBreakdown.map(sb => ({
+          ...fields(sb, 'ruleId', 'severity', 'weight', 'penalty', 'rawWeight', 'appliedPenalty', 'cacheDiscount', 'fromCache'),
+          title: redactAllSecrets(sb.title ?? ''),
+        }))
       : [],
-    subdomainTrust: {
-      ...state.subdomainTrust,
-      vectors: Array.isArray(state.subdomainTrust?.vectors)
-        ? state.subdomainTrust.vectors.map((v) => {
-            const sanitizedVector: Record<string, unknown> = {
-              id: redactAllSecrets(v.id ?? ''),
-              label: redactAllSecrets(v.label ?? ''),
-              detail: redactAllSecrets(v.detail ?? ''),
-              risk: v.risk,
-              present: v.present,
-            };
-            const vExt = v as ExtensibleVector;
-            if (typeof vExt.extra === 'string') {
-              sanitizedVector.extra = redactAllSecrets(vExt.extra);
-            } else if (typeof vExt.extra === 'object' && vExt.extra !== null) {
-              sanitizedVector.extra = redactAllSecrets(JSON.stringify(vExt.extra));
-            }
-            if (typeof vExt.notes === 'string') {
-              sanitizedVector.notes = redactAllSecrets(vExt.notes);
-            }
-            return sanitizedVector as unknown as import('./types').SubdomainTrustVector;
-          })
-        : [],
-    },
+    subdomainTrust: sanitizeTrustForExport(state.subdomainTrust),
   };
 
-  const stateExt = state as ExtensibleState;
-  if (typeof stateExt.notes === 'string') {
-    (cloned as unknown as Record<string, unknown>).notes = redactAllSecrets(stateExt.notes);
-  }
   if (typeof state.scopeReason === 'string') {
     cloned.scopeReason = redactAllSecrets(state.scopeReason);
   }
@@ -195,10 +146,12 @@ export function sanitizeStateForExport(state: TabState): TabState {
     const sanitizedApi = new Map<string, ApiEndpointState>();
     for (const [key, val] of state.apiEndpoints.entries()) {
       sanitizedApi.set(sanitizeUrlForStorage(key), {
-        ...val,
+        isFirstParty: val.isFirstParty === true,
         normalizedPath: sanitizeUrlForStorage(val.normalizedPath),
         lastHop: {
-          ...val.lastHop,
+          ...fields(val.lastHop, 'requestId', 'tabId', 'method', 'status', 'isThirdParty', 'timestamp', 'fromCache', 'generation'),
+          headers: {},
+          rawHeaders: [],
           url: sanitizeUrlForStorage(val.lastHop.url),
           normalizedPath: sanitizeUrlForStorage(val.lastHop.normalizedPath),
         },
@@ -208,42 +161,36 @@ export function sanitizeStateForExport(state: TabState): TabState {
     cloned.apiEndpoints = sanitizedApi;
   }
 
-  const cov: CoverageInfo = {
-    ...state.coverage,
-    serviceWorkerUrl:
-      typeof state.coverage?.serviceWorkerUrl === 'string' && state.coverage.serviceWorkerUrl.length > 0
-        ? sanitizeUrlForStorage(state.coverage.serviceWorkerUrl)
-        : null,
-    metaCspPolicies: Array.isArray(state.coverage?.metaCspPolicies)
-      ? state.coverage.metaCspPolicies.map((p) => sanitizeCspPolicyForStorage(p))
-      : [],
-    blindSpots: Array.isArray(state.coverage?.blindSpots)
-      ? state.coverage.blindSpots.map((spot) => redactAllSecrets(spot))
-      : [],
-  };
-  if (Array.isArray(state.coverage?.ledger)) {
-    cov.ledger = state.coverage.ledger.map((entry) => {
-      const sanitizedEntry: Record<string, unknown> = {
-        ...entry,
-        url: sanitizeUrlForStorage(entry.url),
-      };
-      if (typeof entry.notes === 'string') {
-        sanitizedEntry.notes = redactAllSecrets(entry.notes);
-      }
-      const entryExt = entry as ExtensibleLedgerEntry;
-      if (typeof entryExt.action === 'string') {
-        sanitizedEntry.action = redactAllSecrets(entryExt.action);
-      }
-      return sanitizedEntry as unknown as import('./types').CoverageLedgerEntry;
-    });
-  }
-  cloned.coverage = cov;
-
   return cloned;
 }
 
+function reportCoverage(coverage: CoverageInfo): CoverageInfo {
+  const cov: CoverageInfo = {
+    ...fields(coverage, 'hopsExpected', 'hopsCaptured', 'hasCache', 'hasServiceWorker',
+      'serviceWorkerStatus', 'isRestricted', 'metaCspFound'),
+    serviceWorkerUrl:
+      typeof coverage?.serviceWorkerUrl === 'string' && coverage.serviceWorkerUrl.length > 0
+        ? sanitizeUrlForStorage(coverage.serviceWorkerUrl)
+        : null,
+    metaCspPolicies: Array.isArray(coverage?.metaCspPolicies)
+      ? coverage.metaCspPolicies.map((p) => sanitizeCspPolicyForStorage(p))
+      : [],
+    blindSpots: Array.isArray(coverage?.blindSpots)
+      ? coverage.blindSpots.map((spot) => redactAllSecrets(spot))
+      : [],
+  };
+  if (Array.isArray(coverage?.ledger)) {
+    cov.ledger = coverage.ledger.map(entry => ({
+      ...fields(entry, 'type', 'source', 'status', 'timestamp'),
+      url: sanitizeUrlForStorage(entry.url),
+      ...(typeof entry.notes === 'string' ? { notes: redactAllSecrets(entry.notes) } : {}),
+    }));
+  }
+  return cov;
+}
+
 /**
- * Generates a SARIF 2.1.0 document from TabState with guaranteed sanitization of all URLs.
+ * Generates a SARIF 2.1.0 document from TabState using the shared report projection.
  */
 export function generateSarif(state: TabState): SarifLog {
   const sanitized = sanitizeStateForExport(state);

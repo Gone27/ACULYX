@@ -20,8 +20,28 @@ import {
 
 const sender = { url: 'chrome-extension://abcdef/src/sidepanel/sidepanel.html' };
 const TOKEN = 'ghp_012345678901234567890123456789012345';
-const ENABLED_SETTINGS = { ...DEFAULT_SETTINGS, credentialLivenessEnabled: true };
-const DISABLED_SETTINGS = { ...DEFAULT_SETTINGS, credentialLivenessEnabled: false };
+const TEST_SCOPE_PROFILES = [
+  {
+    id: 'prof-cred-test',
+    name: 'Cred Test Scope',
+    rules: [
+      { id: 'r1', type: 'include' as const, pattern: '*.example.com' },
+      { id: 'r2', type: 'include' as const, pattern: 'example.com' },
+    ],
+  },
+];
+const ENABLED_SETTINGS = {
+  ...DEFAULT_SETTINGS,
+  credentialLivenessEnabled: true,
+  activeScopeProfileId: 'prof-cred-test',
+  scopeProfiles: TEST_SCOPE_PROFILES,
+};
+const DISABLED_SETTINGS = {
+  ...DEFAULT_SETTINGS,
+  credentialLivenessEnabled: false,
+  activeScopeProfileId: 'prof-cred-test',
+  scopeProfiles: TEST_SCOPE_PROFILES,
+};
 
 const lead = (id: string, scopeStatus: Lead['scopeStatus']): Lead => ({
   id,
@@ -147,34 +167,83 @@ describe('credential liveness authorization gate', () => {
     expect(globalSecretCandidateStore.getCandidate('L-THROWS')).toBeDefined();
   });
 
-  it('refuses unknown scope without sending anything or consuming the candidate', async () => {
-    globalLeadStore.addLead(lead('L1', 'unknown'));
+  it('refuses planning when live target scope is unknown or out-of-scope even if lead.scopeStatus is stale in-scope (LEAD-01)', async () => {
+    const unknownTargetLead = {
+      ...lead('L1', 'in-scope'),
+      origin: 'https://unmatched.other.test',
+      url: 'https://unmatched.other.test/b.js',
+    };
+    globalLeadStore.addLead(unknownTargetLead);
     globalSecretCandidateStore.addCandidate('L1', 'github', 'ghp', TOKEN);
-    const plan = await handlePlanCredentialCheck('L1', sender, { settings: ENABLED_SETTINGS });
+
+    const noProfileSettings = { ...DEFAULT_SETTINGS, credentialLivenessEnabled: true };
+    const planNoProfile = await handlePlanCredentialCheck('L1', sender, { settings: noProfileSettings });
+    expect(planNoProfile.success).toBe(false);
+    expect(planNoProfile.error).toMatch(/in-scope/i);
+
+    const planUnmatched = await handlePlanCredentialCheck('L1', sender, { settings: ENABLED_SETTINGS });
+    expect(planUnmatched.success).toBe(false);
+    expect(planUnmatched.error).toMatch(/in-scope/i);
+    expect(globalSecretCandidateStore.getCandidate('L1')).toBeDefined();
+  });
+
+  it('aborts after planning and after async permission resolution if target scope changes, without consuming candidate (LEAD-01)', async () => {
+    globalLeadStore.addLead(lead('L-SHIFT', 'in-scope'));
+    globalSecretCandidateStore.addCandidate('L-SHIFT', 'github', 'ghp', TOKEN);
+
+    const plan = await handlePlanCredentialCheck('L-SHIFT', sender, { settings: ENABLED_SETTINGS });
     expect(plan.success).toBe(true);
+    const planId = plan.plan?.planId ?? '';
+
     const fetchFn = vi.fn();
-    const res = await handleConfirmCredentialCheck(
+    // Phase A: Scope changes between plan and confirm
+    const outOfScopeSettings = {
+      ...ENABLED_SETTINGS,
+      scopeProfiles: [
+        {
+          id: 'prof-cred-test',
+          name: 'Narrowed Scope',
+          rules: [{ id: 'r1', type: 'include' as const, pattern: 'other.example.net' }],
+        },
+      ],
+    };
+    const shiftedRes = await handleConfirmCredentialCheck(
       {
         type: 'CONFIRM_CREDENTIAL_CHECK',
-        leadId: 'L1',
-        planId: plan.plan?.planId ?? '',
+        leadId: 'L-SHIFT',
+        planId,
         confirmedByUser: true,
         affirmAuthorized: true,
       } as never,
       sender,
-      { fetchFn: fetchFn as never, checkPermission: () => Promise.resolve(true), settings: ENABLED_SETTINGS }
+      { fetchFn: fetchFn as never, checkPermission: () => Promise.resolve(true), settings: outOfScopeSettings }
     );
-    expect(res.success).toBe(false);
-    expect(res.error).toMatch(/in scope/);
+    expect(shiftedRes.success).toBe(false);
+    expect(shiftedRes.error).toMatch(/in-scope/i);
     expect(fetchFn).not.toHaveBeenCalled();
-    expect(globalSecretCandidateStore.getCandidate('L1')).toBeDefined(); // not destroyed by the refusal
-  });
+    expect(globalSecretCandidateStore.getCandidate('L-SHIFT')).toBeDefined();
 
-  it('never plans a check for an out-of-scope lead (the store does not keep it)', async () => {
-    globalLeadStore.addLead(lead('L3', 'out-of-scope'));
-    globalSecretCandidateStore.addCandidate('L3', 'github', 'ghp', TOKEN);
-    const plan = await handlePlanCredentialCheck('L3', sender, { settings: ENABLED_SETTINGS });
-    expect(plan.success).toBe(false);
+    // Phase B: Scope was valid initially, then changed DURING async permission approval
+    let calls = 0;
+    const asyncSettings = () => {
+      calls++;
+      return Promise.resolve(calls === 1 ? ENABLED_SETTINGS : outOfScopeSettings);
+    };
+    const midFlightRes = await handleConfirmCredentialCheck(
+      {
+        type: 'CONFIRM_CREDENTIAL_CHECK',
+        leadId: 'L-SHIFT',
+        planId,
+        confirmedByUser: true,
+        affirmAuthorized: true,
+      } as never,
+      sender,
+      { fetchFn: fetchFn as never, checkPermission: () => Promise.resolve(true), getSettings: asyncSettings }
+    );
+    expect(midFlightRes.success).toBe(false);
+    expect(midFlightRes.error).toMatch(/changed before execution/i);
+    expect(fetchFn).not.toHaveBeenCalled();
+    expect(globalSecretCandidateStore.getCandidate('L-SHIFT')).toBeDefined();
   });
 
   it('plan ids are unpredictable and carry no timestamp', async () => {

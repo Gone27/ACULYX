@@ -896,8 +896,8 @@ describe('Phase 1 Matrix: Invariant Checks & Commercial Branding Audit', () => {
       const expectedEvaluationSymbols = [
         { file: 'src/sidepanel/sidepanel.html', symbol: 'eval-banner' },
         { file: 'src/sidepanel/sidepanel.ts', symbol: 'evalBanner' },
-        { file: 'src/sidepanel/sidepanel.ts', symbol: 'tier-badge evaluation' },
-        { file: 'src/sidepanel/sidepanel.ts', symbol: 'tier-badge standard' },
+        { file: 'src/sidepanel/settings-full.ts', symbol: "tierBadge.classList.toggle('evaluation'" },
+        { file: 'src/sidepanel/settings-full.ts', symbol: "tierBadge.classList.toggle('standard'" },
         { file: 'src/sidepanel/sidepanel.css', symbol: 'eval-banner' },
         { file: 'src/sidepanel/sidepanel.css', symbol: '.tier-badge.evaluation' },
         { file: 'src/sidepanel/sidepanel.css', symbol: '.tier-badge.standard' },

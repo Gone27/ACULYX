@@ -22,21 +22,29 @@ import {
   mapClassToQuotaBucket,
   selectPrimaryRuleFromMatches,
 } from '../detectors/media-classifier';
+import {
+  correlateMediaObservations,
+  type MediaCorrelationEntry,
+} from '../detectors/media-correlation';
+import { readExplanation } from '../explanation';
 import { verifyLeadPassive } from '../verify/passive';
 import {
   MEDIA_SPEC_VERSION,
   MEDIA_DISMISSAL_TTL_MS,
   MEDIA_LIMITS,
-  MEDIA_CSS_URL_SUPPORTED,
+  MEDIA_UNSUPPORTED_SOURCES,
   VALID_MEDIA_OBSERVED_VIA,
   VALID_MEDIA_OBSERVATION_KINDS,
   VALID_MEDIA_RELATION_TYPES,
   VALID_MEDIA_RELATION_STRENGTHS,
   VALID_MEDIA_SIGNED_FAMILIES,
   type MediaCoverageSummary,
+  type MediaObservedVia,
   type MediaDismissalRecord,
   type MediaObservationMetadata,
   type MediaQuotaBucket,
+  type MediaSourceLedger,
+  type RawDomResourceCandidate,
 } from '../media-contracts';
 import type { Lead } from '../types';
 
@@ -48,9 +56,19 @@ interface TabMediaDocumentBucket {
   origin: string;
   documentGeneration: number;
   routeGeneration: number;
+  rawAttempted: number;
   rawObserved: number;
+  rawImageProcessed: number;
   collectorDropped: number;
+  collectorDropsBySource: Partial<Record<MediaObservedVia, number>>;
   admissionDroppedByClass: Record<MediaQuotaBucket, number>;
+  sourceLedger: MediaSourceLedger;
+  workerRejected: number;
+  duplicateMerged: number;
+  newAdmitted: number;
+  evictedByQuota: number;
+  detachedRelationKeys: Set<string>;
+  correlationHints: Map<string, { groupId?: string | undefined; relationHint?: RawDomResourceCandidate['relationHint']; etagDigest?: string | undefined }>;
   timingBufferFull: boolean;
   isIncognito: boolean;
   /** Map keyed by sanitized identity -> lead + unique transient variant hashes (kept only in RAM, strictly bounded <= 500). */
@@ -317,6 +335,9 @@ function mergeLeadIntoExisting(
     existingObs.relationType = incomingObs.relationType;
     existingObs.relationStrength = incomingObs.relationStrength;
     existingObs.relatedSanitizedUrl = incomingObs.relatedSanitizedUrl;
+    if (incomingObs.relationGroupId !== undefined) {
+      existingObs.relationGroupId = incomingObs.relationGroupId;
+    }
   }
 
   // Merge matchedRules and recompute deterministic primary rule, potential, confidence, excerpt & verdict
@@ -330,10 +351,13 @@ function mergeLeadIntoExisting(
   existingObs.matchedRules = mergedSelection.matchedRules.slice(0, 12);
 
   baseLead.ruleId = mergedSelection.primaryRuleId;
+  baseLead.explain = readExplanation(incomingLead.explain ?? baseLead.explain, baseLead.ruleId);
   baseLead.potential = mergedSelection.potential;
   baseLead.confidence = existingObs.classificationConflict === true
     ? 0.55
-    : (existingObs.mimeType !== undefined ? 0.9 : 0.8);
+    : (existingObs.resourceClass === 'archive' || existingObs.resourceClass === 'config'
+        ? 0.65
+        : (existingObs.mimeType !== undefined ? 0.9 : 0.8));
   baseLead.tags = Array.from(new Set([...baseLead.tags, ...incomingLead.tags])).sort().slice(0, 20);
   baseLead.needs = Array.from(new Set([...baseLead.needs, ...incomingLead.needs])).sort();
   baseLead.doesNotProve = Array.from(new Set([...baseLead.doesNotProve, ...incomingLead.doesNotProve])).sort();
@@ -438,9 +462,19 @@ export class MediaInventoryStore {
           origin,
           documentGeneration,
           routeGeneration,
+          rawAttempted: 0,
           rawObserved: 0,
+          rawImageProcessed: 0,
           collectorDropped: 0,
+          collectorDropsBySource: {},
           admissionDroppedByClass: createEmptyClassCounts(),
+          sourceLedger: {},
+          workerRejected: 0,
+          duplicateMerged: 0,
+          newAdmitted: 0,
+          evictedByQuota: 0,
+          detachedRelationKeys: new Set(),
+          correlationHints: new Map(),
           timingBufferFull: false,
           isIncognito,
           items: new Map(),
@@ -476,9 +510,19 @@ export class MediaInventoryStore {
       origin,
       documentGeneration,
       routeGeneration,
+      rawAttempted: 0,
       rawObserved: 0,
+      rawImageProcessed: 0,
       collectorDropped: 0,
+      collectorDropsBySource: {},
       admissionDroppedByClass: createEmptyClassCounts(),
+      sourceLedger: {},
+      workerRejected: 0,
+      duplicateMerged: 0,
+      newAdmitted: 0,
+      evictedByQuota: 0,
+      detachedRelationKeys: new Set(),
+      correlationHints: new Map(),
       timingBufferFull: false,
       isIncognito,
       items: new Map(),
@@ -488,7 +532,36 @@ export class MediaInventoryStore {
     return bucket;
   }
 
-  /** Ingests classified/correlated F8 media leads for a document, enforcing cumulative per-document & per-class admission quotas. */
+  /**
+   * Checks remaining cumulative document-generation raw processing budget and image-class headroom
+   * before expensive classification/correlation across SPA routes.
+   */
+  public peekDocumentWorkBudget(params: {
+    tabId: number;
+    origin: string;
+    documentGeneration: number;
+    routeGeneration: number;
+    isIncognito?: boolean | undefined;
+  }): { rejectedStale: boolean; remainingTotal: number; remainingImages: number } {
+    const bucket = this.getOrResetBucket(
+      params.tabId,
+      params.origin,
+      params.documentGeneration,
+      params.routeGeneration,
+      params.isIncognito === true,
+    );
+    if (!bucket) {
+      return { rejectedStale: true, remainingTotal: 0, remainingImages: 0 };
+    }
+    const remainingTotal = Math.max(0, MEDIA_LIMITS.maxRawPerDocument - bucket.rawObserved);
+    const remainingImages = Math.max(
+      0,
+      Math.min(remainingTotal, MEDIA_LIMITS.rawImageWorkCapPerDocument - bucket.rawImageProcessed),
+    );
+    return { rejectedStale: false, remainingTotal, remainingImages };
+  }
+
+  /** Ingests classified/correlated F8 media leads for a document, enforcing cumulative per-document work & per-class admission quotas. */
   public ingestDocumentBatch(params: {
     tabId: number;
     origin: string;
@@ -496,9 +569,20 @@ export class MediaInventoryStore {
     routeGeneration: number;
     rawCandidateCount: number;
     collectorDropped: number;
+    collectorDropsBySource?: Partial<Record<MediaObservedVia, number>> | undefined;
+    imageDrops?: number | undefined;
     timingBufferFull?: boolean | undefined;
     isIncognito?: boolean | undefined;
-    entries: Array<{ lead: Lead; variantHash: string }>;
+    preDroppedByClass?: Partial<Record<MediaQuotaBucket, number>> | undefined;
+    sourceLedger?: MediaSourceLedger | undefined;
+    workerRejected?: number | undefined;
+    entries: Array<{
+      lead: Lead;
+      variantHash: string;
+      groupId?: string | undefined;
+      relationHint?: RawDomResourceCandidate['relationHint'];
+      etagDigest?: string | undefined;
+    }>;
   }): { rejectedStale: boolean } {
     const {
       tabId,
@@ -509,26 +593,100 @@ export class MediaInventoryStore {
       collectorDropped,
       timingBufferFull = false,
       isIncognito = false,
+      preDroppedByClass,
       entries,
     } = params;
 
     const bucket = this.getOrResetBucket(tabId, origin, documentGeneration, routeGeneration, isIncognito);
     if (!bucket) return { rejectedStale: true };
 
-    bucket.rawObserved += Math.max(0, rawCandidateCount);
-    bucket.collectorDropped += Math.max(0, collectorDropped);
+    const safeCollectorDropped = Math.max(0, collectorDropped);
+    const preDroppedSum = preDroppedByClass !== undefined
+      ? Object.values(preDroppedByClass).reduce((sum, n) => sum + Math.max(0, n ?? 0), 0)
+      : 0;
+    const incomingAttempted = Math.max(rawCandidateCount, entries.length + preDroppedSum + safeCollectorDropped);
+    let unassigned = safeCollectorDropped;
+    for (const source of VALID_MEDIA_OBSERVED_VIA) {
+      const key = source as MediaObservedVia;
+      const count = params.collectorDropsBySource?.[key];
+      if (typeof count !== 'number' || !Number.isSafeInteger(count) || count <= 0) continue;
+      const accepted = Math.min(count, unassigned);
+      bucket.collectorDropsBySource[key] = (bucket.collectorDropsBySource[key] ?? 0) + accepted;
+      unassigned -= accepted;
+    }
+    bucket.rawAttempted += incomingAttempted;
+    bucket.collectorDropped += safeCollectorDropped;
+    // The collector knows the image hint only. Avoid inferring other classes from unread items.
+    const images = typeof params.imageDrops === 'number' && Number.isSafeInteger(params.imageDrops)
+      ? Math.min(safeCollectorDropped, Math.max(0, params.imageDrops)) : 0;
+    bucket.admissionDroppedByClass.images += images;
+    bucket.admissionDroppedByClass.unknownOther += safeCollectorDropped - images;
     if (timingBufferFull) bucket.timingBufferFull = true;
+    if (typeof params.workerRejected === 'number' && Number.isSafeInteger(params.workerRejected) && params.workerRejected > 0) {
+      bucket.workerRejected += params.workerRejected;
+    }
+    if (params.sourceLedger !== undefined) {
+      for (const [srcKey, entry] of Object.entries(params.sourceLedger)) {
+        const src = srcKey as MediaObservedVia;
+        if (!VALID_MEDIA_OBSERVED_VIA.has(src) || entry === undefined) continue;
+        const acc = bucket.sourceLedger[src] ?? {
+          visited: 0, invalid: 0, unsupported: 0, exactRepeat: 0, budgetDrop: 0, admitted: 0,
+        };
+        acc.visited += Math.max(0, entry.visited);
+        acc.invalid += Math.max(0, entry.invalid);
+        acc.unsupported += Math.max(0, entry.unsupported);
+        acc.exactRepeat += Math.max(0, entry.exactRepeat);
+        acc.budgetDrop += Math.max(0, entry.budgetDrop);
+        acc.admitted += Math.max(0, entry.admitted);
+        bucket.sourceLedger[src] = acc;
+      }
+    }
+
+    if (preDroppedByClass !== undefined) {
+      for (const bucketKey of Object.keys(bucket.admissionDroppedByClass) as MediaQuotaBucket[]) {
+        const dropped = preDroppedByClass[bucketKey] ?? 0;
+        if (dropped > 0) {
+          bucket.admissionDroppedByClass[bucketKey] += dropped;
+        }
+      }
+    }
 
     const pendingNew: Array<{ key: string; lead: Lead; variants: Set<string> }> = [];
     const seenNewKeys = new Set<string>();
 
-    for (const { lead, variantHash } of entries) {
+    for (const entryItem of entries) {
+      const { lead, variantHash, groupId, relationHint, etagDigest } = entryItem;
       const obs = sanitizeMediaObservation(lead.mediaObservation, { includeIdentity: true });
       if (!obs) continue;
+
+      const clsBucket = mapClassToQuotaBucket(String(obs.resourceClass ?? 'unknown'));
+      if (bucket.rawObserved >= MEDIA_LIMITS.maxRawPerDocument) {
+        bucket.admissionDroppedByClass[clsBucket] += 1;
+        continue;
+      }
+      if (clsBucket === 'images' && bucket.rawImageProcessed >= MEDIA_LIMITS.rawImageWorkCapPerDocument) {
+        bucket.admissionDroppedByClass.images += 1;
+        continue;
+      }
+
+      bucket.rawObserved += 1;
+      if (clsBucket === 'images') {
+        bucket.rawImageProcessed += 1;
+      }
+
       const key = obs.identity ?? lead.id;
       const existing = bucket.items.get(key);
       if (existing !== undefined) {
+        bucket.duplicateMerged += 1;
         mergeLeadIntoExisting(existing, lead, obs, variantHash);
+        const priorHint = bucket.correlationHints.get(key);
+        if (groupId !== undefined || relationHint !== undefined || etagDigest !== undefined) {
+          bucket.correlationHints.set(key, {
+            groupId: groupId ?? priorHint?.groupId,
+            relationHint: relationHint ?? priorHint?.relationHint,
+            etagDigest: etagDigest ?? priorHint?.etagDigest,
+          });
+        }
         continue;
       }
 
@@ -543,6 +701,7 @@ export class MediaInventoryStore {
           : undefined;
       const cleanLead: Lead = {
         ...lead,
+        explain: readExplanation(lead.explain, lead.ruleId),
         family: 'F8',
         subtype: typeof lead.subtype === 'string' && lead.subtype.length > 0 ? lead.subtype : 'media-resource',
         resourceClass: obs.resourceClass,
@@ -565,11 +724,16 @@ export class MediaInventoryStore {
         ? pendingNew.findIndex((p) => p.key === key)
         : -1;
       if (pendingIdx >= 0) {
+        bucket.duplicateMerged += 1;
         const prev = pendingNew[pendingIdx];
         if (prev) mergeLeadIntoExisting(prev, cleanLead, obs, variantHash);
       } else {
+        bucket.newAdmitted += 1;
         seenNewKeys.add(key);
         pendingNew.push({ key, lead: cleanLead, variants: new Set<string>([variantHash]) });
+        if (groupId !== undefined || relationHint !== undefined || etagDigest !== undefined) {
+          bucket.correlationHints.set(key, { groupId, relationHint, etagDigest });
+        }
       }
     }
 
@@ -588,8 +752,38 @@ export class MediaInventoryStore {
         if (retainedIds.has(k)) {
           bucket.items.set(k, v);
         } else {
+          bucket.evictedByQuota += 1;
+          bucket.correlationHints.delete(k);
           const clsBucket = mapClassToQuotaBucket(String(v.lead.resourceClass ?? 'unknown'));
           bucket.admissionDroppedByClass[clsBucket] += 1;
+        }
+      }
+    }
+
+    // Reconcile pending/cross-batch evidence in either arrival order (excluding user-detached and conflicting items)
+    if (bucket.items.size >= 2) {
+      const correlationBatch: MediaCorrelationEntry[] = [];
+      for (const [k, item] of bucket.items) {
+        if (bucket.detachedRelationKeys.has(k)) continue;
+        const obs = item.lead.mediaObservation;
+        if (!obs || obs.classificationConflict === true) continue;
+        const hints = bucket.correlationHints.get(k);
+        correlationBatch.push({
+          lead: item.lead,
+          obs,
+          groupId: hints?.groupId ?? obs.relationGroupId,
+          relationHint: hints?.relationHint,
+          etagDigest: hints?.etagDigest,
+        });
+      }
+      if (correlationBatch.length >= 2) {
+        correlateMediaObservations(correlationBatch);
+        for (const entry of correlationBatch) {
+          const rebuilt = sanitizeEvidenceExcerpt(buildDeterministicMediaExcerpt(entry.obs), MAX_EVIDENCE_EXCERPT_CHARS);
+          if (rebuilt !== undefined) {
+            entry.lead.evidence = { ...entry.lead.evidence, sanitizedExcerpt: rebuilt.excerpt };
+          }
+          entry.lead.verdict = verifyLeadPassive(entry.lead);
         }
       }
     }
@@ -597,11 +791,43 @@ export class MediaInventoryStore {
     return { rejectedStale: false };
   }
 
+  /**
+   * Detaches an inferred relation for a media identity in a tab and suppresses re-attaching it across future batches.
+   */
+  public detachMediaRelation(tabId: number | undefined, origin: string, identity: string): boolean {
+    const bucket = tabId !== undefined && tabId >= 0
+      ? this.tabBuckets.get(tabId)
+      : Array.from(this.tabBuckets.values()).find((b) => b.origin === origin);
+    if (!bucket || bucket.origin !== origin) return false;
+    bucket.detachedRelationKeys.add(identity);
+    const entry = bucket.items.get(identity);
+    if (!entry) return false;
+    const obs = entry.lead.mediaObservation;
+    if (obs) {
+      delete obs.relationType;
+      delete obs.relationStrength;
+      delete obs.relatedSanitizedUrl;
+      delete obs.relationGroupId;
+      obs.evidenceStates = obs.evidenceStates.filter((s) => s !== 'relationship-inferred');
+      if (obs.evidenceStage === 'correlated') obs.evidenceStage = 'classified';
+      const rebuilt = sanitizeEvidenceExcerpt(buildDeterministicMediaExcerpt(obs), MAX_EVIDENCE_EXCERPT_CHARS);
+      entry.lead.evidence = {
+        ...entry.lead.evidence,
+        context: `Observed via ${obs.observedVia}${obs.mimeType !== undefined ? `; MIME: ${obs.mimeType}` : '; MIME: unknown'} (inferred relation detached)`,
+        ...(rebuilt !== undefined ? { sanitizedExcerpt: rebuilt.excerpt } : {}),
+      };
+    }
+    entry.lead.tags = entry.lead.tags.filter((t) => t !== 'sidecar-correlated' && t !== 'shared-etag-shape');
+    entry.lead.verdict = verifyLeadPassive(entry.lead);
+    return true;
+  }
+
   /** Returns retained leads, overflow/coverage metadata, and active non-expired dismissals for a tab/origin. */
   public getTabInventory(
     tabId: number | undefined,
     origin: string,
     enabled: boolean,
+    isIncognitoOverride?: boolean,
   ): {
     mediaLeads: Lead[];
     mediaCoverage: MediaCoverageSummary;
@@ -615,14 +841,7 @@ export class MediaInventoryStore {
       unknownOther: 0,
     };
     const emptyDropped = { ...emptyCounts };
-    const unsupportedSources: string[] = [];
-    if (!MEDIA_CSS_URL_SUPPORTED) {
-      unsupportedSources.push('CSS url() styles omitted in V1');
-    }
-    unsupportedSources.push(
-      'Cross-origin iframe DOM & external stylesheets omitted',
-      'Service Worker cache & IndexedDB contents omitted',
-    );
+    const unsupportedSources = [...MEDIA_UNSUPPORTED_SOURCES];
 
     const bucket = tabId !== undefined && tabId >= 0
       ? this.tabBuckets.get(tabId)
@@ -630,21 +849,20 @@ export class MediaInventoryStore {
 
     const now = Date.now();
     const isIncogTab =
+      isIncognitoOverride === true ||
       bucket?.isIncognito === true ||
       (tabId !== undefined && this.privateDismissals.has(tabId));
 
-    const regularDismissals = Array.from(this.dismissals.values()).filter(
-      (d) => d.topOrigin === origin && d.expiresAt > now && d.specVersion === MEDIA_SPEC_VERSION,
-    );
     const privMap = tabId !== undefined ? this.privateDismissals.get(tabId) : undefined;
-    const privateTabDismissals = privMap !== undefined
-      ? Array.from(privMap.values()).filter(
-          (d) => d.topOrigin === origin && d.expiresAt > now && d.specVersion === MEDIA_SPEC_VERSION,
-        )
-      : [];
     const activeDismissals = isIncogTab
-      ? [...regularDismissals, ...privateTabDismissals]
-      : regularDismissals;
+      ? (privMap !== undefined
+          ? Array.from(privMap.values()).filter(
+              (d) => d.topOrigin === origin && d.expiresAt > now && d.specVersion === MEDIA_SPEC_VERSION,
+            )
+          : [])
+      : Array.from(this.dismissals.values()).filter(
+          (d) => d.topOrigin === origin && d.expiresAt > now && d.specVersion === MEDIA_SPEC_VERSION,
+        );
 
     if (!enabled || !bucket) {
       return {
@@ -656,10 +874,12 @@ export class MediaInventoryStore {
           documentGeneration: bucket?.documentGeneration ?? 1,
           routeGeneration: bucket?.routeGeneration ?? 1,
           overflow: {
+            rawAttempted: bucket?.rawAttempted ?? 0,
             rawObserved: bucket?.rawObserved ?? 0,
             retainedTotal: 0,
             droppedTotal: bucket?.collectorDropped ?? 0,
             droppedByClass: emptyDropped,
+            collectorDropsBySource: { ...bucket?.collectorDropsBySource },
             incomplete: !enabled ? false : (Boolean(bucket?.timingBufferFull) || (bucket?.collectorDropped ?? 0) > 0),
           },
           countsByClass: emptyCounts,
@@ -688,27 +908,44 @@ export class MediaInventoryStore {
       images: bucket.admissionDroppedByClass.images + selectionOverflow.droppedByClass.images,
       unknownOther: bucket.admissionDroppedByClass.unknownOther + selectionOverflow.droppedByClass.unknownOther,
     };
-    const droppedTotal =
-      Object.values(droppedByClass).reduce((sum, n) => sum + n, 0) +
-      Math.max(0, bucket.collectorDropped);
+    const droppedTotal = Object.values(droppedByClass).reduce((sum, n) => sum + n, 0);
+    const clonedLedger: MediaSourceLedger = {};
+    for (const [k, v] of Object.entries(bucket.sourceLedger)) {
+      if (v !== undefined) clonedLedger[k as MediaObservedVia] = { ...v };
+    }
     const overflow = {
+      sourceLedger: clonedLedger,
+      workerRejected: bucket.workerRejected,
+      duplicateMerged: bucket.duplicateMerged,
+      newAdmitted: bucket.newAdmitted,
+      evictedByQuota: bucket.evictedByQuota,
+      rawAttempted: bucket.rawAttempted,
+      collectorDropsBySource: { ...bucket.collectorDropsBySource },
       rawObserved: bucket.rawObserved,
       retainedTotal: retained.length,
       droppedTotal,
       droppedByClass,
-      incomplete: droppedTotal > 0 || bucket.rawObserved > MEDIA_LIMITS.maxRawPerDocument,
+      incomplete: droppedTotal > 0 || bucket.timingBufferFull || bucket.rawAttempted > bucket.rawObserved || bucket.workerRejected > 0,
     };
 
     const blindSpots = [
       ...unsupportedSources,
       ...(bucket.timingBufferFull ? ['Browser Performance Resource Timing buffer reached capacity; some timing entries may be missing.'] : []),
-      ...(overflow.incomplete ? [`Document cap reached: ${overflow.droppedTotal} candidate(s) truncated cleanly by quota.`] : []),
+      ...(droppedTotal > 0 ? [String(droppedTotal) + ' candidates exceeded collection or inventory limits.'] : []),
+      ...(bucket.rawAttempted > bucket.rawObserved + droppedTotal ? ['Some references could not be processed.'] : []),
     ];
 
     let bareImageCount = 0;
     let actionableCount = 0;
+    let conflictingImageCount = 0;
     for (const item of retained) {
-      if (item.mediaObservation?.isBareImage === true) bareImageCount += 1;
+      const obs = item.mediaObservation;
+      if (obs?.classificationConflict === true &&
+          (obs.mimeType?.startsWith('image/') === true ||
+           (typeof obs.suffixClass === 'string' && /^(?:png|jpe?g|gif|webp|avif|svg|ico|bmp)$/i.test(obs.suffixClass)))) {
+        conflictingImageCount += 1;
+      }
+      if (obs?.isBareImage === true) bareImageCount += 1;
       else actionableCount += 1;
     }
 
@@ -724,6 +961,7 @@ export class MediaInventoryStore {
         countsByClass,
         bareImageCount,
         actionableCount,
+        conflictingImageCount,
         unsupportedSources,
         blindSpots,
       },
@@ -781,12 +1019,21 @@ export class MediaInventoryStore {
     resourceClass: string,
     identity: string,
     tabId?: number,
+    isIncognito?: boolean,
   ): Promise<void> {
     await this.ensureDismissalsLoaded();
     const key = buildMediaDismissalKey(topOrigin, resourceClass, identity);
+    const bucket = tabId !== undefined ? this.tabBuckets.get(tabId) : undefined;
+    const unknownPrivacyForTab = tabId !== undefined && bucket === undefined && isIncognito !== false;
+    const isPrivateTab =
+      isIncognito === true ||
+      bucket?.isIncognito === true ||
+      unknownPrivacyForTab ||
+      (tabId !== undefined && this.privateDismissals.has(tabId));
     if (tabId !== undefined) {
       this.privateDismissals.get(tabId)?.delete(key);
     }
+    if (isPrivateTab) return;
     if (this.dismissals.delete(key)) {
       await this.persistDismissals();
     }
@@ -802,11 +1049,6 @@ export class MediaInventoryStore {
 
   public clearIncognitoDismissals(): void {
     this.privateDismissals.clear();
-    for (const [k, b] of this.tabBuckets) {
-      if (b.isIncognito) {
-        this.tabBuckets.delete(k);
-      }
-    }
   }
 
   public clearTab(tabId: number): void {

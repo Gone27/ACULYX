@@ -6,6 +6,8 @@
  * computes ranking, and orchestrates LeadStore & ReconStore persistence.
  */
 
+import { globalEphemeralSnapshotBuffer } from '../shared/reporting/feature-snapshot';
+import { getExplanationForRule } from '../leads/explanation';
 import {
   globalLeadStore,
   globalMediaStore,
@@ -22,6 +24,7 @@ import {
 } from '../leads/detectors/media-classifier';
 import {
   correlateMediaObservations,
+  sanitizeLinkCandidateUrl,
   type MediaCorrelationEntry,
 } from '../leads/detectors/media-correlation';
 import {
@@ -30,7 +33,9 @@ import {
   VALID_MEDIA_OBSERVED_VIA,
   VALID_MEDIA_OBSERVATION_KINDS,
   type DomResourceCollectionPayload,
+  type MediaQuotaBucket,
   type MediaResponseMetadataHint,
+  type RawDomResourceCandidate,
 } from '../leads/media-contracts';
 import { sanitizeUrlForStorage } from '../rules/utils';
 import { detectSecrets, type SecretCandidateEmit } from '../leads/detectors/f1-secrets';
@@ -48,11 +53,15 @@ import {
   executeHunterCorsProbe,
 } from '../leads/hunter/hunter';
 import { applyPassiveVerdicts, verifyLeadActive, type ApprovedProbePlan } from '../leads/verify';
+import { executeAuthComparison, type AuthComparisonInput } from '../leads/verify/auth-comparison';
+import { isHunterModeActive } from '../shared/hunter-mode';
+import { PermissionsService } from './permissions';
 import { applyShadowMlToLeads } from '../leads/ml/inference';
 import { maskSecret, maskLocation } from '../leads/sieve/mask';
 import { ScopeEngine } from '../shared/scope/engine';
 import { originFromUrl } from '../rules/utils';
 import { canCollectForTab, canCollectMediaForTab } from './capture-policy';
+import { incognitoTabIds } from './capture';
 import type {
   Lead,
   HunterProbeRequest,
@@ -72,9 +81,11 @@ import type { SettingsV2 } from '../shared/types';
 
 // Wire LeadStore eviction to background ephemeral candidate store
 globalLeadStore.onLeadRemoved = (leadId) => {
+  globalEphemeralSnapshotBuffer.forgetRecord(leadId);
   globalSecretCandidateStore.removeCandidate(leadId);
 };
 globalLeadStore.onCleared = () => {
+  globalEphemeralSnapshotBuffer.clearAll();
   globalSecretCandidateStore.clear();
 };
 
@@ -131,6 +142,41 @@ export function resolveScopeStatus(
     }
   }
   return 'unknown';
+}
+
+async function hasHunterTargetPermission(url: string): Promise<boolean> {
+  if (typeof chrome === 'undefined' || typeof chrome.permissions?.contains !== 'function') {
+    return true;
+  }
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return false;
+    }
+    return await PermissionsService.hasPermissionForOrigin(parsed.origin);
+  } catch {
+    return false;
+  }
+}
+
+/** Perform two explicitly authorized, read-only comparisons without storing Authorization values. */
+export async function handleAuthComparison(input: AuthComparisonInput, settings: SettingsV2) {
+  if (!isHunterModeActive(settings)) {
+    return {
+      status: 'blocked' as const,
+      note: 'Blocked: ACULYX is in Normal mode. Switch to Hunter mode before running Account A/B comparisons.',
+    };
+  }
+  if (!(await hasHunterTargetPermission(input.targetUrl))) {
+    return {
+      status: 'blocked' as const,
+      note: 'Blocked: Browser host permission is not granted for this target origin.',
+    };
+  }
+  return executeAuthComparison(input, {
+    resolveScope: (url) => resolveScopeStatus(url, settings),
+    hunterEnabled: true,
+  });
 }
 
 /**
@@ -194,14 +240,15 @@ export async function handleParamHarvest(
  */
 export async function handleDomLeadsCollected(
   msg: DomLeadsCollectedMessage,
-  settings: SettingsV2
+  settings: SettingsV2,
+  current: () => boolean = () => true,
 ): Promise<LeadStateUpdateMessage> {
   const { url, origin, data, tabId } = msg;
 
   // Authoritative monitoring & capture policy gate: Lead Radar and Media Inventory are independently switchable
   const leadsAllowed = canCollectForTab(tabId ?? -1, url, { settings, generation: msg.generation });
   const mediaAllowed = canCollectMediaForTab(tabId ?? -1, url, { settings, generation: msg.generation });
-  if (!leadsAllowed && !mediaAllowed) {
+  if (!current() || (!leadsAllowed && !mediaAllowed)) {
     return {
       type: 'LEAD_STATE_UPDATE',
       tabId: tabId ?? -1,
@@ -213,9 +260,11 @@ export async function handleDomLeadsCollected(
   }
 
   const scopeStatus = resolveScopeStatus(url, settings);
+  const hasConfiguredProfile =
+    typeof settings.activeScopeProfileId === 'string' && settings.activeScopeProfileId.length > 0;
 
-  // Issue 4: Fail-closed scope gate — discard out-of-scope DOM collection
-  if (scopeStatus === 'out-of-scope') {
+  // Fail-closed scope gate: discard out-of-scope, plus unknown targets whenever an active scope profile is configured
+  if (scopeStatus === 'out-of-scope' || (hasConfiguredProfile && scopeStatus !== 'in-scope')) {
     return {
       type: 'LEAD_STATE_UPDATE',
       tabId,
@@ -242,6 +291,7 @@ export async function handleDomLeadsCollected(
       firstSeen: Date.now(),
       lastSeen: Date.now(),
     });
+    if (!current()) throw new Error('Collection cancelled');
 
   // 2. Analyze Forms
   if (data.forms !== undefined && data.forms.length > 0) {
@@ -280,6 +330,7 @@ export async function handleDomLeadsCollected(
           tags: ['form'],
           scopeStatus: formScope,
         });
+        if (!current()) throw new Error('Collection cancelled');
       }
       for (const inputName of f.inputNames) {
         const cat = classifyParamName(inputName);
@@ -290,6 +341,7 @@ export async function handleDomLeadsCollected(
           contexts: ['form-input'],
           scopeStatus: formScope,
         });
+        if (!current()) throw new Error('Collection cancelled');
       }
     }
   }
@@ -318,6 +370,7 @@ export async function handleDomLeadsCollected(
         } catch {
           // Ignore URL parse error
         }
+        if (!current()) throw new Error('Collection cancelled');
       }
 
       if (typeof script.inlineContent === 'string' && script.inlineContent.length > 0) {
@@ -340,6 +393,7 @@ export async function handleDomLeadsCollected(
                 tags: ['script-harvested'],
                 scopeStatus: scriptScope,
               });
+              if (!current()) throw new Error('Collection cancelled');
             }
           }
         }
@@ -406,6 +460,7 @@ export async function handleDomLeadsCollected(
         } catch {
           // Ignore
         }
+        if (!current()) throw new Error('Collection cancelled');
       }
 
       const hasScripts = typeof iframe.sandbox === 'string' && iframe.sandbox.includes('allow-scripts');
@@ -474,6 +529,7 @@ export async function handleDomLeadsCollected(
               origin: lead.origin,
               scopeStatus: lead.scopeStatus,
             });
+            if (!current()) throw new Error('Collection cancelled');
           }
         }
       }
@@ -500,6 +556,7 @@ export async function handleDomLeadsCollected(
       } catch {
         // Ignore
       }
+      if (!current()) throw new Error('Collection cancelled');
     }
   }
 
@@ -569,34 +626,51 @@ export async function handleDomLeadsCollected(
         contexts: ['storage-key'],
         scopeStatus,
       });
+      if (!current()) throw new Error('Collection cancelled');
     }
   }
 
-  // 9. Resource Timing Harvesting
+  // 9. Resource Timing Harvesting (host-only values from content script; accepts http/https URLs cleanly if passed by tests)
   if (data.resourceTiming !== undefined && data.resourceTiming.length > 0) {
-    for (const resUrl of data.resourceTiming) {
+    const normalizedPageHost = hostname.toLowerCase();
+    for (const rawEntry of data.resourceTiming) {
+      if (typeof rawEntry !== 'string') continue;
+      const trimmed = rawEntry.trim();
+      if (trimmed.length === 0 || trimmed.length > 2048) continue;
       try {
-        const u = new URL(resUrl);
-        if (typeof u.hostname === 'string' && u.hostname.length > 0 && u.hostname !== hostname) {
+        let host = '';
+        let scopeTarget = '';
+        if (/^https?:\/\//i.test(trimmed)) {
+          const u = new URL(trimmed);
+          host = u.hostname.toLowerCase();
+          scopeTarget = u.origin;
+        } else if (!/[:/?#@\s]/.test(trimmed) || /^\[[0-9a-fA-F:]+\]$/.test(trimmed)) {
+          const u = new URL(`https://${trimmed}`);
+          host = u.hostname.toLowerCase();
+          scopeTarget = host;
+        }
+        if (host.length > 0 && host !== normalizedPageHost) {
           await recordHost({
-            hostname: u.hostname,
-            scopeStatus: resolveScopeStatus(resUrl, settings),
+            hostname: host,
+            scopeStatus: resolveScopeStatus(scopeTarget, settings),
             discoveredVia: 'resource-timing',
             firstSeen: Date.now(),
             lastSeen: Date.now(),
           });
         }
       } catch {
-        // Ignore
+        // Ignore invalid resource timing entries
       }
+      if (!current()) throw new Error('Collection cancelled');
     }
   }
 
   }
 
   // 10. V1 Passive Media & Document Inventory (F8 subtype: 'media-resource')
-  await globalMediaStore.ensureDismissalsLoaded();
   if (mediaAllowed && data.mediaObservations !== undefined) {
+    await globalMediaStore.ensureDismissalsLoaded();
+    if (!current()) throw new Error('Collection cancelled');
     processMediaObservations(
       tabId ?? -1,
       origin,
@@ -612,20 +686,61 @@ export async function handleDomLeadsCollected(
 }
 
 const MAX_RESPONSE_HINTS_PER_TAB = 500;
-const mediaResponseHints = new Map<number, Map<string, MediaResponseMetadataHint>>();
+const MAX_LINK_CANDIDATES_PER_DOCUMENT = 64;
+const RESPONSE_LINK_RESERVATION = 64;
 
-export function recordMediaResponseHint(tabId: number, hint: MediaResponseMetadataHint): void {
+interface StoredMediaResponseHint {
+  hint: MediaResponseMetadataHint;
+  topOrigin?: string | undefined;
+  documentGeneration?: number | undefined;
+}
+
+const mediaResponseHints = new Map<number, Map<string, StoredMediaResponseHint | null>>();
+
+export function recordMediaResponseHint(
+  tabId: number,
+  hint: MediaResponseMetadataHint,
+  context?: { topOrigin?: string | undefined; documentGeneration?: number | undefined },
+): void {
   if (!Number.isInteger(tabId) || tabId < 0 || !hint.url) return;
   let tabMap = mediaResponseHints.get(tabId);
   if (!tabMap) {
     tabMap = new Map();
     mediaResponseHints.set(tabId, tabMap);
   }
+  const cleanUrl = sanitizeUrlForStorage(hint.url);
+  const prior = tabMap.get(cleanUrl);
+  // The storage-safe URL may collapse distinct raw references (e.g. masked query values).
+  // Once a key collides, retain an ambiguity sentinel rather than letting arrival order choose.
+  if (prior !== undefined) {
+    tabMap.set(cleanUrl, null);
+    return;
+  }
   if (tabMap.size >= MAX_RESPONSE_HINTS_PER_TAB) {
     const oldest = tabMap.keys().next().value;
     if (oldest !== undefined) tabMap.delete(oldest);
   }
-  tabMap.set(hint.url, hint);
+  const sanitizedLinks = Array.isArray(hint.linkTargets)
+    ? Array.from(
+        new Set(
+          hint.linkTargets
+            .map((t) => sanitizeLinkCandidateUrl(t, hint.url))
+            .filter((t): t is string => t !== null),
+        ),
+      ).slice(0, 16)
+    : undefined;
+  const sanitizedHint: MediaResponseMetadataHint = {
+    ...hint,
+    url: cleanUrl || hint.url,
+    ...(sanitizedLinks !== undefined && sanitizedLinks.length > 0 ? { linkTargets: sanitizedLinks } : { linkTargets: undefined }),
+  };
+  tabMap.set(cleanUrl, {
+    hint: sanitizedHint,
+    ...(context?.topOrigin !== undefined && context.topOrigin.length > 0 ? { topOrigin: context.topOrigin } : {}),
+    ...(typeof context?.documentGeneration === 'number' && Number.isInteger(context.documentGeneration)
+      ? { documentGeneration: context.documentGeneration }
+      : {}),
+  });
 }
 
 export function clearMediaResponseHintsForTab(tabId: number): void {
@@ -636,11 +751,66 @@ export function clearAllMediaResponseHints(): void {
   mediaResponseHints.clear();
 }
 
-function resolveHintForUrl(tabId: number, rawUrl: string): MediaResponseMetadataHint | undefined {
+export function scopeOrClearMediaResponseHintsForRoute(tabId: number, topOrigin: string): void {
+  const tabMap = mediaResponseHints.get(tabId);
+  if (!tabMap || !topOrigin) return;
+  for (const [k, entry] of tabMap) {
+    if (entry !== null && entry.topOrigin !== undefined && entry.topOrigin !== topOrigin) {
+      tabMap.delete(k);
+    }
+  }
+}
+
+function resolveHintForUrl(
+  tabId: number,
+  rawUrl: string,
+  topOrigin?: string,
+  docGen?: number,
+): MediaResponseMetadataHint | undefined {
   const tabMap = mediaResponseHints.get(tabId);
   if (!tabMap) return undefined;
   const cleanKey = sanitizeUrlForStorage(rawUrl);
-  return tabMap.get(cleanKey) ?? tabMap.get(rawUrl);
+  const entry = tabMap.get(cleanKey);
+  if (!entry) return undefined;
+  if (entry.topOrigin !== undefined && topOrigin !== undefined && entry.topOrigin !== topOrigin) {
+    return undefined;
+  }
+  if (entry.documentGeneration !== undefined && docGen !== undefined && docGen < entry.documentGeneration) {
+    return undefined;
+  }
+  return entry.hint;
+}
+
+/**
+ * Reserves bounded capacity for HTTP response declarations (`RESPONSE_LINK_RESERVATION`) before
+ * high-volume DOM/timing floods saturate `remainingTotal`.
+ */
+export function planReservedMediaAdmission<T>(
+  domItems: readonly T[],
+  linkItems: readonly T[],
+  remainingTotal: number,
+  policy: 'reserved' | 'round-robin' = 'reserved',
+): T[] {
+  if (policy === 'round-robin') {
+    const out: T[] = [];
+    const maxLen = Math.max(domItems.length, linkItems.length);
+    for (let i = 0; i < maxLen; i++) {
+      const d = domItems[i];
+      if (d !== undefined) out.push(d);
+      const l = linkItems[i];
+      if (l !== undefined) out.push(l);
+    }
+    return out;
+  }
+  const reservedLinks = Math.min(linkItems.length, RESPONSE_LINK_RESERVATION, Math.max(0, remainingTotal));
+  const domHeadroom = Math.max(0, remainingTotal - reservedLinks);
+  const headDom = domItems.slice(0, domHeadroom);
+  const tailDom = domItems.slice(domHeadroom);
+  return [...headDom, ...linkItems, ...tailDom];
+}
+
+export function handleDetachMediaRelation(tabId: number | undefined, origin: string, identity: string): boolean {
+  return globalMediaStore.detachMediaRelation(tabId, origin, identity);
 }
 
 export function processMediaObservations(
@@ -663,38 +833,175 @@ export function processMediaObservations(
     ? Math.max(0, Math.min(100_000, Math.floor(payload.droppedAtCollector)))
     : 0;
 
+  const budget = globalMediaStore.peekDocumentWorkBudget({
+    tabId,
+    origin: topOrigin,
+    documentGeneration: docGen,
+    routeGeneration: routeGen,
+    isIncognito,
+  });
+  if (budget.rejectedStale) return;
+
+  const guessPreScreenBucket = (raw: RawDomResourceCandidate): MediaQuotaBucket => {
+    const mime = (raw.declaredMime ?? '').toLowerCase();
+    const srcName = raw.sourceName.toLowerCase();
+    if (
+      srcName === 'img.src' || srcName === 'picture.source.srcset' || srcName === 'srcset' || srcName === 'svg:image' ||
+      mime.startsWith('image/') ||
+      (/\.(?:png|jpe?g|gif|webp|avif|svg|ico|bmp)(?:$|[?#])/i.test(raw.rawUrl) && mime.length === 0)
+    ) {
+      return 'images';
+    }
+    if (
+      mime === 'application/pdf' || mime.includes('wordprocessingml') || mime.includes('spreadsheetml') ||
+      mime.includes('presentationml') || mime === 'text/csv' || mime === 'application/csv' ||
+      /\.(?:pdf|docx?|docm|dotx?|dotm|xlsx?|xlsm|xlsb|xltx?|pptx?|pptm|ppsx?|potx?|odt|ott|ods|ots|odp|otp|rtf|csv)(?:$|[?#])/i.test(raw.rawUrl)
+    ) {
+      return 'documents';
+    }
+    if (
+      mime.includes('mpegurl') || mime === 'application/dash+xml' || mime === 'text/vtt' ||
+      /\.(?:m3u8|mpd|vtt|srt|ttml|dfxp)(?:$|[?#])/i.test(raw.rawUrl)
+    ) {
+      return 'manifestsAndSidecars';
+    }
+    if (
+      mime.startsWith('audio/') || mime.startsWith('video/') ||
+      /\.(?:mp4|webm|mov|m4v|mkv|avi|mp3|wav|ogg|m4a|aac|flac|opus)(?:$|[?#])/i.test(raw.rawUrl)
+    ) {
+      return 'audioVideo';
+    }
+    return 'unknownOther';
+  };
+
   const now = Date.now();
   const correlationEntries: MediaCorrelationEntry[] = [];
-  const ingestEntries: Array<{ lead: Lead; variantHash: string }> = [];
+  const ingestEntries: Array<{
+    lead: Lead;
+    variantHash: string;
+    groupId?: string | undefined;
+    relationHint?: RawDomResourceCandidate['relationHint'];
+    etagDigest?: string | undefined;
+  }> = [];
 
-  for (const raw of payload.candidates.slice(0, MEDIA_LIMITS.maxRawPerDocument)) {
-    if (typeof raw !== 'object' || raw === null || typeof raw.rawUrl !== 'string') continue;
-    if (raw.rawUrl.length === 0 || raw.rawUrl.length > MEDIA_LIMITS.maxUrlCodeUnits) continue;
-    if (!VALID_MEDIA_OBSERVED_VIA.has(raw.observedVia) || !VALID_MEDIA_OBSERVATION_KINDS.has(raw.observationKind)) continue;
+  const domItems: Array<{ raw: RawDomResourceCandidate; declaringResponseUrl?: string | undefined }> = payload.candidates
+    .map((raw) => ({ raw }));
 
-    const hint = raw.isOpaqueBlob === true ? undefined : resolveHintForUrl(tabId, raw.rawUrl);
+  // Promote bounded, sanitized response Link targets from trusted same-origin/generation responses.
+  const tabHints = mediaResponseHints.get(tabId);
+  let linkCandidateCount = 0;
+  const linkItems: Array<{ raw: RawDomResourceCandidate; declaringResponseUrl?: string | undefined }> = [];
+  if (tabHints && tabHints.size > 0) {
+    const seenLinkTargets = new Set<string>();
+    for (const storedEntry of tabHints.values()) {
+      if (storedEntry === null) continue;
+      if (storedEntry.topOrigin !== undefined && storedEntry.topOrigin !== topOrigin) continue;
+      if (storedEntry.documentGeneration !== undefined && docGen < storedEntry.documentGeneration) continue;
+      const storedHint = storedEntry.hint;
+      if (!Array.isArray(storedHint.linkTargets) || storedHint.linkTargets.length === 0) continue;
+      const maskedSource = maskLocation(storedHint.url);
+      const declaringSource = maskedSource.length > 0 ? maskedSource : sanitizeUrlForStorage(storedHint.url);
+      for (const rawTarget of storedHint.linkTargets) {
+        if (linkCandidateCount >= MAX_LINK_CANDIDATES_PER_DOCUMENT) break;
+        const cleanTarget = sanitizeLinkCandidateUrl(rawTarget, storedHint.url);
+        if (cleanTarget === null || seenLinkTargets.has(cleanTarget)) continue;
+        seenLinkTargets.add(cleanTarget);
+        linkCandidateCount += 1;
+        linkItems.push({
+          raw: {
+            rawUrl: cleanTarget,
+            observedVia: 'webrequest-response',
+            observationKind: 'declared-reference',
+            sourceName: 'http.link',
+          },
+          declaringResponseUrl: declaringSource,
+        });
+      }
+      if (linkCandidateCount >= MAX_LINK_CANDIDATES_PER_DOCUMENT) break;
+    }
+  }
+
+  const candidateQueue = planReservedMediaAdmission(domItems, linkItems, budget.remainingTotal, 'reserved');
+
+  let usedTotalBudget = 0;
+  let usedImageBudget = 0;
+  let workerRejected = 0;
+  const preDroppedByClass: Record<'documents' | 'manifestsAndSidecars' | 'audioVideo' | 'images' | 'unknownOther', number> = {
+    documents: 0,
+    manifestsAndSidecars: 0,
+    audioVideo: 0,
+    images: 0,
+    unknownOther: 0,
+  };
+
+  for (const { raw, declaringResponseUrl } of candidateQueue) {
+    if (
+      typeof raw !== 'object' ||
+      raw === null ||
+      typeof raw.rawUrl !== 'string' ||
+      raw.rawUrl.length === 0 ||
+      raw.rawUrl.length > MEDIA_LIMITS.maxUrlCodeUnits ||
+      !VALID_MEDIA_OBSERVED_VIA.has(raw.observedVia) ||
+      !VALID_MEDIA_OBSERVATION_KINDS.has(raw.observationKind)
+    ) {
+      workerRejected += 1;
+      continue;
+    }
+
+    // Enforce cumulative document-generation raw-work ceiling + fair image headroom BEFORE classification/correlation
+    const preBucket = guessPreScreenBucket(raw);
+    const likelyImg = preBucket === 'images';
+    if (usedTotalBudget >= budget.remainingTotal) {
+      preDroppedByClass[preBucket] += 1;
+      continue;
+    }
+    if (likelyImg && usedImageBudget >= budget.remainingImages) {
+      preDroppedByClass.images += 1;
+      continue;
+    }
+    usedTotalBudget += 1;
+    if (likelyImg) usedImageBudget += 1;
+
+    const hint = raw.isOpaqueBlob === true ? undefined : resolveHintForUrl(tabId, raw.rawUrl, topOrigin, docGen);
     const classified = classifyMediaCandidate(raw, hint);
-    if (!classified) continue;
+    if (!classified) {
+      workerRejected += 1;
+      continue;
+    }
 
     const assetScope: Lead['scopeStatus'] = classified.sanitized.isOpaqueBlob
       ? resolveScopeStatus(topOrigin, settings)
       : resolveScopeStatus(classified.sanitized.origin, settings);
 
     const obs = buildObservationSummary(classified, raw, assetScope, docGen, routeGen, now, hint);
+    if (declaringResponseUrl !== undefined && obs.relationType === undefined) {
+      obs.relationType = 'same-page-context';
+      obs.relationStrength = 'weak';
+      obs.relatedSanitizedUrl = declaringResponseUrl;
+      if (!obs.evidenceStates.includes('relationship-inferred')) {
+        obs.evidenceStates.push('relationship-inferred');
+      }
+    }
 
     const ruleEval = evaluateMediaRules(classified);
     const ruleId = ruleEval.primaryRuleId;
     const potential = ruleEval.potential;
 
+    const isCsvExport =
+      !classified.classificationConflict &&
+      ruleEval.matchedRules.some((m) => m.ruleId === 'MEDIA-DATA-001');
     const classLabel = classified.resourceClass.toUpperCase();
     const title = classified.classificationConflict
       ? `Media/Document Reference With Suffix-MIME Mismatch (${classified.sanitized.decodedBasename || classLabel})`
-      : `${classLabel} Resource Reference Observed${classified.sanitized.decodedBasename ? `: ${classified.sanitized.decodedBasename}` : ''}`;
+      : isCsvExport
+        ? `CSV Data Export Reference Observed${classified.sanitized.decodedBasename ? `: ${classified.sanitized.decodedBasename}` : ''}`
+        : `${classLabel} Resource Reference Observed${classified.sanitized.decodedBasename ? `: ${classified.sanitized.decodedBasename}` : ''}`;
 
     const tags = ['media-resource', `class:${classified.resourceClass}`, `via:${raw.observedVia}`];
     if (classified.sanitized.signedUrlFamily !== 'none') tags.push(`signed:${classified.sanitized.signedUrlFamily}`);
     if (assetScope === 'out-of-scope') tags.push('media-third-party-out-of-scope');
     if (classified.classificationConflict) tags.push('mime-suffix-conflict');
+    if (declaringResponseUrl !== undefined) tags.push('response-link-declaration');
 
     const maskedMediaLoc = maskLocation(obs.sanitizedUrl);
     const mediaObsWithSpec = {
@@ -702,32 +1009,45 @@ export function processMediaObservations(
       mediaSpecVersion: MEDIA_SPEC_VERSION,
     };
     const matchedRuleList = ruleEval.matchedRules.map((m) => `${m.ruleId} (${m.category})`).join(', ');
-    const mediaExcerpt = [
+    const excerptLines = [
       `Resource class: ${classified.resourceClass} (${classified.classificationSource})`,
       `Sanitized URL: ${obs.sanitizedUrl}`,
       `Matched rules: ${matchedRuleList}`,
       `Observed via: ${raw.observedVia} (${raw.sourceName}) | Kind: ${obs.observationKind}`,
       `MIME: ${obs.mimeType ?? 'unknown'}${typeof obs.suffixClass === 'string' && obs.suffixClass.length > 0 ? ` | Suffix: .${obs.suffixClass}` : ''}${obs.classificationConflict === true ? ' (MIME/suffix mismatch)' : ''}`,
       `Query/Token Clues: ${obs.signedUrlFamily}${obs.sensitiveQueryKeyPresent ? ' (query values redacted)' : ''}`,
+      ...(declaringResponseUrl !== undefined
+        ? [`Weak declaration: HTTP Link header on ${declaringResponseUrl} (target not fetched)`]
+        : []),
       `States: ${obs.evidenceStates.join(', ')}`,
-    ].join('\n');
+    ];
+    const mediaExcerpt = excerptLines.join('\n');
 
     const lead: Lead = {
       id: nextId('MEDIA'),
+      explain: getExplanationForRule(ruleId),
       ruleId,
       family: 'F8',
       subtype: 'media-resource',
       resourceClass: classified.resourceClass,
       tier: 'observed',
       potential,
-      confidence: classified.classificationConflict ? 0.55 : (classified.classificationSource === 'mime' ? 0.9 : 0.8),
+      confidence: classified.classificationConflict
+        ? 0.55
+        : (classified.resourceClass === 'archive' || classified.resourceClass === 'config'
+            ? 0.65
+            : (classified.classificationSource === 'mime' ? 0.9 : 0.8)),
       title,
       needs: ['confirm whether intended audience and access policy restrict this referenced resource'],
-      doesNotProve: ['confidentiality or restricted business intent', 'unauthorized exposure or server access failure'],
+      doesNotProve: [
+        'confidentiality or restricted business intent',
+        'unauthorized exposure or server access failure',
+        ...(declaringResponseUrl !== undefined ? ['active fetch or server-side reachability of Link target'] : []),
+      ],
       evidence: {
         preview: maskSecret(obs.sanitizedUrl),
         location: maskedMediaLoc.length > 0 ? maskedMediaLoc : maskSecret(obs.sanitizedUrl),
-        context: `Observed via ${raw.observedVia} (${raw.sourceName})${obs.mimeType !== undefined && obs.mimeType.length > 0 ? `; MIME: ${obs.mimeType}` : '; MIME: unknown'}${obs.sensitiveQueryKeyPresent ? `; redacted tokenized query (${obs.signedUrlFamily})` : ''}`,
+        context: `Observed via ${raw.observedVia} (${raw.sourceName})${obs.mimeType !== undefined && obs.mimeType.length > 0 ? `; MIME: ${obs.mimeType}` : '; MIME: unknown'}${obs.sensitiveQueryKeyPresent ? `; redacted tokenized query (${obs.signedUrlFamily})` : ''}${declaringResponseUrl !== undefined ? `; weak Link declaration from ${declaringResponseUrl} (target not fetched)` : ''}`,
         sanitizedExcerpt: mediaExcerpt,
       },
       tags,
@@ -735,7 +1055,7 @@ export function processMediaObservations(
       timestamp: now,
       origin: topOrigin,
       url: obs.sanitizedUrl,
-      sourceSensor: raw.observationKind === 'response-metadata' ? 'S1' : 'S2',
+      sourceSensor: raw.observationKind === 'response-metadata' || raw.observedVia === 'webrequest-response' ? 'S1' : 'S2',
       remediation: 'Confirm intended visibility and server-side authorization; never treat presence of a reference or CDN URL alone as a confirmed exposure.',
       mediaObservation: mediaObsWithSpec,
     };
@@ -750,6 +1070,9 @@ export function processMediaObservations(
     ingestEntries.push({
       lead,
       variantHash: classified.sanitized.variantHash,
+      groupId: raw.groupId,
+      relationHint: raw.relationHint,
+      etagDigest: hint?.etagDigest,
     });
   }
 
@@ -758,6 +1081,9 @@ export function processMediaObservations(
   const verifiedPayload = ingestEntries.map((e, i) => ({
     lead: verifiedMedia[i] ?? e.lead,
     variantHash: e.variantHash,
+    groupId: e.groupId,
+    relationHint: e.relationHint,
+    etagDigest: e.etagDigest,
   }));
 
   globalMediaStore.ingestDocumentBatch({
@@ -765,10 +1091,15 @@ export function processMediaObservations(
     origin: topOrigin,
     documentGeneration: docGen,
     routeGeneration: routeGen,
-    rawCandidateCount,
+    rawCandidateCount: Math.max(rawCandidateCount, payload.candidates.length) + linkCandidateCount,
     collectorDropped,
+    collectorDropsBySource: payload.collectorDropsBySource,
+    sourceLedger: payload.sourceLedger,
+    workerRejected,
+    imageDrops: payload.imageDrops,
     timingBufferFull: payload.timingBufferFull,
     isIncognito,
+    preDroppedByClass,
     entries: verifiedPayload,
   });
 }
@@ -982,12 +1313,13 @@ export function handleLeadAction(
   leadId: string,
   action: 'pin' | 'unpin' | 'triage',
   triageState?: Lead['triageState'],
-  pinned?: boolean
+  pinned?: boolean,
+  reason?: Lead['triageReason'],
+  expectedContext?: { tabId?: number; generation?: number; origin?: string },
 ): boolean {
   try {
     const newPinned = action === 'pin' ? true : action === 'unpin' ? false : pinned;
-    globalLeadStore.updateLeadTriage(leadId, triageState, newPinned);
-    return true;
+    return globalLeadStore.updateLeadTriage(leadId, triageState, newPinned, reason, expectedContext);
   } catch {
     return false;
   }
@@ -1016,12 +1348,13 @@ export function getLeadsState(
   // Self-check: every lead gets an explicit verdict across evidence, scope, and security assessment
   const verified = applyPassiveVerdicts(chainResult.leads);
   const ranked = rankLeads(verified);
-  const mlShadowActive = settings ? settings.mlShadowEnabled !== false : true;
+  const mlShadowActive = settings?.mlShadowEnabled === true;
   const leadsWithShadow = applyShadowMlToLeads(ranked, mlShadowActive);
 
   const effectiveOrigin = typeof origin === 'string' && origin.length > 0 ? origin : 'https://unknown';
   const mediaEnabled = settings ? settings.mediaDetectionEnabled !== false : true;
-  const mediaInv = globalMediaStore.getTabInventory(tabId, effectiveOrigin, mediaEnabled);
+  const isIncogTab = tabId !== undefined && incognitoTabIds.has(tabId);
+  const mediaInv = globalMediaStore.getTabInventory(tabId, effectiveOrigin, mediaEnabled, isIncogTab);
   const verifiedMedia = applyShadowMlToLeads(
     rankLeads(applyPassiveVerdicts(mediaInv.mediaLeads)),
     mlShadowActive,
@@ -1049,6 +1382,7 @@ export function getLeadsState(
     type: 'LEAD_STATE_UPDATE',
     tabId,
     origin: effectiveOrigin,
+    retention: globalLeadStore.retention(effectiveOrigin),
     leads: leadsWithShadow,
     mediaLeads: verifiedMedia,
     mediaCoverage: mediaInv.mediaCoverage,
@@ -1065,14 +1399,29 @@ export async function handleHunterProbe(
   probe: HunterProbeRequest,
   scopeStatus: Lead['scopeStatus'] = 'unknown',
   config: HunterConfig = { enabled: false, maxRequestsPerSecond: 1 },
-  confirmedByUser = false
+  confirmedByUser = false,
+  operatingMode: SettingsV2['operatingMode'] = 'normal',
 ): Promise<HunterLedgerEntry> {
+  if (operatingMode !== 'hunter' || config.enabled !== true) {
+    return executeHunterProbe(probe, scopeStatus, { ...config, enabled: false }, confirmedByUser);
+  }
+  if (!(await hasHunterTargetPermission(probe.targetUrl))) {
+    return {
+      id: `ledger-no-perm-${Date.now()}`,
+      timestamp: Date.now(),
+      request: probe,
+      confirmedByUser,
+      scopeStatus,
+      resultNotes: 'Blocked: Browser host permission is not granted for this target origin.',
+    };
+  }
   return executeHunterProbe(probe, scopeStatus, config, confirmedByUser);
 }
 
 /**
- * Active self-check of a single lead. Runs ONLY when the researcher asked for it (confirmedByUser) and every
- * Hunter gate passes per target URL (in-scope, Hunter tier enabled, read-only method, rate-limited, no cookies).
+ * Active self-check of a single lead. Runs ONLY when operatingMode is 'hunter',
+ * the researcher asked for it (confirmedByUser), browser host permission is granted,
+ * and every Hunter gate passes per target URL (in-scope, Hunter enabled, read-only method, rate-limited, no cookies).
  * The resulting verdict is stored on the lead; response bodies are inspected in memory and discarded.
  */
 export async function handleVerifyLead(
@@ -1081,14 +1430,24 @@ export async function handleVerifyLead(
   confirmedByUser = false,
   approvedPlan?: ApprovedProbePlan,
 ): Promise<LeadVerdict | undefined> {
+  if (approvedPlan === undefined) return undefined;
   const lead = globalLeadStore.getLead(leadId);
   if (lead === undefined) return undefined;
 
-  const config: HunterConfig = settings.hunterConfig ?? { enabled: false, maxRequestsPerSecond: 1 };
+  const baseConfig: HunterConfig = settings.hunterConfig ?? { enabled: false, maxRequestsPerSecond: 1 };
+  const modeActive = isHunterModeActive(settings);
   const verdict = await verifyLeadActive(lead, {
     resolveScope: (url: string) => resolveScopeStatus(url, settings),
-    probe: (req, scope, bodyLimit) => executeHunterProbeWithBody(req, scope, config, confirmedByUser, bodyLimit),
-    corsProbe: (url, scope) => executeHunterCorsProbe(url, scope, config, confirmedByUser),
+    probe: async (req, scope, bodyLimit) => {
+      const permitted = modeActive && (await hasHunterTargetPermission(req.targetUrl));
+      const effectiveConfig = permitted ? baseConfig : { ...baseConfig, enabled: false };
+      return executeHunterProbeWithBody(req, scope, effectiveConfig, confirmedByUser, bodyLimit);
+    },
+    corsProbe: async (url, scope) => {
+      const permitted = modeActive && (await hasHunterTargetPermission(url));
+      const effectiveConfig = permitted ? baseConfig : { ...baseConfig, enabled: false };
+      return executeHunterCorsProbe(url, scope, effectiveConfig, confirmedByUser);
+    },
     approvedPlan,
   });
   globalLeadStore.setVerdict(leadId, verdict);

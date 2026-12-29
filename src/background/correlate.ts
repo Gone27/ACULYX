@@ -672,6 +672,9 @@ export async function correlateCookies(
             ? null
             : headerMatch?.domainAttributePresent ?? false,
           path: cookie.path,
+          pathAttributePresent: setByJs === null
+            ? null
+            : headerMatch?.path !== null && headerMatch?.path !== undefined,
           secure: cookie.secure,
           httpOnly: cookie.httpOnly,
           sameSite: mapSameSite(cookie.sameSite),
@@ -712,6 +715,7 @@ export async function correlateCookies(
           domain: effectiveDomain,
           domainAttributePresent: header.domainAttributePresent,
           path: header.path ?? '/',
+          pathAttributePresent: header.path !== null,
           secure: header.secure,
           httpOnly: header.httpOnly,
           sameSite: header.sameSite,

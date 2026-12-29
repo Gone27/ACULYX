@@ -10,8 +10,10 @@
  */
 
 import { DEFAULT_SETTINGS, STORAGE_KEYS } from './constants';
+import { normalizeCookieList } from './settings-inputs';
 import type { Severity, SettingsV2, ScopeProfile, ScopeRule } from './types';
 import { validateScopeRule } from './scope/validate';
+import { computeChangedFieldsPatch, mergeSettingsPatchSafely } from './settings-patch';
 import {
   storageWriteBarrier,
   getStorageResetEpoch,
@@ -25,22 +27,7 @@ import {
 const VALID_MODES = new Set<SettingsV2['monitoringMode']>(['per-site', 'all-sites', 'off']);
 const VALID_SEVERITIES = new Set<Severity>(['critical', 'high', 'medium', 'low', 'info', 'pass']);
 
-/**
- * Normalizes a list of cookie names: trims whitespace, lowercases, and deduplicates.
- */
-export function normalizeCookieList(names: unknown): string[] {
-  if (!Array.isArray(names)) return [];
-  const set = new Set<string>();
-  for (const item of names) {
-    if (typeof item === 'string') {
-      const trimmed = item.trim().toLowerCase();
-      if (trimmed.length > 0) {
-        set.add(trimmed);
-      }
-    }
-  }
-  return Array.from(set);
-}
+export { normalizeCookieList } from './settings-inputs';
 
 /**
  * Resolves overlaps between sensitive and ignored cookie lists.
@@ -289,13 +276,29 @@ export function migrateSettings(raw: unknown): SettingsV2 {
   };
   if (typeof obj.hunterConfig === 'object' && obj.hunterConfig !== null) {
     const rawHunter = obj.hunterConfig as Record<string, unknown>;
+    const customHeaders: Record<string, string> = {};
+    if (typeof rawHunter.customHeaders === 'object' && rawHunter.customHeaders !== null && !Array.isArray(rawHunter.customHeaders)) {
+      for (const [k, v] of Object.entries(rawHunter.customHeaders as Record<string, unknown>)) {
+        if (typeof v === 'string' && k.trim().length > 0) {
+          customHeaders[k.trim()] = v;
+        }
+      }
+    }
     hunterConfig = {
       enabled: typeof rawHunter.enabled === 'boolean' ? rawHunter.enabled : false,
       maxRequestsPerSecond: typeof rawHunter.maxRequestsPerSecond === 'number' && Number.isFinite(rawHunter.maxRequestsPerSecond)
-        ? Math.max(1, Math.min(10, Math.floor(rawHunter.maxRequestsPerSecond)))
+        ? Math.max(0.1, Math.min(10, rawHunter.maxRequestsPerSecond))
         : 1,
+      ...(typeof rawHunter.customUserAgent === 'string' && rawHunter.customUserAgent.trim().length > 0
+        ? { customUserAgent: rawHunter.customUserAgent.trim() }
+        : {}),
+      ...(Object.keys(customHeaders).length > 0 ? { customHeaders } : {}),
     };
   }
+
+  // New or missing mode state resolves strictly to 'normal'. Never infer 'hunter' from build/manifest.
+  const operatingMode: SettingsV2['operatingMode'] =
+    obj.operatingMode === 'hunter' ? 'hunter' : 'normal';
 
   const result: SettingsV2 = {
     schemaVersion: 2,
@@ -317,8 +320,9 @@ export function migrateSettings(raw: unknown): SettingsV2 {
       : (DEFAULT_SETTINGS.mediaDetectionEnabled ?? true),
     mlShadowEnabled: typeof obj.mlShadowEnabled === 'boolean'
       ? obj.mlShadowEnabled
-      : (DEFAULT_SETTINGS.mlShadowEnabled ?? true),
+      : (DEFAULT_SETTINGS.mlShadowEnabled ?? false),
     deepModeEnabled,
+    operatingMode,
     hunterConfig,
     credentialLivenessEnabled: typeof obj.credentialLivenessEnabled === 'boolean'
       ? obj.credentialLivenessEnabled
@@ -327,6 +331,10 @@ export function migrateSettings(raw: unknown): SettingsV2 {
 
   if (legacyAllowedOrigins !== undefined && legacyAllowedOrigins.length > 0) {
     result.legacyAllowedOrigins = legacyAllowedOrigins;
+  }
+
+  if (typeof obj.resetGeneration === 'number' && Number.isSafeInteger(obj.resetGeneration) && obj.resetGeneration > 0) {
+    result.resetGeneration = obj.resetGeneration;
   }
 
   return result;
@@ -475,6 +483,17 @@ function ensureStorageListener(): void {
     }
   });
   storageListenerRegistered = true;
+}
+
+// Web Locks serialize the read/merge/write across extension documents and the worker.
+let localCommitQueue = Promise.resolve();
+export async function withSettingsCommitLock<T>(commit: () => Promise<T>): Promise<T> {
+  if (typeof navigator !== 'undefined' && typeof navigator.locks?.request === 'function') {
+    return await navigator.locks.request('aculyx-settings-commit', commit);
+  }
+  const result = localCommitQueue.then(commit);
+  localCommitQueue = result.then(() => undefined, () => undefined);
+  return result;
 }
 
 export const SettingsService = {
@@ -645,6 +664,94 @@ export const SettingsService = {
     }
 
     return await settingsTransitionPipeline.transition(merged, 'storage');
+  },
+
+  /**
+   * Serialized, conflict-aware partial settings commit.
+   * Reads the latest committed settings inside `storageWriteBarrier`, computes a diff
+   * from `baseline` -> `draft` so untouched fields are never overwritten, verifies
+   * `resetGeneration` matches, and rejects stale/conflicting saves cleanly.
+   */
+  async applySettingsPatch(params: {
+    baseline: SettingsV2;
+    draft: SettingsV2;
+    baselineResetGen: number;
+    allowConflictOverride?: boolean;
+    epoch?: number;
+  }): Promise<
+    | { ok: true; settings: SettingsV2; resetGeneration: number }
+    | {
+        ok: false;
+        reason: 'reset_invalidated' | 'conflict' | 'stale_epoch';
+        latest: SettingsV2;
+        resetGeneration: number;
+        conflicts: Array<{ field: string; savedValue: unknown; proposedValue: unknown }>;
+      }
+  > {
+    ensureStorageListener();
+    const opEpoch = params.epoch ?? getStorageResetEpoch();
+    if (isStorageEpochStale(opEpoch)) {
+      const latest = this.getCachedSettings();
+      return { ok: false, reason: 'stale_epoch', latest, resetGeneration: latest.resetGeneration ?? 0, conflicts: [] };
+    }
+
+    return withSettingsCommitLock(async () => {
+      await storageWriteBarrier.enter();
+      let latest = this.getCachedSettings();
+      if (typeof chrome !== 'undefined' && chrome.storage?.local?.get !== undefined) {
+        // A failed read must never turn a stale snapshot into a write.
+        const storedData = await chrome.storage.local.get(STORAGE_KEYS.SETTINGS);
+        if (storedData[STORAGE_KEYS.SETTINGS] !== undefined) {
+          latest = migrateSettings(storedData[STORAGE_KEYS.SETTINGS]);
+          cachedSettings = { ...latest };
+          settingsTransitionPipeline.setLastAppliedSettings(cachedSettings);
+        }
+      }
+      const currentResetGen = typeof latest.resetGeneration === 'number' ? latest.resetGeneration : 0;
+
+      if (isStorageEpochStale(opEpoch)) {
+        return { ok: false, reason: 'stale_epoch', latest, resetGeneration: currentResetGen, conflicts: [] };
+      }
+
+      const { patch } = computeChangedFieldsPatch(params.baseline, params.draft);
+      const reconciled = mergeSettingsPatchSafely({
+        baseline: params.baseline,
+        latest,
+        patch,
+        baselineResetGen: params.baselineResetGen,
+        currentResetGen,
+        ...(params.allowConflictOverride !== undefined ? { allowConflictOverride: params.allowConflictOverride } : {}),
+      });
+
+      if (!reconciled.ok) {
+        return {
+          ok: false,
+          reason: reconciled.reason,
+          latest: reconciled.latest,
+          resetGeneration: currentResetGen,
+          conflicts: reconciled.conflicts,
+        };
+      }
+
+      if (
+        typeof chrome !== 'undefined' &&
+        typeof chrome.storage !== 'undefined' &&
+        typeof chrome.storage.local !== 'undefined'
+      ) {
+        if (isStorageEpochStale(opEpoch)) {
+          return { ok: false, reason: 'stale_epoch', latest, resetGeneration: currentResetGen, conflicts: [] };
+        }
+        const setPromise = chrome.storage.local.set({ [STORAGE_KEYS.SETTINGS]: reconciled.merged });
+        await storageWriteBarrier.track(setPromise);
+      }
+
+      const committed = await settingsTransitionPipeline.transition(reconciled.merged, 'storage');
+      return {
+        ok: true,
+        settings: committed,
+        resetGeneration: typeof committed.resetGeneration === 'number' ? committed.resetGeneration : 0,
+      };
+    });
   },
 
   /**

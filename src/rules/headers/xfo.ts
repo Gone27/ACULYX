@@ -10,6 +10,7 @@
 
 import type { Finding, Hop } from '../../shared/types';
 import { sanitizeEvidence, getRawHeaderValues } from '../utils';
+import { hasRestrictiveFrameAncestors } from './csp';
 
 const REFERENCE =
   'https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/X-Frame-Options';
@@ -31,8 +32,8 @@ export function checkXfo(
   finalHop: Hop,
   cspDirectives: Map<string, string>,
 ): Finding[] {
-  // If CSP provides frame-ancestors, XFO is redundant — skip.
-  if (cspDirectives.has('frame-ancestors')) {
+  // Only skip XFO when CSP actually provides a restrictive frame-ancestors directive.
+  if (hasRestrictiveFrameAncestors(cspDirectives)) {
     return [];
   }
 

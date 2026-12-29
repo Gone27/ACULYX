@@ -755,10 +755,9 @@ describe('Adversarial Verification Suite — Phase 1', () => {
       // Await WriteBatcher flush interval (500ms) for SessionStorage write
       await new Promise((r) => setTimeout(r, 600));
 
-      // Verify SessionStorage received the ephemeral state with isIncognito: true
+      // Verify SessionStorage does NOT receive incognito state (CAP-04)
       const sessionState = await SessionStorage.getTabState(incognitoTabId);
-      expect(sessionState).toBeDefined();
-      expect(sessionState?.isIncognito).toBe(true);
+      expect(sessionState).toBeNull();
 
       // Verify LocalStorage mutation methods were NEVER invoked
       expect(recordHistorySpy).not.toHaveBeenCalled();

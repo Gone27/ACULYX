@@ -125,11 +125,15 @@ describe('P2 Lead Ranking Monotonicity, Scope Gating & Chain Invariants', () => 
       axios.get('/api/v1/users');
       fetch('/admin/export/audit');
       const plainLabel = 'just/plain/words';
+      const documentationExample = '/api/admin-guide';
+      const debugExample = '/internal/debug';
     `;
     const endpoints = detectEndpoints(js, 'https://app.example/bundle.js', 'in-scope');
     const paths = endpoints.flatMap((l) => l.evidence.extractedNames ?? []);
     expect(paths.filter((p) => p === '/api/v1/users')).toHaveLength(1);
     expect(paths).toContain('/admin/export/audit');
+    expect(paths).not.toContain('/api/admin-guide');
+    expect(paths).not.toContain('/internal/debug');
     expect(endpoints.some((l) => l.potential === 'high' && l.tags.includes('admin'))).toBe(true);
 
     // F4 auth benign HTTPS CSRF-protected form vs insecure form

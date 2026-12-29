@@ -221,17 +221,33 @@ describe('checkCsp — explicit cases', () => {
     expect(findings.map((f) => f.ruleId)).not.toContain('CSP-001');
   });
 
-  it('reports curated bypass-prone script hosts as informational heuristic findings', () => {
+  it('P0b-8 reports curated bypass-prone script hosts (including ajax.googleapis.com) as low-severity heuristic review findings while ignoring unlisted hosts', () => {
     const { findings } = checkCsp(makeHop({ headers: {
-      'content-security-policy': "default-src 'self'; script-src 'self' https://www.google.com; object-src 'none'; base-uri 'self'; frame-ancestors 'self'",
+      'content-security-policy': "default-src 'self'; script-src 'self' https://www.google.com https://ajax.googleapis.com; object-src 'none'; base-uri 'self'; frame-ancestors 'self'",
     } }));
     const bypass = findings.find((finding) => finding.ruleId === 'CSP-009');
-    expect(bypass?.severity).toBe('info');
+    expect(bypass?.severity).toBe('low');
+    expect(bypass?.outcome).toBe('fail');
+    expect(bypass?.outcome).not.toBe('pass');
     expect(bypass?.confidence).toBe('heuristic');
     expect(bypass?.evidence).toContain('www.google.com');
+    expect(bypass?.evidence).toContain('ajax.googleapis.com');
+    expect(bypass?.limitations?.[0]).toContain('does not prove an active JSONP or script-gadget bypass');
+
+    const cachedBypass = checkCsp(makeHop({ headers: {
+      'content-security-policy': "default-src 'self'; script-src 'self' https://ajax.googleapis.com; object-src 'none'; base-uri 'self'; frame-ancestors 'self'",
+    }, fromCache: true })).findings.find((finding) => finding.ruleId === 'CSP-009');
+    expect(cachedBypass?.severity).toBe('low');
+    expect(cachedBypass?.outcome).toBe('partial-coverage');
+
+    const unlistedCdn = checkCsp(makeHop({ headers: {
+      'content-security-policy': "default-src 'self'; script-src 'self' https://cdn.static.example.org; object-src 'none'; base-uri 'self'; frame-ancestors 'self'",
+    } })).findings;
+    // Non-listed third-party hosts do NOT match the curated JSONP bypass list (findBypassProneHosts)
+    expect(unlistedCdn.some((f) => f.title.includes('historically bypass-prone'))).toBe(false);
   });
 
-  it('does not flag self-only sources or hosts ignored by strict-dynamic', () => {
+  it('P0b-8 does not flag self-only sources or hosts ignored by strict-dynamic', () => {
     const selfOnly = checkCsp(makeHop({ headers: {
       'content-security-policy': "default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'",
     } })).findings;

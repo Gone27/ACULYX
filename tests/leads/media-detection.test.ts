@@ -8,6 +8,7 @@ import {
   buildObservationSummary,
   evaluateMediaRules,
 } from '../../src/leads/detectors/media-classifier';
+import { getExplanationForRule } from '../../src/leads/explanation';
 import {
   parseContentDispositionFilename,
   parseSizeBucketFromHeaders,
@@ -26,11 +27,11 @@ import {
 } from '../../src/leads/media-contracts';
 import { globalMediaStore, MediaInventoryStore } from '../../src/leads/store/media-store';
 import { LeadStore } from '../../src/leads/store/lead-store';
-import { formatLeadsReportJson, formatLeadsReportMarkdown, formatLeadsReportSarif } from '../../src/leads/export/export';
+import { mediaCoverageReport, formatLeadsReportJson, formatLeadsReportMarkdown, formatLeadsReportSarif } from '../../src/leads/export/export';
 import { verifyLeadPassive } from '../../src/leads/verify';
 import { computeScore } from '../../src/rules/scoring';
 import { collectDomLeads, parseSrcsetAttribute, collectMediaObservations, MEDIA_ALLOWED_JSONLD_KEYS_S2 } from '../../src/content/dom-collector';
-import { handleDomLeadsCollected, processMediaObservations, clearAllMediaResponseHints } from '../../src/background/leads-handler';
+import { handleDomLeadsCollected, processMediaObservations, clearAllMediaResponseHints, clearMediaResponseHintsForTab, recordMediaResponseHint } from '../../src/background/leads-handler';
 import { CapturePolicy } from '../../src/background/capture-policy';
 import { setTabGeneration, clearTabGenerations } from '../../src/background/generations';
 import { DEFAULT_SETTINGS } from '../../src/shared/constants';
@@ -942,10 +943,13 @@ describe('P0/P1 Media & Document Detection Contracts, Security, and Classificati
     const spaInv = store.getTabInventory(500, 'https://spa.example', true);
     expect(spaInv.mediaCoverage.countsByClass.images).toBe(MEDIA_LIMITS.quotas.images); // 75
     expect(spaInv.mediaCoverage.countsByClass.documents).toBe(1);
-    expect(spaInv.mediaCoverage.overflow.rawObserved).toBe(3001);
+    expect(spaInv.mediaCoverage.overflow.rawAttempted).toBe(3001);
+    expect(spaInv.mediaCoverage.overflow.rawObserved).toBe(MEDIA_LIMITS.rawImageWorkCapPerDocument + 1);
+    expect(spaInv.mediaCoverage.overflow.rawObserved).toBeLessThanOrEqual(MEDIA_LIMITS.maxRawPerDocument);
     expect(spaInv.mediaCoverage.overflow.droppedByClass.images).toBe(3000 - MEDIA_LIMITS.quotas.images);
 
-    // 2. Incognito dismissal isolation & purge (never persists or leaks to same-origin regular tab)
+    // 2. Bidirectional incognito dismissal isolation & purge:
+    // regular -> private NEVER bleeds AND private -> regular NEVER bleeds
     const prevChrome = (globalThis as { chrome?: unknown }).chrome;
     const setSpy = vi.fn().mockResolvedValue(undefined);
     (globalThis as { chrome?: unknown }).chrome = {
@@ -958,6 +962,18 @@ describe('P0/P1 Media & Document Detection Contracts, Security, and Classificati
       },
     };
     try {
+      // Seed a regular persisted dismissal on same origin before checking incognito tab
+      await store.dismissMedia({
+        topOrigin: 'https://spa.example',
+        resourceClass: 'pdf',
+        identity: docCls.sanitized.identity,
+        sanitizedUrl: docCls.sanitized.sanitizedUrl,
+        tabId: 500,
+        isIncognito: false,
+      });
+      expect(setSpy).toHaveBeenCalledTimes(1);
+      setSpy.mockClear();
+
       const privDoc = makeCandidate({ rawUrl: 'https://spa.example/docs/private-memo.pdf', sourceName: 'a.href' });
       const privCls = classifyMediaCandidate(privDoc);
       if (!privCls) throw new Error('Expected privCls');
@@ -995,6 +1011,11 @@ describe('P0/P1 Media & Document Detection Contracts, Security, and Classificati
         }],
       });
 
+      // Incognito tab 501 and bucketless incognito tab 502 MUST NOT inherit regular dismissal on https://spa.example
+      expect(store.getTabInventory(501, 'https://spa.example', true).mediaDismissals).toHaveLength(0);
+      expect(store.getTabInventory(502, 'https://spa.example', true, true).mediaDismissals).toHaveLength(0);
+      expect(store.getTabInventory(500, 'https://spa.example', true).mediaDismissals).toHaveLength(1);
+
       await store.dismissMedia({
         topOrigin: 'https://spa.example',
         resourceClass: 'pdf',
@@ -1013,10 +1034,19 @@ describe('P0/P1 Media & Document Detection Contracts, Security, and Classificati
       });
       expect(setSpy).not.toHaveBeenCalled();
 
+      // Regular tab sees ONLY regular dismissal (1); incognito tab sees ONLY private dismissal (1)
       expect(store.getTabInventory(501, 'https://spa.example', true).mediaDismissals).toHaveLength(1);
-      expect(store.getTabInventory(500, 'https://spa.example', true).mediaDismissals).toHaveLength(0);
+      expect(store.getTabInventory(501, 'https://spa.example', true).mediaDismissals[0]?.identity).toBe(privCls.sanitized.identity);
+      expect(store.getTabInventory(500, 'https://spa.example', true).mediaDismissals).toHaveLength(1);
+      expect(store.getTabInventory(500, 'https://spa.example', true).mediaDismissals[0]?.identity).toBe(docCls.sanitized.identity);
+
+      // Restoring in incognito does not delete same-origin regular dismissal
+      await store.restoreMedia('https://spa.example', 'pdf', docCls.sanitized.identity, 501, true);
+      expect(store.getTabInventory(500, 'https://spa.example', true).mediaDismissals).toHaveLength(1);
+
       store.clearIncognitoDismissals();
       expect(store.getTabInventory(501, 'https://spa.example', true).mediaDismissals).toHaveLength(0);
+      expect(store.getTabInventory(500, 'https://spa.example', true).mediaDismissals).toHaveLength(1);
     } finally {
       (globalThis as { chrome?: unknown }).chrome = prevChrome;
     }
@@ -1112,5 +1142,607 @@ describe('P0/P1 Media & Document Detection Contracts, Security, and Classificati
     expect(crossFmtThumb.mediaObservation?.relationType).toBeUndefined();
     expect(crossFmtPdf.mediaObservation?.relationType).toBeUndefined();
     expect(ambigThumb.mediaObservation?.relationType).toBeUndefined();
+  });
+
+  it.each(['.png', ''])('keeps late documents and manifests after 5000 decorative images with suffix %s', (suffix) => {
+    const base = 'https://fairness.example/';
+    const element = (attr: string, url: string) => ({
+      baseURI: base, attributes: [], closest: () => null, hasAttribute: () => false,
+      getAttribute: (name: string) => name === attr ? url : null,
+    });
+    const files = ['payroll.pdf', '.env', 'video.m3u8', 'stream.mpd'];
+    const images = Array.from({ length: 5000 }, (_, i) => element('src', 'decor-' + i + suffix));
+    const anchors = files.map(name => element('href', name));
+    vi.stubGlobal('document', { baseURI: base, querySelectorAll: (selector: string) =>
+      selector === 'img' ? images : selector === 'a[href]' ? anchors : [] });
+    try {
+      const observation = collectMediaObservations();
+      expect(observation.candidates.map(c => c.rawUrl)).toEqual(expect.arrayContaining(files.map(name => base + name)));
+      expect(observation.candidates.length).toBeLessThanOrEqual(2000);
+      expect(observation.droppedAtCollector).toBe(4600);
+      expect(observation.rawCandidateCount).toBe(5004);
+      expect(observation.collectorDropsBySource).toEqual({ 'dom-attribute': 4600 });
+      expect(observation.imageDrops).toBe(4600);
+      const origin = new URL(base).origin;
+      processMediaObservations(135, origin, observation, { ...DEFAULT_SETTINGS, mediaDetectionEnabled: true });
+      const inventory = globalMediaStore.getTabInventory(135, origin, true);
+      expect(inventory.mediaLeads.map(lead => lead.mediaObservation?.sanitizedUrl))
+        .toEqual(expect.arrayContaining(files.map(name => base + name)));
+      expect(inventory.mediaLeads.every(item => item.explain?.kind === 'media-reference')).toBe(true);
+      expect(formatLeadsReportMarkdown(inventory.mediaLeads.slice(0, 1))).toContain('File contents, intended audience');
+      const overflow = inventory.mediaCoverage.overflow;
+      expect(overflow.rawAttempted).toBe(5004);
+      expect(overflow.droppedByClass.images).toBeGreaterThanOrEqual(4600);
+      expect(Object.values(overflow.droppedByClass).reduce((sum, n) => sum + n, 0)).toBe(overflow.droppedTotal);
+      expect(overflow.incomplete).toBe(true);
+      const coverage = inventory.mediaCoverage;
+      coverage.unsupportedSources.push('CANARY_PRIVATE_DATA');
+      Object.assign(overflow.collectorDropsBySource ?? {}, { CANARY_PRIVATE_DATA: 42 });
+      const report = mediaCoverageReport(coverage);
+      expect(report.collectorDropsBySource['dom-attribute']).toBe(4600);
+      expect(report.limits.retained).toBe(500);
+      expect(JSON.stringify(report)).not.toMatch(/fairness.example|CANARY_PRIVATE_DATA|payroll/);
+      expect(formatLeadsReportMarkdown([], coverage)).toContain('Incomplete media coverage');
+      expect(formatLeadsReportSarif([], coverage)).toContain('"mediaCoverage"');
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('collapses repeated minimized references before spending admission slots and samples timing from both ends', () => {
+    const base = 'https://admission.example/';
+    const anchor = (href: string) => ({
+      baseURI: base, attributes: [], closest: () => null,
+      hasAttribute: (name: string) => name === 'download' && href.endsWith('.pdf'),
+      getAttribute: (name: string) => name === 'href' ? href : null,
+      querySelector: () => null,
+    });
+    const repeated = Array.from({ length: 2000 }, () => anchor('recording.mp3'));
+    const anchors = [...repeated, anchor('late-report.pdf')];
+    const timing = [
+      ...Array.from({ length: 2000 }, (_, i) => ({
+        name: `${base}image-${i}.png`, initiatorType: 'img',
+      })),
+      { name: `${base}timing-final.pdf`, initiatorType: 'fetch' },
+    ];
+    vi.stubGlobal('document', {
+      baseURI: base,
+      querySelectorAll: (selector: string) => selector === 'a[href]' ? anchors : [],
+    });
+    vi.stubGlobal('location', { href: `${base}page` });
+    vi.stubGlobal('performance', { getEntriesByType: () => timing });
+    try {
+      const result = collectMediaObservations();
+      expect(result.candidates.map((candidate) => candidate.rawUrl)).toContain(`${base}late-report.pdf`);
+      expect(result.candidates.map((candidate) => candidate.rawUrl)).toContain(`${base}timing-final.pdf`);
+      expect(result.candidates.filter((candidate) => candidate.rawUrl === `${base}recording.mp3`)).toHaveLength(1);
+      expect(result.exactRepeatCount).toBe(1999);
+      expect(result.timingUnsampledCount).toBe(1);
+      expect(result.candidates.length).toBeLessThanOrEqual(MEDIA_LIMITS.maxRawPerDocument);
+      expect(result.rawCandidateCount).toBeGreaterThan(result.candidates.length);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('collects JSON-LD @graph contentUrl under allowlisted traversal while rejecting unrelated keys and preserving caps', () => {
+    const makeMockEl = (tagName: string, attrs: Record<string, string>, textContent = '') => ({
+      tagName: tagName.toUpperCase(),
+      baseURI: 'https://graph.example/watch',
+      textContent,
+      attributes: Object.entries(attrs).map(([name, value]) => ({ name, value })),
+      getAttribute: (n: string) => attrs[n] ?? null,
+      hasAttribute: (n: string) => n in attrs,
+      closest: () => null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    });
+
+    const graphPayload = JSON.stringify({
+      '@context': 'https://schema.org',
+      '@graph': [
+        {
+          '@type': 'VideoObject',
+          contentUrl: 'https://cdn.example/graph/episode.mp4?token=CANARY_GRAPH_TOK_1#frag',
+          thumbnailUrl: '/thumbs/graph-thumb.jpg',
+          unrelatedCustomNode: {
+            contentUrl: 'https://evil.example/should-not-traverse-arbitrary-key.mp4',
+          },
+        },
+        {
+          '@type': 'DigitalDocument',
+          encoding: [
+            {
+              contentUrl: 'https://graph.example/files/statement.pdf',
+            },
+          ],
+        },
+      ],
+    });
+    const jsonLdEl = makeMockEl('script', { type: 'application/ld+json' }, graphPayload);
+
+    const prevDoc = globalThis.document;
+    const prevLoc = globalThis.location;
+    globalThis.location = { href: 'https://graph.example/watch', origin: 'https://graph.example' } as unknown as Location;
+    globalThis.document = {
+      baseURI: 'https://graph.example/watch',
+      documentElement: { getAttribute: () => null },
+      body: { getAttribute: () => null },
+      getElementById: () => null,
+      createNodeIterator: () => ({ nextNode: () => null }),
+      querySelectorAll: (selector: string) => (selector === 'script[type="application/ld+json"]' ? [jsonLdEl] : []),
+    } as unknown as Document;
+
+    try {
+      const obs = collectMediaObservations(1, 1);
+      const urls = obs.candidates.map((c) => c.rawUrl);
+      expect(urls.some((u) => u.startsWith('https://cdn.example/graph/episode.mp4') && u.includes('token=***'))).toBe(true);
+      expect(urls).toContain('https://graph.example/thumbs/graph-thumb.jpg');
+      expect(urls).toContain('https://graph.example/files/statement.pdf');
+      // Arbitrary unallowlisted object keys inside @graph MUST NOT be traversed
+      expect(urls.some((u) => u.includes('should-not-traverse-arbitrary-key.mp4'))).toBe(false);
+      // Canary stripped before IPC
+      expect(JSON.stringify(obs)).not.toContain('CANARY_GRAPH_TOK_1');
+    } finally {
+      globalThis.document = prevDoc;
+      globalThis.location = prevLoc;
+    }
+  });
+
+  it('reconciles late response metadata but refuses ambiguous sanitized-key collisions in either arrival order', () => {
+    const settings: SettingsV2 = {
+      ...DEFAULT_SETTINGS,
+      monitoringMode: 'all-sites',
+      leadsEnabled: true,
+      mediaDetectionEnabled: true,
+    };
+    const payload: DomResourceCollectionPayload = {
+      mediaSpecVersion: MEDIA_SPEC_VERSION,
+      documentGeneration: 1,
+      routeGeneration: 1,
+      rawCandidateCount: 1,
+      droppedAtCollector: 0,
+      candidates: [makeCandidate({ rawUrl: 'https://cdn.example/files/report.pdf?token=first-secret' })],
+    };
+
+    // Reversed arrival: declaration first, response hint later. The later batch can reconcile it.
+    processMediaObservations(97, 'https://cdn.example', payload, settings, 1, 1);
+    let lead = globalMediaStore.getTabInventory(97, 'https://cdn.example', true).mediaLeads[0];
+    expect(lead?.mediaObservation?.responseMetadataObserved).toBe(false);
+    recordMediaResponseHint(97, extractMediaResponseHint('https://cdn.example/files/report.pdf?token=first-secret', 200, {
+      'content-type': 'application/pdf',
+    }));
+    processMediaObservations(97, 'https://cdn.example', payload, settings, 1, 1);
+    lead = globalMediaStore.getTabInventory(97, 'https://cdn.example', true).mediaLeads[0];
+    expect(lead?.mediaObservation?.responseMetadataObserved).toBe(true);
+
+    // Two distinct secret values collapse to the same sanitized path/key; neither may win by order.
+    clearMediaResponseHintsForTab(98);
+    recordMediaResponseHint(98, extractMediaResponseHint(
+      'https://cdn.example/files/report.pdf?token=first-secret', 200, { 'content-type': 'application/pdf' },
+    ));
+    recordMediaResponseHint(98, extractMediaResponseHint(
+      'https://cdn.example/files/report.pdf?token=second-secret', 200, { 'content-type': 'application/pdf' },
+    ));
+    processMediaObservations(98, 'https://cdn.example', payload, settings, 1, 1);
+    lead = globalMediaStore.getTabInventory(98, 'https://cdn.example', true).mediaLeads[0];
+    expect(lead?.mediaObservation?.responseMetadataObserved).toBe(false);
+  });
+
+  it('promotes bounded, sanitized HTTP Link targets as weak declared inventory candidates without active fetches', async () => {
+    const linkSecretCanary = 'CANARY_LINK_HEADER_SECRET_999';
+    const fetchSpy = vi.fn(() => {
+      throw new Error('Link target promotion must NEVER fetch network resources');
+    });
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = fetchSpy;
+
+    try {
+      // extractMediaResponseHint resolves relative URLs, rejects unsupported schemes, and redacts query values
+      const parsedHint = extractMediaResponseHint('https://portal.example/app/view', 200, {
+        'content-type': 'text/html',
+        link: [
+          `</exports/q4-payroll.pdf?token=${linkSecretCanary}&download=1#frag>; rel="preload"; as="document"`,
+          '<../streams/master.m3u8>; rel="alternate"',
+          '<javascript:alert(1)>; rel="preload"',
+          '<data:text/plain,bad>; rel="preload"',
+          '</assets/ignored.pdf>; rel="stylesheet"',
+        ].join(', '),
+      });
+
+      expect(parsedHint.linkTargets).toEqual([
+        'https://portal.example/exports/q4-payroll.pdf?token=***&download=1',
+        'https://portal.example/streams/master.m3u8',
+      ]);
+      expect(JSON.stringify(parsedHint)).not.toContain(linkSecretCanary);
+
+      recordMediaResponseHint(88, parsedHint);
+
+      const settings: SettingsV2 = {
+        ...DEFAULT_SETTINGS,
+        monitoringMode: 'all-sites',
+        leadsEnabled: true,
+        mediaDetectionEnabled: true,
+      };
+      setTabGeneration(88, 1);
+
+      const state = await handleDomLeadsCollected(
+        {
+          type: 'DOM_LEADS_COLLECTED',
+          tabId: 88,
+          generation: 1,
+          url: 'https://portal.example/app/view',
+          origin: 'https://portal.example',
+          documentGeneration: 1,
+          routeGeneration: 1,
+          data: {
+            forms: [],
+            iframes: [],
+            scripts: [],
+            links: [],
+            metaTags: [],
+            comments: [],
+            hydrationGlobals: {},
+            resourceTiming: [],
+            storageKeyNames: { localStorage: [], sessionStorage: [] },
+            mediaObservations: {
+              mediaSpecVersion: MEDIA_SPEC_VERSION,
+              rawCandidateCount: 0,
+              droppedAtCollector: 0,
+              documentGeneration: 1,
+              routeGeneration: 1,
+              candidates: [],
+            },
+          },
+        },
+        settings,
+      );
+
+      expect(fetchSpy).not.toHaveBeenCalled();
+      const leads = state.mediaLeads ?? [];
+      expect(leads.length).toBe(2);
+
+      const pdfLead = leads.find((l) => l.resourceClass === 'pdf');
+      const manifestLead = leads.find((l) => l.resourceClass === 'manifest');
+      expect(pdfLead).toBeDefined();
+      expect(manifestLead).toBeDefined();
+      expect(pdfLead?.mediaObservation?.observedVia).toBe('webrequest-response');
+      expect(pdfLead?.mediaObservation?.observationKind).toBe('declared-reference');
+      expect(pdfLead?.mediaObservation?.declaredReferenceObserved).toBe(true);
+      expect(pdfLead?.mediaObservation?.responseMetadataObserved).toBe(false);
+      expect(pdfLead?.mediaObservation?.relationType).toBe('same-page-context');
+      expect(pdfLead?.mediaObservation?.relationStrength).toBe('weak');
+      expect(pdfLead?.mediaObservation?.relatedSanitizedUrl).toBe('https://portal.example/app/view');
+      expect(pdfLead?.verdict?.status).toBe('uncertain');
+      expect(JSON.stringify(leads)).not.toContain(linkSecretCanary);
+      expect(JSON.stringify(leads)).not.toContain('javascript:');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('classifies .csv, .env (including bare/.env.production/settings.env), .log, .sql, .zip, and .bak conservatively with MIME/suffix conflicts and zero fetches', () => {
+    const fetchSpy = vi.fn(() => {
+      throw new Error('Network call forbidden');
+    });
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = fetchSpy;
+
+    try {
+      const matrix = [
+        { url: 'https://app.example/exports/users.csv', expectedClass: 'office', expectedSuffix: 'csv', conflict: false },
+        { url: 'https://app.example/exports/users.csv', mime: 'text/csv', expectedClass: 'office', expectedSuffix: 'csv', conflict: false },
+        { url: 'https://app.example/exports/users.csv', mime: 'image/png', expectedClass: 'unknown', expectedSuffix: 'csv', conflict: true },
+        { url: 'https://app.example/.env', expectedClass: 'config', expectedSuffix: 'env', conflict: false },
+        { url: 'https://app.example/.env.production', expectedClass: 'config', expectedSuffix: 'env', conflict: false },
+        { url: 'https://app.example/config/settings.env', expectedClass: 'config', expectedSuffix: 'env', conflict: false },
+        { url: 'https://app.example/.env', mime: 'text/plain', expectedClass: 'config', expectedSuffix: 'env', conflict: false },
+        { url: 'https://app.example/.env', mime: 'image/jpeg', expectedClass: 'unknown', expectedSuffix: 'env', conflict: true },
+        { url: 'https://app.example/logs/error.log', expectedClass: 'config', expectedSuffix: 'log', conflict: false },
+        { url: 'https://app.example/dumps/backup.sql', expectedClass: 'archive', expectedSuffix: 'sql', conflict: false },
+        { url: 'https://app.example/dumps/site.zip', expectedClass: 'archive', expectedSuffix: 'zip', conflict: false },
+        { url: 'https://app.example/dumps/db.bak', expectedClass: 'archive', expectedSuffix: 'bak', conflict: false },
+        { url: 'https://app.example/.hidden', expectedClass: 'unknown', expectedSuffix: undefined, conflict: false },
+      ];
+
+      for (const tc of matrix) {
+        const res = classifyMediaCandidate(
+          makeCandidate({ rawUrl: tc.url }),
+          tc.mime !== undefined ? { url: tc.url, mimeType: tc.mime } : undefined,
+        );
+        expect(res?.resourceClass).toBe(tc.expectedClass);
+        expect(res?.suffixClass).toBe(tc.expectedSuffix);
+        expect(Boolean(res?.classificationConflict)).toBe(tc.conflict);
+      }
+
+      // DOM collector picks up .csv, .env, .env.production, .log, and [download] links while rejecting .html & plain dotfiles
+      const mkAnchor = (attrs: Record<string, string>) => ({
+        tagName: 'A',
+        baseURI: 'https://app.example/',
+        attributes: Object.entries(attrs).map(([name, value]) => ({ name, value })),
+        getAttribute: (n: string) => attrs[n] ?? null,
+        hasAttribute: (n: string) => n in attrs,
+      });
+      const anchors = [
+        mkAnchor({ href: '/.env' }),
+        mkAnchor({ href: '/.env.production' }),
+        mkAnchor({ href: '/settings.env' }),
+        mkAnchor({ href: '/report.csv' }),
+        mkAnchor({ href: '/debug.log' }),
+        mkAnchor({ href: '/export-bundle', download: 'custom.txt' }),
+        mkAnchor({ href: '/about.html' }),
+        mkAnchor({ href: '/.gitignore' }),
+      ];
+
+      const prevDoc = globalThis.document;
+      const prevLoc = globalThis.location;
+      globalThis.location = { href: 'https://app.example/', origin: 'https://app.example' } as unknown as Location;
+      globalThis.document = {
+        baseURI: 'https://app.example/',
+        documentElement: { getAttribute: () => null },
+        body: { getAttribute: () => null },
+        getElementById: () => null,
+        createNodeIterator: () => ({ nextNode: () => null }),
+        querySelectorAll: (selector: string) => (selector === 'a[href]' ? anchors : []),
+      } as unknown as Document;
+
+      try {
+        const obs = collectMediaObservations(1, 1);
+        const collectedUrls = obs.candidates.map((c) => c.rawUrl);
+        expect(collectedUrls).toContain('https://app.example/.env');
+        expect(collectedUrls).toContain('https://app.example/.env.production');
+        expect(collectedUrls).toContain('https://app.example/settings.env');
+        expect(collectedUrls).toContain('https://app.example/report.csv');
+        expect(collectedUrls).toContain('https://app.example/debug.log');
+        expect(collectedUrls).toContain('https://app.example/export-bundle');
+        expect(collectedUrls).not.toContain('https://app.example/about.html');
+        expect(collectedUrls).not.toContain('https://app.example/.gitignore');
+      } finally {
+        globalThis.document = prevDoc;
+        globalThis.location = prevLoc;
+      }
+
+      // Handler assigns lower archive/config confidence and non-confirmed passive verdict
+      const payload: DomResourceCollectionPayload = {
+        mediaSpecVersion: MEDIA_SPEC_VERSION,
+        documentGeneration: 1,
+        routeGeneration: 1,
+        rawCandidateCount: 3,
+        droppedAtCollector: 0,
+        candidates: [
+          makeCandidate({ rawUrl: 'https://app.example/.env?token=CANARY_DOTENV_TOK' }),
+          makeCandidate({ rawUrl: 'https://app.example/debug.log' }),
+          makeCandidate({ rawUrl: 'https://app.example/exports/report.csv' }),
+        ],
+      };
+      processMediaObservations(99, 'https://app.example', payload, {
+        ...DEFAULT_SETTINGS,
+        monitoringMode: 'all-sites',
+        mediaDetectionEnabled: true,
+        leadsEnabled: true,
+      });
+      const inv = globalMediaStore.getTabInventory(99, 'https://app.example', true);
+      expect(inv.mediaLeads).toHaveLength(3);
+      const envLead = inv.mediaLeads.find((l) => l.url.includes('/.env'));
+      expect(envLead?.resourceClass).toBe('config');
+      expect(envLead?.confidence).toBe(0.65);
+      expect(envLead?.verdict?.status).toBe('uncertain');
+      expect(envLead?.doesNotProve).toContain('unauthorized exposure or server access failure');
+      expect(JSON.stringify(inv)).not.toContain('CANARY_DOTENV_TOK');
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('parses commas inside Link targets and quoted parameters without splitting entries, and rejects archive MIME vs incompatible suffix conflicts', () => {
+    // Link parser handles commas in target URLs and quoted parameters cleanly
+    const entries = parseLinkEntries(
+      '<https://cdn.example/files/q4,report.jpg>; rel="preload, alternate"; title="Sales, 2026 \\"Q4\\"", <https://cdn.example/live/master.m3u8>; rel=alternate, <https://cdn.example/unclosed',
+    );
+    expect(entries).toHaveLength(2);
+    expect(entries[0]).toEqual({
+      target: 'https://cdn.example/files/q4,report.jpg',
+      rel: ['preload,', 'alternate'],
+    });
+    expect(entries[1]).toEqual({
+      target: 'https://cdn.example/live/master.m3u8',
+      rel: ['alternate'],
+    });
+
+    const commaHint = extractMediaResponseHint('https://cdn.example/page', 200, {
+      link: '<https://cdn.example/files/a,b.jpg?token=CANARY_COMMA_TOK>; rel="preload", <javascript:alert(1)>; rel="preload"',
+    });
+    expect(commaHint.linkTargets).toEqual(['https://cdn.example/files/a,b.jpg?token=***']);
+    expect(JSON.stringify(commaHint)).not.toContain('CANARY_COMMA_TOK');
+
+    // Archive MIME must trigger classificationConflict against incompatible non-archive suffixes
+    const conflictPairs = [
+      { url: 'https://cdn.example/photo.jpg', mime: 'application/zip', expectConflict: true, expectedClass: 'unknown' },
+      { url: 'https://cdn.example/report.pdf', mime: 'application/zip', expectConflict: true, expectedClass: 'unknown' },
+      { url: 'https://cdn.example/export.csv', mime: 'application/zip', expectConflict: true, expectedClass: 'unknown' },
+      { url: 'https://cdn.example/.env', mime: 'application/zip', expectConflict: true, expectedClass: 'unknown' },
+      { url: 'https://cdn.example/photo.jpg', mime: 'application/sql', expectConflict: true, expectedClass: 'unknown' },
+      { url: 'https://cdn.example/bundle.zip', mime: 'application/zip', expectConflict: false, expectedClass: 'archive' },
+      { url: 'https://cdn.example/dump.sql', mime: 'application/sql', expectConflict: false, expectedClass: 'archive' },
+      { url: 'https://cdn.example/bundle.zip', mime: 'application/octet-stream', expectConflict: false, expectedClass: 'archive' },
+    ];
+    for (const tc of conflictPairs) {
+      const cls = classifyMediaCandidate(makeCandidate({ rawUrl: tc.url }), { url: tc.url, mimeType: tc.mime });
+      expect(Boolean(cls?.classificationConflict)).toBe(tc.expectConflict);
+      expect(cls?.resourceClass).toBe(tc.expectedClass);
+    }
+  });
+
+  it('enforces cumulative 2,000 raw-candidate budget per document generation across SPA batches and resets on new documentGeneration', () => {
+    const mkDocs = (prefix: string, count: number): RawDomResourceCandidate[] =>
+      Array.from({ length: count }, (_, idx) =>
+        makeCandidate({ rawUrl: `https://budget.example/docs/${prefix}-${idx}.pdf`, sourceName: 'a.href' }),
+      );
+
+    const activeSettings: SettingsV2 = {
+      ...DEFAULT_SETTINGS,
+      monitoringMode: 'all-sites',
+      mediaDetectionEnabled: true,
+      leadsEnabled: true,
+    };
+
+    // Route 1 on documentGeneration=2 sends 1,200 PDFs -> all 1,200 processed within cumulative 2,000 budget
+    processMediaObservations(
+      123,
+      'https://budget.example',
+      {
+        mediaSpecVersion: MEDIA_SPEC_VERSION,
+        documentGeneration: 2,
+        routeGeneration: 1,
+        rawCandidateCount: 1200,
+        droppedAtCollector: 0,
+        candidates: mkDocs('r1', 1200),
+      },
+      activeSettings,
+      2,
+      1,
+    );
+    const afterR1 = globalMediaStore.getTabInventory(123, 'https://budget.example', true);
+    expect(afterR1.mediaCoverage.overflow.rawObserved).toBe(1200);
+    expect(afterR1.mediaCoverage.overflow.rawAttempted).toBe(1200);
+
+    // Route 2 sends 1,200 MORE PDFs on same documentGeneration=2 -> only 800 processed (total reaches 2,000 cap); 400 rejected pre-classification
+    processMediaObservations(
+      123,
+      'https://budget.example',
+      {
+        mediaSpecVersion: MEDIA_SPEC_VERSION,
+        documentGeneration: 2,
+        routeGeneration: 2,
+        rawCandidateCount: 1200,
+        droppedAtCollector: 0,
+        candidates: mkDocs('r2', 1200),
+      },
+      activeSettings,
+      2,
+      2,
+    );
+    const afterR2 = globalMediaStore.getTabInventory(123, 'https://budget.example', true);
+    expect(afterR2.mediaCoverage.overflow.rawObserved).toBe(MEDIA_LIMITS.maxRawPerDocument);
+    expect(afterR2.mediaCoverage.overflow.rawAttempted).toBe(2400);
+    expect(afterR2.mediaCoverage.overflow.incomplete).toBe(true);
+    expect(afterR2.mediaCoverage.countsByClass.documents).toBe(MEDIA_LIMITS.quotas.documents);
+
+    // Stale documentGeneration (1 < 2) is rejected cleanly without altering budgets
+    processMediaObservations(
+      123,
+      'https://budget.example',
+      {
+        mediaSpecVersion: MEDIA_SPEC_VERSION,
+        documentGeneration: 1,
+        routeGeneration: 1,
+        rawCandidateCount: 10,
+        droppedAtCollector: 0,
+        candidates: mkDocs('stale', 10),
+      },
+      activeSettings,
+      1,
+      1,
+    );
+    expect(globalMediaStore.getTabInventory(123, 'https://budget.example', true).mediaCoverage.overflow.rawAttempted).toBe(2400);
+
+    // New documentGeneration=3 resets cumulative budget cleanly
+    processMediaObservations(
+      123,
+      'https://budget.example',
+      {
+        mediaSpecVersion: MEDIA_SPEC_VERSION,
+        documentGeneration: 3,
+        routeGeneration: 1,
+        rawCandidateCount: 5,
+        droppedAtCollector: 0,
+        candidates: mkDocs('doc3', 5),
+      },
+      activeSettings,
+      3,
+      1,
+    );
+    const afterDoc2 = globalMediaStore.getTabInventory(123, 'https://budget.example', true);
+    expect(afterDoc2.mediaCoverage.overflow.rawObserved).toBe(5);
+    expect(afterDoc2.mediaCoverage.overflow.rawAttempted).toBe(5);
+    expect(afterDoc2.mediaCoverage.countsByClass.documents).toBe(5);
+  });
+
+  it('keeps CSV classed as office while surfacing it via dedicated MEDIA-DATA-001 export rule and explanation', () => {
+    const csvSuffix = classifyMediaCandidate(makeCandidate({ rawUrl: 'https://exports.example/users.csv' }));
+    expect(csvSuffix).not.toBeNull();
+    expect(csvSuffix?.resourceClass).toBe('office');
+    if (csvSuffix) {
+      const csvSuffixEval = evaluateMediaRules(csvSuffix);
+      expect(csvSuffixEval.primaryRuleId).toBe('MEDIA-DATA-001');
+      expect(csvSuffixEval.matchedRules.some((m) => m.ruleId === 'MEDIA-DATA-001')).toBe(true);
+    }
+
+    const csvMime = classifyMediaCandidate(
+      makeCandidate({ rawUrl: 'https://exports.example/download/42' }),
+      { url: 'https://exports.example/download/42', mimeType: 'text/csv; charset=utf-8' },
+    );
+    expect(csvMime?.resourceClass).toBe('office');
+    if (csvMime) {
+      expect(evaluateMediaRules(csvMime).primaryRuleId).toBe('MEDIA-DATA-001');
+    }
+
+    const csvConflict = classifyMediaCandidate(
+      makeCandidate({ rawUrl: 'https://exports.example/users.csv' }),
+      { url: 'https://exports.example/users.csv', mimeType: 'image/png' },
+    );
+    expect(csvConflict?.classificationConflict).toBe(true);
+    expect(csvConflict?.resourceClass).toBe('unknown');
+    if (csvConflict) {
+      const conflictEval = evaluateMediaRules(csvConflict);
+      expect(conflictEval.primaryRuleId).toBe('MEDIA-OBS-001');
+      expect(conflictEval.matchedRules.some((m) => m.ruleId === 'MEDIA-DATA-001')).toBe(false);
+    }
+
+    const xlsx = classifyMediaCandidate(makeCandidate({ rawUrl: 'https://exports.example/sheet.xlsx' }));
+    expect(xlsx?.resourceClass).toBe('office');
+    if (xlsx) {
+      const xlsxEval = evaluateMediaRules(xlsx);
+      expect(xlsxEval.primaryRuleId).toBe('MEDIA-CLASS-001');
+      expect(xlsxEval.matchedRules.some((m) => m.ruleId === 'MEDIA-DATA-001')).toBe(false);
+    }
+
+    expect(getExplanationForRule('MEDIA-DATA-001').kind).toBe('data-export-reference');
+    expect(getExplanationForRule('MEDIA-CLASS-001').kind).not.toBe('data-export-reference');
+    expect(getExplanationForRule('MEDIA-CLASS-002').kind).not.toBe('data-export-reference');
+
+    const activeSettings: SettingsV2 = {
+      ...DEFAULT_SETTINGS,
+      monitoringMode: 'all-sites',
+      mediaDetectionEnabled: true,
+      leadsEnabled: true,
+    };
+    processMediaObservations(
+      124,
+      'https://exports.example',
+      {
+        mediaSpecVersion: MEDIA_SPEC_VERSION,
+        documentGeneration: 1,
+        routeGeneration: 1,
+        rawCandidateCount: 2,
+        droppedAtCollector: 0,
+        candidates: [
+          makeCandidate({ rawUrl: 'https://exports.example/reports/users.csv' }),
+          makeCandidate({ rawUrl: 'https://exports.example/reports/sheet.xlsx' }),
+        ],
+      },
+      activeSettings,
+      1,
+      1,
+    );
+    const inv = globalMediaStore.getTabInventory(124, 'https://exports.example', true);
+    const csvLead = inv.mediaLeads.find((l) => l.url.endsWith('/users.csv'));
+    const xlsxLead = inv.mediaLeads.find((l) => l.url.endsWith('/sheet.xlsx'));
+    expect(csvLead?.resourceClass).toBe('office');
+    expect(csvLead?.ruleId).toBe('MEDIA-DATA-001');
+    expect(csvLead?.title).toContain('CSV Data Export');
+    expect(csvLead?.explain?.kind).toBe('data-export-reference');
+    expect(xlsxLead?.resourceClass).toBe('office');
+    expect(xlsxLead?.ruleId).toBe('MEDIA-CLASS-001');
+    expect(xlsxLead?.explain?.kind).not.toBe('data-export-reference');
   });
 });

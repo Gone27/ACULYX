@@ -11,7 +11,7 @@ import { handleMainWorldEvent } from '../../src/background/leads-handler';
 import { DEFAULT_SETTINGS } from '../../src/shared/constants';
 
 describe('Detector F1: Secrets', () => {
-  it('detects AWS access key with calibrated confidence for unpaired key ID', () => {
+  it('P0b-5 detects AWS access key with calibrated confidence for unpaired key ID', () => {
     const awsKey = ['AKIA', '2345', '6789', 'BCDF', 'GHJK'].join('');
     const code = `const key = "${awsKey}";`;
     const leads = detectSecrets(code, 'https://example.com/main.js', 'in-scope');
@@ -24,14 +24,50 @@ describe('Detector F1: Secrets', () => {
     expect(awsLead?.evidence.preview).toContain('AKIA...');
   });
 
-  it('detects paired AWS access key and secret with critical potential', () => {
+  it('P0b-5 detects paired AWS access key and secret with critical potential', () => {
     const awsKey = ['AKIA', '2345', '6789', 'BCDF', 'GHJK'].join('');
-    const code = `const key = "${awsKey}"; const aws_secret_access_key = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";`;
+    const code = `const credentials = { accessKeyId: "${awsKey}", secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY" };`;
     const leads = detectSecrets(code, 'https://example.com/main.js', 'in-scope');
     const awsLead = leads.find(l => l.ruleId === 'SEC-001' && l.tags.includes('aws'));
     expect(awsLead).toBeDefined();
     expect(awsLead?.potential).toBe('critical');
     expect(awsLead?.confidence).toBe(0.95);
+  });
+
+  it('P0b-5 does not pair an AWS key ID with a secret from an unrelated object', () => {
+    const awsKey = ['AKIA', '2345', '6789', 'BCDF', 'GHJK'].join('');
+    const code = `const prod = { accessKeyId: "${awsKey}" }; const other = { aws_secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY" };`;
+    const awsLead = detectSecrets(code, 'https://example.com/main.js', 'in-scope')
+      .find(l => l.ruleId === 'SEC-001' && l.tags.includes('aws'));
+    expect(awsLead?.potential).toBe('low');
+    expect(awsLead?.title).toContain('Unpaired');
+  });
+
+  it('P0b-5 does not pair AWS values that only share a function block', () => {
+    const awsKey = ['AKIA', '2345', '6789', 'BCDF', 'GHJK'].join('');
+    const code = `function loadConfig() { const key = "${awsKey}"; const secretAccessKey = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"; }`;
+    const awsLead = detectSecrets(code, 'https://example.com/main.js', 'in-scope')
+      .find(l => l.ruleId === 'SEC-001' && l.title.includes('AWS Access Key ID'));
+    expect(awsLead?.potential).toBe('low');
+    expect(awsLead?.title).toContain('Unpaired');
+  });
+
+  it('P0b-5 leaves multiple AWS IDs unpaired when one object contains only one secret', () => {
+    const firstKey = ['AKIA', '2345', '6789', 'BCDF', 'GHJK'].join('');
+    const secondKey = ['ASIA', '2345', '6789', 'BCDF', 'GHJK'].join('');
+    const code = `const credentials = { first: "${firstKey}", second: "${secondKey}", secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY" };`;
+    const awsLeads = detectSecrets(code, 'https://example.com/main.js', 'in-scope')
+      .filter(l => l.ruleId === 'SEC-001' && l.title.includes('AWS Access Key ID'));
+    expect(awsLeads).toHaveLength(2);
+    expect(awsLeads.every(l => l.potential === 'low' && l.title.includes('Unpaired'))).toBe(true);
+  });
+
+  it('P0b-5 keeps malformed AWS object data unpaired', () => {
+    const awsKey = ['AKIA', '2345', '6789', 'BCDF', 'GHJK'].join('');
+    const code = `const credentials = { accessKeyId: "${awsKey}", secretAccessKey: "wJalrXtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";`;
+    const awsLead = detectSecrets(code, 'https://example.com/main.js', 'in-scope')
+      .find(l => l.ruleId === 'SEC-001' && l.tags.includes('aws'));
+    expect(awsLead?.potential).toBe('low');
   });
 
   it('does not suppress high-entropy API key containing environment marker word like staging', () => {
@@ -102,10 +138,98 @@ describe('Detector F1: Secrets', () => {
     expect(gcpLead?.title).toBe('Google API Key Format Matched (Restrictions Unverified)');
   });
 
-  it('filters out common placeholders', () => {
-    const code = 'const fake = "AKIA_YOUR_KEY_HERE_123"; const dummy = "xxxx-xxxx-xxxx";';
-    const leads = detectSecrets(code, 'https://example.com/test.js', 'in-scope');
-    expect(leads.filter(l => l.potential !== 'info')).toHaveLength(0);
+  const syntheticValue = 't7YwN4jH9sD2fG6kL';
+  const uuid = '550e8400-e29b-41d4-a716-446655440000';
+  it.each([
+    ['P0b-1 benign UUID', `request_id = "${uuid}"`, false],
+    ['P0b-1 UUID at a credential key', `api_key = "${uuid}"`, true],
+    ['P0b-2 brace template with whitespace', 'api_secret = " {{API_SECRET_VALUE}} "', false],
+    ['P0b-2 shell template', 'api_secret = "${API_SECRET_VALUE}"', false],
+    ['P0b-2 literal containing an incomplete template', `api_secret = "${syntheticValue}{tail"`, true],
+    ['P0b-3 identifier assigned by reference', 'auth_token = getSessionToken;', false],
+    ['P0b-3 identifier in dotenv', 'DB_PASSWORD=getSessionToken', false],
+    ['P0b-3 literal assigned to a CamelCase key', `clientSecret = "${syntheticValue}"`, true],
+    ['P0b-4 bounded dotenv assignment', `DB_PASSWORD=${syntheticValue}`, true],
+    ['P0b-4 quoted assignment', `DB_PASSWORD="${syntheticValue}"`, true],
+    ['P0b-4 short value', 'DB_PASSWORD=short', false],
+    ['P0b-4 placeholder', 'DB_PASSWORD=changeme', false],
+    ['P0b-4 comment', `# DB_PASSWORD=${syntheticValue}`, false],
+    ['P0b-4 unsupported key', `COLOR_SETTING=${syntheticValue}`, false],
+    ['P0b-4 expression', 'DB_PASSWORD=getPasswordFromConfig();', false],
+  ] as const)('%s', (_name, source, expected) => {
+    const leads = detectSecrets(source, 'https://example.test/config', 'in-scope');
+    expect(leads.some(lead => lead.ruleId === 'SEC-003')).toBe(expected);
+  });
+
+  it('filters out common placeholders including template tokens and supports unquoted dotenv assignments cleanly', () => {
+    const code = [
+      'const fake = "AKIA_YOUR_KEY_HERE_123";',
+      'const dummy = "xxxx-xxxx-xxxx";',
+      'const csrf = "{{csrf_token_value}}";',
+      'const envRef = "${API_SECRET_VALUE}";',
+      'const csrfSecretKey = "{{csrf_token_value}}";',
+      'const apiSecret = "${MY_API_SECRET_KEY}";',
+      'DB_PASSWORD=value',
+      'DB_PASSWORD=changeme',
+      'export API_SECRET=k9XmP2vL8qR5wZ3nB # prod token',
+      'DB_PASSWORD=t7YwN4jH9sD2fG6kL',
+      'const auth_token = getSessionToken;',
+      'const myCamelName = "notASecretKeywordValue99!";',
+      'const myCamelSecret = "v8QpL3zR9xN2mK7jW4tY";',
+      'const reqUuid = { request_id: "550e8400-e29b-41d4-a716-446655440000" };',
+      'const keyUuid = { api_key: "550e8400-e29b-41d4-a716-446655440000" };',
+    ].join('\n');
+    const leads = detectSecrets(code, 'https://example.com/.env', 'in-scope');
+    const sec003 = leads.filter((l) => l.ruleId === 'SEC-003');
+    const titles = sec003.map((l) => l.title);
+
+    // High-entropy unquoted dotenv + export + comment + camelCase secret keyword + UUID under sensitive key match
+    expect(titles.some((t) => t.includes('API_SECRET'))).toBe(true);
+    expect(titles.some((t) => t.includes('DB_PASSWORD'))).toBe(true);
+    expect(titles.some((t) => t.includes('myCamelSecret'))).toBe(true);
+    const keyUuidLead = sec003.find((l) => l.title.includes('api_key'));
+    expect(keyUuidLead).toBeDefined();
+    expect(keyUuidLead?.tier).toBe('whisper');
+    expect(keyUuidLead?.potential).toBe('low');
+    expect(keyUuidLead?.confidence).toBe(0.3);
+
+    // Placeholders, short/low-entropy values, plain JS identifiers, and non-secret keys are suppressed
+    expect(titles.some((t) => t.includes('csrfSecretKey'))).toBe(false);
+    expect(titles.some((t) => t.includes('apiSecret'))).toBe(false);
+    expect(titles.some((t) => t.includes('auth_token'))).toBe(false);
+    expect(titles.some((t) => t.includes('myCamelName'))).toBe(false);
+    expect(titles.some((t) => t.includes('request_id'))).toBe(false);
+    // Low-entropy DB_PASSWORD=value did not match; only high-entropy DB_PASSWORD matched
+    expect(titles.filter((t) => t.includes('DB_PASSWORD'))).toHaveLength(1);
+    // Raw secrets masked
+    expect(JSON.stringify(sec003)).not.toContain('k9XmP2vL8qR5wZ3nB');
+    expect(JSON.stringify(sec003)).not.toContain('t7YwN4jH9sD2fG6kL');
+  });
+
+  it('downgrades UUID values in secret fields to whisper/low and skips readable CamelCase constants', () => {
+    const source = [
+      '{"sessionToken":"550e8400-e29b-41d4-a716-446655440000"}',
+      '{"sessionToken":"ThisIsAVeryLongConstantName"}',
+      'const apiKey = "myCamelCaseConstantName";',
+      'const token = "AbCdEfGhIjKl";',
+      'const secret = "v8QpL3zR9xN2mK7jW4tY";',
+    ].join('\n');
+    const leads = detectSecrets(source, 'https://example.test/app.js', 'in-scope');
+    const sec003 = leads.filter((l) => l.ruleId === 'SEC-003');
+
+    const uuidLead = sec003.find((l) => l.title.includes('sessionToken'));
+    expect(uuidLead).toBeDefined();
+    expect(uuidLead?.tier).toBe('whisper');
+    expect(uuidLead?.potential).toBe('low');
+    expect(uuidLead?.confidence).toBe(0.3);
+    expect(uuidLead?.tags).toContain('uuid');
+    expect(uuidLead?.tags).toContain('low-signal');
+    // Only the UUID sessionToken matched; readable CamelCase constant was skipped
+    expect(sec003.filter((l) => l.title.includes('sessionToken'))).toHaveLength(1);
+    expect(sec003.some((l) => l.title.includes('apiKey'))).toBe(false);
+    // Non-readable alternating/random mixed-case values still match
+    expect(sec003.some((l) => l.title.includes('token'))).toBe(true);
+    expect(sec003.some((l) => l.title.includes('secret'))).toBe(true);
   });
 
   it('detects quoted JSON keys with template literals and special characters (quoted JSON gap fix)', () => {
@@ -166,12 +290,21 @@ describe('Detector F1: Secrets', () => {
 });
 
 describe('Detector F2: Endpoints & Hidden Surface', () => {
-  it('extracts API paths from fetch calls (END-001)', () => {
+  it('P0b-6 extracts API paths from fetch calls (END-001)', () => {
     const code = 'fetch("/api/v2/admin/users", { method: "GET" });';
     const leads = detectEndpoints(code, 'https://example.com/app.js', 'in-scope');
     const endLead = leads.find(l => l.ruleId === 'END-001' || l.ruleId === 'END-004');
     expect(endLead).toBeDefined();
     expect(endLead?.tags).toContain('admin');
+  });
+
+  it('P0b-6 does not promote inert endpoint-shaped strings or commented-out calls', () => {
+    const code = `
+      const docs = '/api/admin-guide';
+      const example = '/internal/debug';
+      // fetch('/api/admin/export');
+    `;
+    expect(detectEndpoints(code, 'https://example.com/app.js', 'in-scope')).toEqual([]);
   });
 
   it('detects GraphQL operations and endpoint (END-003)', () => {
@@ -540,5 +673,96 @@ describe('Sensor S3: Main-World Events (Untrusted Tagging & Bounds)', () => {
     `;
     const vulnLeads = detectReconLeads(vulnerableCode, 'https://example.com/app.js', 'in-scope');
     expect(vulnLeads.some(l => l.tags.includes('wildcard-origin'))).toBe(true);
+  });
+
+  it('CSP-101 ignores non-script directives, script-src-attr, overridden script-src, and lookalikes, while matching effective hosts and *.domain wildcards (LEAD-03, LEAD-05, LEAD-06)', () => {
+    const benignHeaders = {
+      'content-security-policy': "default-src 'self'; script-src 'self'; script-src-attr https://unpkg.com; img-src https://unpkg.com https://evil-unpkg.com; object-src 'none'; worker-src 'none'",
+    };
+    const benignLeads = detectHeaderLeads(benignHeaders, 'https://example.com/app', null, 'in-scope');
+    expect(benignLeads.filter((l) => l.ruleId === 'CSP-101')).toHaveLength(0);
+
+    // script-src-elem overrides script-src cleanly for external <script> loading
+    const elemOverrideHeaders = {
+      'content-security-policy': "default-src 'self'; script-src 'self' https://unpkg.com; script-src-elem 'self'; object-src 'none'; worker-src 'none'",
+    };
+    expect(detectHeaderLeads(elemOverrideHeaders, 'https://example.com/app', null, 'in-scope').filter((l) => l.ruleId === 'CSP-101')).toHaveLength(0);
+
+    // Generic TLD wildcard (*.com) must not spuriously match specific bypass domains
+    const tldWildcard = {
+      'content-security-policy': "default-src 'self'; script-src https://*.com; object-src 'none'; worker-src 'none'",
+    };
+    expect(detectHeaderLeads(tldWildcard, 'https://example.com/app', null, 'in-scope').filter((l) => l.ruleId === 'CSP-101')).toHaveLength(0);
+
+    // Matches *.unpkg.com and subdomains conservatively
+    const wildcardScriptHeaders = {
+      'content-security-policy': "default-src 'self'; script-src 'self' https://*.unpkg.com/pkg.js https://cdn.cloudfront.net",
+    };
+    const scriptLeads = detectHeaderLeads(wildcardScriptHeaders, 'https://example.com/app', null, 'in-scope');
+    const cspLead = scriptLeads.find((l) => l.ruleId === 'CSP-101');
+    expect(cspLead).toBeDefined();
+    expect(cspLead?.tier).toBe('whisper');
+    expect(cspLead?.potential).toBe('low');
+    expect(cspLead?.confidence).toBe(0.45);
+    expect(cspLead?.evidence.extractedNames).toContain('unpkg.com');
+    expect(cspLead?.evidence.extractedNames).toContain('cloudfront.net');
+
+    const googleApisHeaders = {
+      'content-security-policy': "script-src 'self' https://ajax.googleapis.com",
+    };
+    const googleApisLeads = detectHeaderLeads(googleApisHeaders, 'https://example.com/app', null, 'in-scope');
+    const googleApisCsp = googleApisLeads.find((l) => l.ruleId === 'CSP-101');
+    expect(googleApisCsp).toBeDefined();
+    expect(googleApisCsp?.evidence.extractedNames).toContain('ajax.googleapis.com');
+  });
+
+  it('CAC-001 avoids treating response headers alone as authenticated requests, requiring explicit auth+sensitive context for strong tier (LEAD-04)', () => {
+    const cookieOnlyLeads = detectHeaderLeads(
+      {
+        'cache-control': 'public, max-age=600',
+        'set-cookie': 'locale=en-US; Path=/',
+      },
+      'https://example.com/home',
+      null,
+      'in-scope',
+    );
+    const cookieCac = cookieOnlyLeads.find((l) => l.ruleId === 'CAC-001');
+    expect(cookieCac).toBeDefined();
+    expect(cookieCac?.tier).toBe('weak');
+    expect(cookieCac?.potential).toBe('low');
+    expect(cookieCac?.confidence).toBe(0.5);
+    expect(cookieCac?.title).toMatch(/Session Status Unverified/i);
+
+    const responseAuthOnlyLeads = detectHeaderLeads(
+      {
+        'cache-control': 'public, max-age=600',
+        'authorization': 'Bearer secret_token_canary',
+      },
+      'https://example.com/api/me',
+      null,
+      'in-scope',
+    );
+    const responseAuthCac = responseAuthOnlyLeads.find((l) => l.ruleId === 'CAC-001');
+    expect(responseAuthCac).toBeDefined();
+    expect(responseAuthCac?.tier).toBe('weak');
+    expect(responseAuthCac?.potential).toBe('low');
+    expect(responseAuthCac?.confidence).toBe(0.5);
+    expect(responseAuthCac?.title).toMatch(/Authentication Unverified/i);
+
+    const confirmedAuthLeads = detectHeaderLeads(
+      {
+        'cache-control': 'public, max-age=600',
+        'authorization': 'Bearer secret_token_canary',
+      },
+      'https://example.com/api/me',
+      null,
+      'in-scope',
+      { requestAuthenticated: true, sensitiveResponseContext: true },
+    );
+    const confirmedAuthCac = confirmedAuthLeads.find((l) => l.ruleId === 'CAC-001');
+    expect(confirmedAuthCac).toBeDefined();
+    expect(confirmedAuthCac?.tier).toBe('strong');
+    expect(confirmedAuthCac?.potential).toBe('medium');
+    expect(confirmedAuthCac?.confidence).toBe(0.85);
   });
 });

@@ -1,5 +1,7 @@
 export const CORPUS_VERSION: string;
 export const FEATURE_SCHEMA_VERSION: string;
+export const CORPUS_NATURE: string;
+export const GENERALIZATION_CLAIM: string;
 export const FEATURE_NAMES: readonly string[];
 export const FEATURE_MONOTONICITY: Record<string, -1 | 0 | 1>;
 

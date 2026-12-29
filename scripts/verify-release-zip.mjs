@@ -8,6 +8,26 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const repoRoot = path.resolve(__dirname, '..');
 
+const CRC_TABLE = new Uint32Array(256);
+for (let n = 0; n < 256; n++) {
+  let c = n;
+  for (let k = 0; k < 8; k++) {
+    c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+  }
+  CRC_TABLE[n] = c;
+}
+
+function calculateCrc32(buf) {
+  if (typeof zlib.crc32 === 'function') {
+    return zlib.crc32(buf) >>> 0;
+  }
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
 /**
  * Reads semantic version from repository package.json
  * @returns {string}
@@ -66,16 +86,274 @@ function verifyNoticeEntry(buf, parsedEntries, entryName, label, errors) {
   validateNoticeContent(text, `${label}:${entryName}`, errors);
 }
 
+function isExternalOrInlineRef(ref) {
+  return /^(?:https?:|data:|blob:|chrome-extension:|moz-extension:|mailto:|javascript:|\/\/|#)/i.test(ref);
+}
+
 /**
- * @typedef {'source' | 'chrome' | 'firefox'} VerificationTarget
- *
+ * Resolves a local asset reference relative to a package rootPrefix inside a ZIP archive.
+ * Returns null for external/inline references, or `{ zipPath, relToRoot }` (or pushes an error on traversal).
+ */
+function resolvePackageLocalRef(rawRef, referrerRelToRoot, rootPrefix, label, errors) {
+  if (typeof rawRef !== 'string') return null;
+  const trimmed = rawRef.trim();
+  if (!trimmed || isExternalOrInlineRef(trimmed)) return null;
+  const withoutQueryOrHash = trimmed.split(/[?#]/, 1)[0]?.trim() ?? '';
+  if (!withoutQueryOrHash) return null;
+
+  let resolvedRel;
+  if (withoutQueryOrHash.startsWith('/')) {
+    resolvedRel = path.posix.normalize(withoutQueryOrHash.slice(1));
+  } else {
+    const baseDir = path.posix.dirname(referrerRelToRoot || 'manifest.json');
+    const joined = baseDir === '.' ? withoutQueryOrHash : path.posix.join(baseDir, withoutQueryOrHash);
+    resolvedRel = path.posix.normalize(joined);
+  }
+
+  if (resolvedRel === '..' || resolvedRel.startsWith('../') || path.posix.isAbsolute(resolvedRel)) {
+    errors.push(`${label} contains local reference escaping package root: "${rawRef}" (from ${referrerRelToRoot})`);
+    return null;
+  }
+
+  const normalizedRel = resolvedRel === '.' ? '' : resolvedRel;
+  if (!normalizedRel) return null;
+  return {
+    relToRoot: normalizedRel,
+    zipPath: rootPrefix ? `${rootPrefix}${normalizedRel}` : normalizedRel,
+  };
+}
+
+/**
+ * Collects all declared local file paths from an MV3 extension manifest object.
+ */
+function collectManifestRuntimePaths(manifest) {
+  const refs = [];
+  const pushRef = (val, source) => {
+    if (typeof val === 'string' && val.trim().length > 0) {
+      refs.push({ ref: val.trim(), source });
+    }
+  };
+  const pushIconMap = (iconField, source) => {
+    if (typeof iconField === 'string') {
+      pushRef(iconField, source);
+    } else if (iconField && typeof iconField === 'object') {
+      for (const [size, p] of Object.entries(iconField)) {
+        pushRef(p, `${source}.${size}`);
+      }
+    }
+  };
+
+  if (manifest.background && typeof manifest.background === 'object') {
+    pushRef(manifest.background.service_worker, 'manifest.json:background.service_worker');
+    if (Array.isArray(manifest.background.scripts)) {
+      manifest.background.scripts.forEach((s, idx) => pushRef(s, `manifest.json:background.scripts[${idx}]`));
+    }
+  }
+  if (manifest.action && typeof manifest.action === 'object') {
+    pushRef(manifest.action.default_popup, 'manifest.json:action.default_popup');
+    pushIconMap(manifest.action.default_icon, 'manifest.json:action.default_icon');
+  }
+  if (manifest.browser_action && typeof manifest.browser_action === 'object') {
+    pushRef(manifest.browser_action.default_popup, 'manifest.json:browser_action.default_popup');
+    pushIconMap(manifest.browser_action.default_icon, 'manifest.json:browser_action.default_icon');
+  }
+  pushRef(manifest.devtools_page, 'manifest.json:devtools_page');
+  if (manifest.side_panel && typeof manifest.side_panel === 'object') {
+    pushRef(manifest.side_panel.default_path, 'manifest.json:side_panel.default_path');
+  }
+  if (manifest.sidebar_action && typeof manifest.sidebar_action === 'object') {
+    pushRef(manifest.sidebar_action.default_panel, 'manifest.json:sidebar_action.default_panel');
+  }
+  pushRef(manifest.options_page, 'manifest.json:options_page');
+  if (manifest.options_ui && typeof manifest.options_ui === 'object') {
+    pushRef(manifest.options_ui.page, 'manifest.json:options_ui.page');
+  }
+  if (manifest.sandbox && Array.isArray(manifest.sandbox.pages)) {
+    manifest.sandbox.pages.forEach((p, idx) => pushRef(p, `manifest.json:sandbox.pages[${idx}]`));
+  }
+  if (manifest.chrome_url_overrides && typeof manifest.chrome_url_overrides === 'object') {
+    for (const [k, p] of Object.entries(manifest.chrome_url_overrides)) {
+      pushRef(p, `manifest.json:chrome_url_overrides.${k}`);
+    }
+  }
+  pushIconMap(manifest.icons, 'manifest.json:icons');
+
+  if (Array.isArray(manifest.content_scripts)) {
+    manifest.content_scripts.forEach((cs, csIdx) => {
+      if (!cs || typeof cs !== 'object') return;
+      if (Array.isArray(cs.js)) {
+        cs.js.forEach((p, jIdx) => pushRef(p, `manifest.json:content_scripts[${csIdx}].js[${jIdx}]`));
+      }
+      if (Array.isArray(cs.css)) {
+        cs.css.forEach((p, cIdx) => pushRef(p, `manifest.json:content_scripts[${csIdx}].css[${cIdx}]`));
+      }
+    });
+  }
+
+  if (Array.isArray(manifest.web_accessible_resources)) {
+    manifest.web_accessible_resources.forEach((item, wIdx) => {
+      if (typeof item === 'string') {
+        if (!item.includes('*')) pushRef(item, `manifest.json:web_accessible_resources[${wIdx}]`);
+      } else if (item && typeof item === 'object' && Array.isArray(item.resources)) {
+        item.resources.forEach((p, rIdx) => {
+          if (typeof p === 'string' && !p.includes('*')) {
+            pushRef(p, `manifest.json:web_accessible_resources[${wIdx}].resources[${rIdx}]`);
+          }
+        });
+      }
+    });
+  }
+
+  return refs;
+}
+
+function extractHtmlLocalRefs(htmlText) {
+  const refs = [];
+  const patterns = [
+    /<script\b[^>]*\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)')/gi,
+    /<link\b[^>]*\bhref\s*=\s*(?:"([^"]+)"|'([^']+)')/gi,
+    /<img\b[^>]*\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)')/gi,
+    /<source\b[^>]*\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)')/gi,
+  ];
+  for (const re of patterns) {
+    let m;
+    while ((m = re.exec(htmlText)) !== null) {
+      const val = m[1] ?? m[2];
+      if (val) refs.push(val);
+    }
+  }
+  return refs;
+}
+
+function extractCssLocalRefs(cssText) {
+  const refs = [];
+  const re = /url\(\s*(?:"([^"]+)"|'([^']+)'|([^)"'\s]+))\s*\)/gi;
+  let m;
+  while ((m = re.exec(cssText)) !== null) {
+    const val = m[1] ?? m[2] ?? m[3];
+    if (val) refs.push(val);
+  }
+  return refs;
+}
+
+function extractJsLocalModuleRefs(jsText) {
+  const refs = [];
+  // Match ES module import/export specifiers for relative or root-relative local files without scanning arbitrary literals
+  const staticRe = /(?:^|[;\n{},)\s])(?:import|export)\s*(?:[^"'`;()]*?\bfrom\s*)?["'](\.{1,2}\/[^"']+\.(?:js|mjs|css)|\/[^"']+\.(?:js|mjs|css))["']/g;
+  const dynamicRe = /\bimport\(\s*["'](\.{1,2}\/[^"']+\.(?:js|mjs|css)|\/[^"']+\.(?:js|mjs|css))["']\s*\)/g;
+  for (const re of [staticRe, dynamicRe]) {
+    let m;
+    while ((m = re.exec(jsText)) !== null) {
+      if (m[1]) refs.push(m[1]);
+    }
+  }
+  return refs;
+}
+
+/**
+ * Verifies that every runtime file declared by a manifest and every transitive local reference
+ * inside referenced HTML, CSS, and JS files actually exists inside the ZIP archive.
+ */
+function verifyManifestRuntimeClosure(buf, parsedEntries, manifest, rootPrefix, label, errors) {
+  const entryMap = new Map();
+  for (const entry of parsedEntries) {
+    if (!entry.name.endsWith('/')) {
+      entryMap.set(entry.name, entry);
+    }
+  }
+
+  const queue = [];
+  for (const item of collectManifestRuntimePaths(manifest)) {
+    const resolved = resolvePackageLocalRef(item.ref, 'manifest.json', rootPrefix, label, errors);
+    if (resolved) {
+      queue.push({ ...resolved, referredBy: item.source });
+    }
+  }
+
+  const visited = new Set();
+  const missingReported = new Set();
+
+  while (queue.length > 0) {
+    const current = queue.shift();
+    if (!current) continue;
+
+    const entry = entryMap.get(current.zipPath);
+    if (!entry) {
+      const errKey = `${current.zipPath}|${current.referredBy}`;
+      if (!missingReported.has(errKey)) {
+        missingReported.add(errKey);
+        errors.push(`${label} is missing referenced runtime file "${current.zipPath}" (referenced by ${current.referredBy})`);
+      }
+      continue;
+    }
+
+    if (visited.has(current.zipPath)) continue;
+    visited.add(current.zipPath);
+
+    const ext = path.posix.extname(current.relToRoot).toLowerCase();
+    if (ext !== '.html' && ext !== '.htm' && ext !== '.css' && ext !== '.js' && ext !== '.mjs') {
+      continue;
+    }
+
+    let content = '';
+    try {
+      content = extractZipEntry(buf, entry).toString('utf8');
+    } catch {
+      continue;
+    }
+
+    let childRefs = [];
+    if (ext === '.html' || ext === '.htm') {
+      childRefs = extractHtmlLocalRefs(content);
+    } else if (ext === '.css') {
+      childRefs = extractCssLocalRefs(content);
+    } else {
+      childRefs = extractJsLocalModuleRefs(content);
+    }
+
+    for (const childRef of childRefs) {
+      const resolvedChild = resolvePackageLocalRef(childRef, current.relToRoot, rootPrefix, label, errors);
+      if (resolvedChild && !visited.has(resolvedChild.zipPath)) {
+        queue.push({ ...resolvedChild, referredBy: current.zipPath });
+      }
+    }
+  }
+}
+
+/**
+ * @typedef {'source' | 'chrome' | 'firefox' | 'full'} VerificationTarget
+ */
+
+/**
  * @typedef {Object} ZipEntry
  * @property {string} name
+ * @property {number} flags
  * @property {number} compressionMethod
+ * @property {number} crc32
  * @property {number} compressedSize
  * @property {number} uncompressedSize
  * @property {number} localHeaderOffset
  */
+
+/**
+ * Locates End of Central Directory (EOCD) record from end of buffer.
+ */
+function findEocdRecord(buf) {
+  const minOffset = Math.max(0, buf.length - 65557);
+  for (let pos = buf.length - 22; pos >= minOffset; pos--) {
+    if (buf.readUInt32LE(pos) !== 0x06054b50) continue;
+    const commentLen = buf.readUInt16LE(pos + 20);
+    if (pos + 22 + commentLen !== buf.length) continue;
+    return {
+      offset: pos,
+      entriesOnDisk: buf.readUInt16LE(pos + 8),
+      totalEntries: buf.readUInt16LE(pos + 10),
+      centralDirSize: buf.readUInt32LE(pos + 12),
+      centralDirOffset: buf.readUInt32LE(pos + 16),
+    };
+  }
+  return null;
+}
 
 /**
  * Parses Central Directory headers from a ZIP buffer
@@ -83,13 +361,48 @@ function verifyNoticeEntry(buf, parsedEntries, entryName, label, errors) {
  * @returns {ZipEntry[]}
  */
 export function parseZipEntries(buf) {
-  const sig = Buffer.from([0x50, 0x4b, 0x01, 0x02]); // PK\x01\x02
-  let offset = 0;
+  const eocd = findEocdRecord(buf);
+  const startOffset = eocd ? eocd.centralDirOffset : 0;
+  const endLimit = eocd ? eocd.offset : buf.length;
+  let offset = startOffset;
   const entries = [];
 
+  if (eocd && startOffset + eocd.centralDirSize <= endLimit) {
+    while (offset + 46 <= endLimit && buf.readUInt32LE(offset) === 0x02014b50) {
+      const flags = buf.readUInt16LE(offset + 8);
+      const compressionMethod = buf.readUInt16LE(offset + 10);
+      const crc32 = buf.readUInt32LE(offset + 16);
+      const compressedSize = buf.readUInt32LE(offset + 20);
+      const uncompressedSize = buf.readUInt32LE(offset + 24);
+      const nameLen = buf.readUInt16LE(offset + 28);
+      const extraLen = buf.readUInt16LE(offset + 30);
+      const commentLen = buf.readUInt16LE(offset + 32);
+      const localHeaderOffset = buf.readUInt32LE(offset + 42);
+      if (offset + 46 + nameLen > endLimit) break;
+      const name = buf.toString('utf8', offset + 46, offset + 46 + nameLen);
+
+      entries.push({
+        name,
+        flags,
+        compressionMethod,
+        crc32,
+        compressedSize,
+        uncompressedSize,
+        localHeaderOffset,
+      });
+
+      offset += 46 + nameLen + extraLen + commentLen;
+    }
+    return entries;
+  }
+
+  const sig = Buffer.from([0x50, 0x4b, 0x01, 0x02]); // PK\x01\x02
+  offset = 0;
   while ((offset = buf.indexOf(sig, offset)) !== -1) {
     if (offset + 46 > buf.length) break;
+    const flags = buf.readUInt16LE(offset + 8);
     const compressionMethod = buf.readUInt16LE(offset + 10);
+    const crc32 = buf.readUInt32LE(offset + 16);
     const compressedSize = buf.readUInt32LE(offset + 20);
     const uncompressedSize = buf.readUInt32LE(offset + 24);
     const nameLen = buf.readUInt16LE(offset + 28);
@@ -100,7 +413,9 @@ export function parseZipEntries(buf) {
 
     entries.push({
       name,
+      flags,
       compressionMethod,
+      crc32,
       compressedSize,
       uncompressedSize,
       localHeaderOffset,
@@ -113,12 +428,15 @@ export function parseZipEntries(buf) {
 }
 
 /**
- * Decompresses and extracts a single entry's data
+ * Decompresses and extracts a single entry's data while validating bounds, size, and CRC-32.
  * @param {Buffer} buf
  * @param {ZipEntry} entry
  * @returns {Buffer}
  */
 export function extractZipEntry(buf, entry) {
+  if (entry.localHeaderOffset < 0 || entry.localHeaderOffset + 30 > buf.length) {
+    throw new Error(`Out-of-bounds local header offset for ${entry.name}`);
+  }
   const localSig = buf.readUInt32LE(entry.localHeaderOffset);
   if (localSig !== 0x04034b50) {
     throw new Error(`Corrupt local header for ${entry.name}`);
@@ -126,14 +444,124 @@ export function extractZipEntry(buf, entry) {
   const localNameLen = buf.readUInt16LE(entry.localHeaderOffset + 26);
   const localExtraLen = buf.readUInt16LE(entry.localHeaderOffset + 28);
   const dataStart = entry.localHeaderOffset + 30 + localNameLen + localExtraLen;
+  if (dataStart + entry.compressedSize > buf.length) {
+    throw new Error(`Truncated compressed payload for ${entry.name}`);
+  }
   const compressedData = buf.subarray(dataStart, dataStart + entry.compressedSize);
 
+  let outBuf;
   if (entry.compressionMethod === 0) {
-    return compressedData;
+    outBuf = compressedData;
   } else if (entry.compressionMethod === 8) {
-    return zlib.inflateRawSync(compressedData);
+    outBuf = zlib.inflateRawSync(compressedData);
   } else {
     throw new Error(`Unsupported compression method ${entry.compressionMethod} for ${entry.name}`);
+  }
+
+  if (outBuf.length !== entry.uncompressedSize) {
+    throw new Error(
+      `Uncompressed size mismatch for ${entry.name}: header=${entry.uncompressedSize}, actual=${outBuf.length}`,
+    );
+  }
+
+  if (typeof entry.crc32 === 'number') {
+    const actualCrc = calculateCrc32(outBuf);
+    if (actualCrc !== (entry.crc32 >>> 0)) {
+      throw new Error(
+        `CRC-32 mismatch for ${entry.name}: expected=0x${(entry.crc32 >>> 0).toString(16)}, actual=0x${actualCrc.toString(16)}`,
+      );
+    }
+  }
+
+  return outBuf;
+}
+
+const FORBIDDEN_RELEASE_EXACT_NAMES = new Set([
+  '.env',
+  '.envrc',
+  '.npmrc',
+  '.pypirc',
+  '.netrc',
+  '.git-credentials',
+  '.dockercfg',
+  '.htpasswd',
+  'credentials.json',
+  'accesstokens.json',
+  'azureprofile.json',
+  'application_default_credentials.json',
+  'kubeconfig',
+  'original_request.md',
+  '.ds_store',
+  'thumbs.db',
+  'desktop.ini',
+]);
+
+const FORBIDDEN_RELEASE_DIR_SEGMENTS = new Set(['.ssh', '.aws', '.gnupg', '.azure', '.kube', '.docker', 'gcloud']);
+const FORBIDDEN_RELEASE_SUFFIXES = ['.local', '.pem', '.key', '.p12', '.pfx', '.kdbx', '.ppk', '.jks', '.keystore'];
+const FORBIDDEN_SSH_KEY_RE = /^id_(?:rsa|ed25519|ecdsa|dsa)(?:\..+)?$/i;
+
+function verifyZipContainerIntegrity(buf, parsedEntries, errors) {
+  const eocd = findEocdRecord(buf);
+  if (!eocd) {
+    errors.push('ZIP archive missing valid End of Central Directory (EOCD) record');
+    return;
+  }
+  if (eocd.centralDirOffset + eocd.centralDirSize !== eocd.offset) {
+    errors.push(
+      `ZIP Central Directory bounds mismatch EOCD (offset=${eocd.centralDirOffset}, size=${eocd.centralDirSize}, eocd=${eocd.offset})`,
+    );
+  }
+  if (parsedEntries.length !== eocd.totalEntries) {
+    errors.push(
+      `ZIP Central Directory entry count (${parsedEntries.length}) does not match EOCD count (${eocd.totalEntries})`,
+    );
+  }
+
+  for (const entry of parsedEntries) {
+    if (entry.localHeaderOffset < 0 || entry.localHeaderOffset + 30 > eocd.centralDirOffset) {
+      errors.push(`Local header out of bounds for "${entry.name}"`);
+      continue;
+    }
+    const localSig = buf.readUInt32LE(entry.localHeaderOffset);
+    if (localSig !== 0x04034b50) {
+      errors.push(`Corrupt local header signature for "${entry.name}"`);
+      continue;
+    }
+    const localFlags = buf.readUInt16LE(entry.localHeaderOffset + 6);
+    const localMethod = buf.readUInt16LE(entry.localHeaderOffset + 8);
+    const localCrc = buf.readUInt32LE(entry.localHeaderOffset + 14);
+    const localCompSize = buf.readUInt32LE(entry.localHeaderOffset + 18);
+    const localUncompSize = buf.readUInt32LE(entry.localHeaderOffset + 22);
+    const localNameLen = buf.readUInt16LE(entry.localHeaderOffset + 26);
+    const localExtraLen = buf.readUInt16LE(entry.localHeaderOffset + 28);
+    const dataStart = entry.localHeaderOffset + 30 + localNameLen + localExtraLen;
+    if (dataStart > eocd.centralDirOffset || dataStart + entry.compressedSize > eocd.centralDirOffset) {
+      errors.push(`Compressed payload out of bounds for "${entry.name}"`);
+      continue;
+    }
+    const localName = buf.toString('utf8', entry.localHeaderOffset + 30, entry.localHeaderOffset + 30 + localNameLen);
+    if (localName !== entry.name) {
+      errors.push(`Local vs Central filename mismatch: local="${localName}", central="${entry.name}"`);
+    }
+    if (localMethod !== entry.compressionMethod) {
+      errors.push(`Local vs Central compression method mismatch for "${entry.name}"`);
+    }
+    if (((entry.flags ?? 0) & 0x08) === 0 && (localFlags & 0x08) === 0) {
+      if (
+        localCrc !== (entry.crc32 >>> 0) ||
+        localCompSize !== entry.compressedSize ||
+        localUncompSize !== entry.uncompressedSize
+      ) {
+        errors.push(`Local vs Central size/CRC metadata mismatch for "${entry.name}"`);
+      }
+    }
+    if (!entry.name.endsWith('/')) {
+      try {
+        extractZipEntry(buf, entry);
+      } catch (err) {
+        errors.push(`Entry payload verification failed: ${err.message}`);
+      }
+    }
   }
 }
 
@@ -192,17 +620,23 @@ export function verifyZipArchive(zipPath, target, options = {}) {
     return { success: false, errors, entries };
   }
 
-  // Universal checks: reject sensitive files and ignored development files across all targets
+  verifyZipContainerIntegrity(buf, parsedEntries, errors);
+
+  // Universal checks: reject sensitive files, private keys/certs, and ignored development files across all targets
   for (const name of entries) {
-    const baseName = name.split('/').pop() || '';
+    const parts = name.split('/');
+    const baseName = parts[parts.length - 1] || '';
+    const lowerBase = baseName.toLowerCase();
+    const hasForbiddenDir =
+      parts.slice(0, -1).some((seg) => FORBIDDEN_RELEASE_DIR_SEGMENTS.has(seg)) ||
+      name.startsWith('.config/gcloud/') ||
+      name.includes('/.config/gcloud/');
     if (
-      baseName === '.env' ||
-      baseName.startsWith('.env.') ||
-      baseName.endsWith('.local') ||
-      baseName === 'ORIGINAL_REQUEST.md' ||
-      baseName === '.DS_Store' ||
-      baseName === 'Thumbs.db' ||
-      baseName === 'desktop.ini'
+      hasForbiddenDir ||
+      FORBIDDEN_RELEASE_EXACT_NAMES.has(lowerBase) ||
+      lowerBase.startsWith('.env.') ||
+      FORBIDDEN_SSH_KEY_RE.test(baseName) ||
+      FORBIDDEN_RELEASE_SUFFIXES.some((suffix) => lowerBase.endsWith(suffix))
     ) {
       errors.push(`Archive contains forbidden sensitive, ignored, or OS metadata file: "${name}"`);
     }
@@ -262,6 +696,7 @@ export function verifyZipArchive(zipPath, target, options = {}) {
     verifyNoticeEntry(buf, parsedEntries, 'NOTICE', 'source archive', errors);
   } else if (target === 'full') {
     const forbiddenPrefixes = [
+      'dist-hunter/',
       'node_modules/',
       '.git/',
       '.agents/',
@@ -301,11 +736,14 @@ export function verifyZipArchive(zipPath, target, options = {}) {
       'manifest.firefox.json',
       'dist/manifest.json',
       'dist-firefox/manifest.json',
-      'dist-hunter/manifest.json',
     ]) {
       const m = readZipJsonEntry(buf, parsedEntries, manifestPath, errors);
       if (m && m.version !== expectedVersion) {
         errors.push(`Full archive ${manifestPath} version mismatch: expected ${expectedVersion}, found ${m.version}`);
+      }
+      if (m && manifestPath.startsWith('dist')) {
+        const rootPrefix = manifestPath.slice(0, manifestPath.indexOf('/') + 1);
+        verifyManifestRuntimeClosure(buf, parsedEntries, m, rootPrefix, `full archive (${rootPrefix})`, errors);
       }
     }
     verifyNoticeEntry(buf, parsedEntries, 'NOTICE', 'full archive', errors);
@@ -397,6 +835,8 @@ export function verifyZipArchive(zipPath, target, options = {}) {
               errors.push('Firefox package contains minimum_chrome_version');
             }
           }
+
+          verifyManifestRuntimeClosure(buf, parsedEntries, manifest, '', `${target} store package`, errors);
         } catch (err) {
           errors.push(`Failed to parse manifest.json: ${err.message}`);
         }

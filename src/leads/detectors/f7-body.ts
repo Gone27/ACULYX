@@ -1,3 +1,4 @@
+import { debugExplanation } from '../explanation';
 import type { Lead } from '../types';
 import {
   maskSecret,
@@ -126,6 +127,7 @@ export function detectBodyLeads(
       leads.push({
         id: nextLeadId('ERR-STACK'),
         ruleId: 'ERR-001',
+        explain: debugExplanation,
         family: 'F7',
         tier: 'observed',
         potential: 'high',

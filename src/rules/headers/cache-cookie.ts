@@ -60,11 +60,9 @@ export function checkCacheCookie(
     return [];
   }
 
-  // Mitigated: 'private' (without invalid value like =0) or 'no-cache'
+  // Mitigated for shared caches only: 'private' (without invalid value like =0).
   const isPrivateValid = cc.has('private') && cc.get('private') !== '0';
-  const isNoCacheValid = cc.has('no-cache') && cc.get('no-cache') !== '0';
-
-  if (isPrivateValid || isNoCacheValid) {
+  if (isPrivateValid) {
     return [{
       ruleId: 'CACHE-001',
       category: 'header',
@@ -72,12 +70,31 @@ export function checkCacheCookie(
       confidence: 'deterministic',
       provenance: 'response-header',
       outcome: 'pass',
-      title: 'Cache-Control allows local caching for response with sensitive cookies (mitigated by private/no-cache)',
-      impact: 'Intermediate proxy/CDN caching is prevented by "private", but local browser storage persists the response.',
+      title: 'Cache-Control allows local caching for response with sensitive cookies (shared cache prevented by private)',
+      impact: 'Intermediate proxy/CDN caching is prevented by "private", but local browser storage still persists the response.',
       evidence: sanitizeEvidence(cacheControlValue),
-      recommendation: 'Shared CDN caching is prevented by "private", but consider "no-store" if shared computers are in scope.',
+      recommendation: 'Shared CDN caching is prevented by "private", but add "Cache-Control: no-store" if local browser cache storage must be prohibited.',
       reference: REFERENCE,
-      limitations: ['Passive inspection; intermediate caching blocked by private/no-cache.'],
+      limitations: ['Passive inspection; shared proxy caching blocked by private, local storage remains allowed without no-store.'],
+    }];
+  }
+
+  // Note: 'no-cache' requires revalidation before reuse, NOT no storage. Only 'no-store' prohibits storage.
+  const isNoCacheOnly = cc.has('no-cache') && cc.get('no-cache') !== '0';
+  if (isNoCacheOnly) {
+    return [{
+      ruleId: 'CACHE-001',
+      category: 'header',
+      severity: 'medium',
+      confidence: 'deterministic',
+      provenance: 'response-header',
+      outcome: fromCache ? 'partial-coverage' : 'fail',
+      title: 'Cache-Control: no-cache requires revalidation, not no-store, on response setting sensitive cookies',
+      impact: '"no-cache" permits caches to store the response and only requires revalidation before reuse; it does not prohibit storing sensitive cookie responses like "no-store".',
+      evidence: sanitizeEvidence(cacheControlValue),
+      recommendation: 'Add "Cache-Control: no-store" to prevent storing responses that set sensitive authentication or session cookies.',
+      reference: REFERENCE,
+      limitations: fromCache ? ['Response served from browser cache.'] : ['Passive analysis; no-cache permits storage with revalidation.'],
     }];
   }
 

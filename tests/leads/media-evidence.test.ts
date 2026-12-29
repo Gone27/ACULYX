@@ -78,6 +78,8 @@ describe('Media Producer Excerpt & Redaction Regression Coverage', () => {
     expect(state.mediaLeads).toHaveLength(1);
 
     const mediaLead = state.mediaLeads?.[0];
+    // ML shadow mode defaults to opt-in (false): no mlShadowAssessment attached unless explicitly enabled
+    expect(mediaLead?.mlShadowAssessment).toBeUndefined();
     expect(mediaLead).toBeDefined();
     expect(mediaLead?.evidence.preview).not.toContain(queryCanary);
     expect(mediaLead?.evidence.location).not.toContain(queryCanary);

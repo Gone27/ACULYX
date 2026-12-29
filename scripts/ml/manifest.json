@@ -1,8 +1,13 @@
 {
   "corpusVersion": "1.0.0",
+  "corpusNature": "synthetic-authored-fixture",
   "featureSchemaVersion": "1.0.0",
-  "modelVersion": "1.1.0",
-  "artifactSha256": "6eed0ee6cf69e9f6ef8b5efc8b411f55925b8e160a2153fb33818b8ea7e58447",
+  "modelVersion": "1.2.0",
+  "calibrationStatus": "uncalibrated-ranking-score",
+  "evaluationScope": "synthetic-fixture-check-only",
+  "productionGeneralizationValidated": false,
+  "disclaimer": "none — synthetic authored fixtures for local plumbing and regression checks only; not independently sourced or production-validated",
+  "artifactSha256": "3c6d48a4e9b3c5eb2429c06333e0ebf67af3dd0d2c3e918813edc3f7aa1423f3",
   "splitIsolationVerified": true,
   "splits": {
     "train": {
@@ -36,7 +41,7 @@
       ]
     }
   },
-  "validationComparison": {
+  "syntheticValidationFixture": {
     "baseline": {
       "totalRows": 16,
       "labeledRows": 14,
@@ -45,8 +50,9 @@
       "fp": 0,
       "fn": 3,
       "tn": 7,
-      "abstained": 0,
+      "abstainedOnLabeled": 0,
       "abstainedOnUncertain": 0,
+      "totalModelAbstentions": 0,
       "coverageOnLabeled": 1,
       "precision": 1,
       "precision95CI": {
@@ -60,8 +66,7 @@
       },
       "f1": 0.727,
       "fpr": 0,
-      "fnr": 0.429,
-      "brierScore": 0.2143
+      "fnr": 0.429
     },
     "model": {
       "totalRows": 16,
@@ -71,8 +76,9 @@
       "fp": 0,
       "fn": 0,
       "tn": 7,
-      "abstained": 1,
+      "abstainedOnLabeled": 1,
       "abstainedOnUncertain": 1,
+      "totalModelAbstentions": 2,
       "coverageOnLabeled": 0.929,
       "precision": 1,
       "precision95CI": {
@@ -86,11 +92,10 @@
       },
       "f1": 1,
       "fpr": 0,
-      "fnr": 0,
-      "brierScore": 0.0437
+      "fnr": 0
     }
   },
-  "holdoutComparison": {
+  "syntheticHoldoutFixture": {
     "baseline": {
       "totalRows": 20,
       "labeledRows": 18,
@@ -99,8 +104,9 @@
       "fp": 0,
       "fn": 4,
       "tn": 9,
-      "abstained": 0,
+      "abstainedOnLabeled": 0,
       "abstainedOnUncertain": 0,
+      "totalModelAbstentions": 0,
       "coverageOnLabeled": 1,
       "precision": 1,
       "precision95CI": {
@@ -114,8 +120,7 @@
       },
       "f1": 0.714,
       "fpr": 0,
-      "fnr": 0.444,
-      "brierScore": 0.2222
+      "fnr": 0.444
     },
     "model": {
       "totalRows": 20,
@@ -125,8 +130,9 @@
       "fp": 0,
       "fn": 1,
       "tn": 9,
-      "abstained": 2,
+      "abstainedOnLabeled": 2,
       "abstainedOnUncertain": 1,
+      "totalModelAbstentions": 3,
       "coverageOnLabeled": 0.889,
       "precision": 1,
       "precision95CI": {
@@ -140,9 +146,8 @@
       },
       "f1": 0.941,
       "fpr": 0,
-      "fnr": 0.111,
-      "brierScore": 0.0404
+      "fnr": 0.111
     }
   },
-  "acceptedForShadowStage": true
+  "syntheticFixtureCheckPassed": true
 }

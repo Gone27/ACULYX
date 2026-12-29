@@ -1,0 +1,15 @@
+# V4 benchmark coverage
+
+Run `npm run benchmark:replay` for seven offline synthetic CLI cases. Revision 4 retains the hardened and missing-HSTS responses. It derives five more inputs by omitting one declared header from the hardened fixture per run. Four expect an actionable result and one expects only an informational observation. The two benign inputs are synthetic variants of the same page. They do not measure independent sites.
+
+The manifest pins the extension, CLI build, media specification, ML feature schema and the SHA-256 of the sorted, LF-normalized files under `src/rules`. A changed rules hash stops replay and prints the current hash. Review the rule changes and any expected differences before updating the pin. Capture cases use `source: "capture"` and a calendar date in YYYY-MM-DD format no later than the preparation date. Synthetic cases omit the capture date or set it to null. The report splits counts by application alias, version and source.
+
+Use the minimal structure in [the fixture](../tests/fixtures/cli-sample.har). Keep each HAR under its manifest directory. Use a canonical HTTP or HTTPS URL with a synthetic hostname and path. Omit comments, creator details from real captures, timestamps, nonzero timings, sizes other than 0 or -1, private headers, redirect locations, bodies, cookies, credentials, fragments and query strings. Use only the policy headers listed in [the validator](../scripts/replay-privacy.ts). All entries must pass, including those outside the selected route. Review the remaining values for identifying details before sharing. Structural checks cannot establish that arbitrary text is anonymous. Ad hoc CLI import still accepts a broader range of HAR files.
+
+Each manifest entry pins the SHA-256 of the UTF-8 HAR with LF line endings. The runner records the manifest hash and effective input hashes, rejects duplicate inputs, and reports missing rules, severity drift, unexpected informational results, and incomplete cases by stage. Occurrences are counted once per rule and input. Unique false-positive rule IDs are counted separately. Fixture regressions fail the command even when the aggregate rate meets its target.
+
+The fixture set measures header replay only. Juice Shop, crAPI, DVGA and the dated five-site benign corpus have no pinned captures in this checkout. Their recall and false positives per 100 pages are unmeasured. Run the replay command with a separate manifest path when locally captured, scrubbed and independently labelled responses are available. Preserve fixture version and source in each case. Response bodies, request headers and session material do not belong in the corpus.
+
+## Media collector performance
+
+Run `npm run benchmark:media` separately from the accuracy checks. Each synthetic document contains 5,000 image references and four late document or playlist references. Both PNG and extensionless variants run five warmups and 25 measured samples. Median and p95 describe the Node collector with a mock DOM. Heap deltas can include garbage collection and do not measure peak browser memory. Only counts and reference survival determine success.

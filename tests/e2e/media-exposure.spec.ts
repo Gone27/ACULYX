@@ -238,6 +238,29 @@ test.describe('V1 Media & Document Passive Inventory E2E', () => {
       await expect(mediaList).not.toContainText('bare-banner.png');
       await expect(sidepanelPage.locator('#sp-media-coverage-banner')).toContainText('CSS url() styles omitted in V1');
       await expect(mediaList).not.toContainText('CANARY_PLAYWRIGHT_999');
+      await mediaList.getByRole('button', { name: 'Preview report' }).first().click();
+      const preview = sidepanelPage.locator('#finding-preview-text');
+      await expect(sidepanelPage.locator('#finding-preview-mode')).toHaveValue('envelope-md');
+      await sidepanelPage.locator('#finding-preview-mode').selectOption('detailed-md');
+      await expect(preview).toContainText('Access not checked');
+      await expect(preview).not.toContainText('CANARY_PLAYWRIGHT_999');
+      const expectedMarkdown = await preview.textContent();
+      const markdownPromise = sidepanelPage.waitForEvent('download');
+      await sidepanelPage.locator('#finding-save').click();
+      const saved = await markdownPromise;
+      expect(fs.readFileSync(await saved.path(), 'utf8')).toBe(expectedMarkdown);
+
+      const downloadPromise = sidepanelPage.waitForEvent('download');
+      await sidepanelPage.locator('#media-save-coverage').click();
+      await expect(sidepanelPage.locator('#output-content')).toContainText('"retained": 2');
+      await sidepanelPage.locator('#output-confirm').click();
+      const download = await downloadPromise;
+      expect(download.suggestedFilename()).toBe('aculyx-media-coverage.json');
+      const coverageJson = fs.readFileSync(await download.path(), 'utf8');
+      expect(coverageJson).toContain('CSS url() styles omitted in V1');
+      expect(coverageJson).toContain('"retained": 2');
+      expect(coverageJson).not.toMatch(/CANARY_|Payroll|bare-banner|https?:/);
+
       await expect(mediaList).toContainText('MIME: unknown');
       await expect(mediaList).toContainText('copying or sharing raw tokenized URLs is disabled in V1');
 
@@ -358,6 +381,13 @@ test.describe('V1 Media & Document Passive Inventory E2E', () => {
       await sidepanelPage.click('#tab-findings');
       await expect(sidepanelPage.locator('#sp-media-section')).toBeVisible();
 
+      const reviewsPage = await context.newPage();
+      await reviewsPage.goto(`chrome-extension://${extensionId}/src/options/options.html`);
+      await reviewsPage.click('button[data-section="leads"]');
+      await reviewsPage.locator('#review-data-enable').check();
+      await expect(reviewsPage.locator('#review-data-progress')).toContainText('0/500');
+      await reviewsPage.close();
+
       const targetPage = await context.newPage();
       await targetPage.bringToFront();
       await targetPage.goto(`${baseOrigin}/real-media-fixture`, { waitUntil: 'domcontentloaded' });
@@ -383,6 +413,24 @@ test.describe('V1 Media & Document Passive Inventory E2E', () => {
       await expect(pdfRegion).toContainText('generic-token (query values redacted)');
       await expect(pdfRegion).not.toContainText('CANARY_REAL_PIPE_999');
 
+      const dataset = pdfCard.getByRole('combobox', { name: 'Record a review for the optional local dataset' });
+      const saveReviewBtn = pdfCard.getByRole('button', { name: 'Save review' });
+      const reviewFormStatus = pdfCard.locator('.lead-review-status');
+      await dataset.selectOption('insufficient-evidence');
+      // Selecting a reason must NOT persist before clicking "Save review".
+      const beforeSave = await background.evaluate(async () => JSON.stringify(await chrome.storage.local.get('aculyx_review_dispositions_v1')));
+      expect(beforeSave).not.toContain('insufficient-evidence');
+      await pdfCard.getByRole('radio', { name: 'Useful', exact: true }).check();
+      await saveReviewBtn.click();
+      await expect(reviewFormStatus).toHaveText('Local review saved');
+      const reviewed = await background.evaluate(async () => JSON.stringify(await chrome.storage.local.get('aculyx_review_dispositions_v1')));
+      expect(reviewed).toContain('insufficient-evidence');
+      expect(reviewed).toContain('"usefulness":"useful"');
+      expect(reviewed).not.toMatch(/Payroll|CANARY_|127\.0\.0\.1/);
+      await dataset.selectOption('remove');
+      await saveReviewBtn.click();
+      await expect(reviewFormStatus).toHaveText('Review deleted');
+
       // Assert zero generic Lead Radar leads collected when leadsEnabled=false
       await expect(sidepanelPage.locator('#sp-leads-list .lead-card')).toHaveCount(0);
 
@@ -403,6 +451,107 @@ test.describe('V1 Media & Document Passive Inventory E2E', () => {
       await context.close();
     } finally {
       server.close();
+    }
+  });
+
+  test('persists mediaDetectionEnabled and mlShadowEnabled via real Options UI save, reload, and discard flows', async () => {
+    const testExtDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aculyx-e2e-media-opts-'));
+    const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aculyx-e2e-media-opts-user-'));
+    tempDirs.push(testExtDir, userDataDir);
+    fs.cpSync(extensionPath, testExtDir, { recursive: true });
+
+    let context;
+    try {
+      context = await chromium.launchPersistentContext(userDataDir, {
+        headless: false,
+        args: [
+          '--headless=new',
+          `--disable-extensions-except=${testExtDir}`,
+          `--load-extension=${testExtDir}`,
+          '--no-sandbox',
+        ],
+      });
+
+      let [background] = context.serviceWorkers();
+      if (!background) {
+        background = await context.waitForEvent('serviceworker', { timeout: 10_000 });
+      }
+      const extensionId = background.url().split('/')[2];
+      expect(extensionId).toBeDefined();
+
+      const optionsPage = await context.newPage();
+      await optionsPage.goto(`chrome-extension://${extensionId}/src/options/options.html`);
+      await optionsPage.waitForFunction(() => document.getElementById('nav-dirty-badge') !== null, undefined, { timeout: 10_000 });
+      await optionsPage.waitForTimeout(400);
+
+      await optionsPage.click('button[data-section="leads"]');
+      const mediaToggle = optionsPage.locator('#media-detection-enabled-toggle');
+      const mlToggle = optionsPage.locator('#ml-shadow-enabled-toggle');
+      const discardBtn = optionsPage.locator('#btn-discard');
+      const saveBtn = optionsPage.locator('#save-btn');
+
+      const reviews = optionsPage.locator('#review-data-enable');
+      await expect(reviews).not.toBeChecked();
+      await reviews.check();
+      await expect(optionsPage.locator('#review-data-progress')).toContainText('0/500 eligible reviews');
+      await optionsPage.locator('#review-data-export').click();
+      await expect(optionsPage.locator('#review-export-text')).toContainText('"reviewThresholdMet": false');
+      await optionsPage.locator('#review-data-preview button').first().click();
+      optionsPage.once('dialog', dialog => { void dialog.accept(); });
+      await reviews.uncheck();
+      await expect(optionsPage.locator('#review-data-progress')).toBeHidden();
+
+      // Default: Media checked, ML Shadow opt-in unchecked, Discard hidden
+      await expect(mediaToggle).toBeChecked();
+      await expect(mlToggle).not.toBeChecked();
+      await expect(discardBtn).toBeHidden();
+
+      // Uncheck Media & check ML -> dirty state active -> Discard reverts both without persisting
+      await mediaToggle.uncheck();
+      await mlToggle.check();
+      await expect(discardBtn).toBeVisible();
+      await expect(optionsPage.locator('#save-status')).toContainText('Unsaved changes');
+      await discardBtn.click();
+      await expect(mediaToggle).toBeChecked();
+      await expect(mlToggle).not.toBeChecked();
+      await expect(discardBtn).toBeHidden();
+
+      // Opt-in ML & disable Media -> Save -> reload page -> persists cleanly in UI and background
+      await mediaToggle.uncheck();
+      await mlToggle.check();
+      await saveBtn.click();
+      await expect(optionsPage.locator('#save-status')).toContainText('Settings saved');
+
+      await expect.poll(async () => background.evaluate(async () => {
+        const bg = self as unknown as {
+          __SettingsService?: { getSettings: () => Promise<{ mediaDetectionEnabled?: boolean; mlShadowEnabled?: boolean }> };
+        };
+        const s = await bg.__SettingsService?.getSettings();
+        return { media: s?.mediaDetectionEnabled, ml: s?.mlShadowEnabled };
+      })).toEqual({ media: false, ml: true });
+
+      await optionsPage.reload();
+      await optionsPage.waitForFunction(() => document.getElementById('nav-dirty-badge') !== null, undefined, { timeout: 10_000 });
+      await optionsPage.click('button[data-section="leads"]');
+      await expect(mediaToggle).not.toBeChecked();
+      await expect(mlToggle).toBeChecked();
+
+      // Disable ML again -> save -> verify independent persistence back to false
+      await mlToggle.uncheck();
+      await saveBtn.click();
+      await expect(optionsPage.locator('#save-status')).toContainText('Settings saved');
+      await expect.poll(async () => background.evaluate(async () => {
+        const bg = self as unknown as {
+          __SettingsService?: { getSettings: () => Promise<{ mediaDetectionEnabled?: boolean; mlShadowEnabled?: boolean }> };
+        };
+        const s = await bg.__SettingsService?.getSettings();
+        return { media: s?.mediaDetectionEnabled, ml: s?.mlShadowEnabled };
+      })).toEqual({ media: false, ml: false });
+
+      await optionsPage.close();
+      await context.close();
+    } finally {
+      // Cleanup handled by afterAll
     }
   });
 });

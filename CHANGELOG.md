@@ -1,3 +1,11 @@
+## Unreleased
+
+- Implemented the opt-in, exact-plan-bound, same-origin endpoint exposure catalog for discovered endpoints; response samples are bounded and only signature categories are surfaced.
+- Added fixed, byte-exact GraphQL introspection with a narrowly allowlisted read-only POST exception and bounded schema summaries; mutation requests remain unsupported.
+- Added local CORS proof-harness, GraphQL cURL draft and credential-free Postman collection generation, plus a bounded privacy-minimized structural comparison utility.
+- Added an explicit Account A/B read-only comparison UI using two researcher-provided Authorization headers only, with in-scope revalidation, no ambient cookies, manual redirects, bounded response sampling and a per-origin cooldown. It does not replay a captured request or prove separate browser session isolation.
+- Added adversarial tests for comparison scope, consent, header validation, sequencing, scope revocation, truncation and response-value exclusion. Updated `docs/ACTIVE_VERIFICATION_ROADMAP.md` to separate completed increments from session-isolation, DOM-taint, proxy-compatibility and S4/benchmark work that remains unverified.
+
 # Changelog
 
 All notable changes to this project will be documented in this file.
@@ -255,10 +263,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Chains & Attack Surface Ranking**:
   - Correlates multi-lead attack paths into composite exploit scenarios (e.g., Open Redirect + OAuth Implicit Grant &rarr; Account Takeover).
   - Dynamic prioritization algorithm balancing finding potential, confidence, evidence tier, and scope status.
-- **Hunter Active Verification Engine & Hunter Edition Build Flavor**:
+- **Hunter Active Verification Engine & Unified Chrome Build Mode (superseded `dist-hunter/`)**:
   - Controlled, rate-limited, user-confirmed active HTTP probes (GET, HEAD, OPTIONS) for safe out-of-band vulnerability verification.
   - Recomputes scope status on background and enforces explicit user confirmation.
-  - Introduced dedicated **ACULYX Hunter Edition** build flavor (`npm run build:hunter`) outputting to `dist-hunter/` with configured active probe CSP permissions (`connect-src 'self' http: https:`).
+  - Historically prototyped as a separate `build:hunter` flavor (`dist-hunter/`), later unified into the single Chrome distribution (`dist/`) with runtime **Normal** (default) / **Hunter** mode switching.
 - **ACULYX Canonical Identity & Branding**:
   - Rebranded the extension from SecCheck to **ACULYX** (descriptor: *Header & Cookie Security Checker*).
   - Authored and owned by **Dhyan Patel**; updated `LICENSE` to Copyright 2024–2026 Dhyan Patel.

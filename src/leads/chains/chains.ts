@@ -1,4 +1,14 @@
 import type { ChainRule, Lead } from '../types';
+import { registrableDomain } from '../../rules/headers/subdomain-trust';
+
+export const MAX_CHAIN_NEIGHBORS = 20;
+
+export interface ChainLinkSummary {
+  leadId: string;
+  neighborIds: string[];
+  omittedNeighborsCount: number;
+  reasons: string[];
+}
 
 export function extractApex(originOrUrl: string): string {
   try {
@@ -6,13 +16,8 @@ export function extractApex(originOrUrl: string): string {
     if (originOrUrl.startsWith('http://') || originOrUrl.startsWith('https://')) {
       hostname = new URL(originOrUrl).hostname;
     }
-    const parts = hostname.split('.');
-    if (parts.length <= 2) return hostname;
-    const secondLast = parts[parts.length - 2];
-    if (secondLast !== undefined && secondLast.length > 0 && ['co', 'com', 'org', 'net', 'edu', 'gov'].includes(secondLast) && parts.length >= 3) {
-      return parts.slice(-3).join('.');
-    }
-    return parts.slice(-2).join('.');
+    const reg = registrableDomain(hostname);
+    return reg !== null && reg.length > 0 ? reg : hostname;
   } catch {
     return originOrUrl;
   }
@@ -57,7 +62,7 @@ export const CHAINS: ChainRule[] = [
   {
     id: 'CH-006',
     needs: ['cloud-bucket', 'excessive-data'],
-    sameOrigin: false,
+    sameOrigin: true,
     potential: 'high',
     next: ['Cross-reference exposed bucket identifiers with excessive data leak keys'],
   },
@@ -73,10 +78,58 @@ export const CHAINS: ChainRule[] = [
 export interface ChainEvaluationResult {
   leads: Lead[];
   activeChains: { chain: ChainRule; matchedLeads: Lead[] }[];
+  linkSummaries?: Record<string, ChainLinkSummary>;
+}
+
+function stableSortGroupLeads(group: readonly Lead[]): Lead[] {
+  return [...group].sort((a, b) => {
+    const prio = (b.priority ?? 0) - (a.priority ?? 0);
+    if (prio !== 0) return prio;
+    const ts = b.timestamp - a.timestamp;
+    if (ts !== 0) return ts;
+    return a.ruleId.localeCompare(b.ruleId) || a.id.localeCompare(b.id);
+  });
+}
+
+export function buildChainLinkSummary(
+  activeChains: ReadonlyArray<{ chain: ChainRule; matchedLeads: Lead[] }>,
+): Record<string, ChainLinkSummary> {
+  const byLead = new Map<string, { neighbors: Set<string>; reasons: Set<string> }>();
+
+  for (const { chain, matchedLeads } of activeChains) {
+    const boundaryReason = chain.sameOrigin === true
+      ? `${chain.id} (${chain.needs.join(' + ')}) on identical origin`
+      : chain.sameApex === true
+        ? `${chain.id} (${chain.needs.join(' + ')}) under shared registrable domain`
+        : `${chain.id} (${chain.needs.join(' + ')})`;
+    for (const lead of matchedLeads) {
+      let acc = byLead.get(lead.id);
+      if (!acc) {
+        acc = { neighbors: new Set<string>(), reasons: new Set<string>() };
+        byLead.set(lead.id, acc);
+      }
+      acc.reasons.add(boundaryReason);
+      for (const peer of matchedLeads) {
+        if (peer.id !== lead.id) acc.neighbors.add(peer.id);
+      }
+    }
+  }
+
+  const summaries: Record<string, ChainLinkSummary> = {};
+  for (const [leadId, acc] of byLead) {
+    const sorted = Array.from(acc.neighbors).sort();
+    summaries[leadId] = {
+      leadId,
+      neighborIds: sorted.slice(0, MAX_CHAIN_NEIGHBORS),
+      omittedNeighborsCount: Math.max(0, sorted.length - MAX_CHAIN_NEIGHBORS),
+      reasons: Array.from(acc.reasons).sort(),
+    };
+  }
+  return summaries;
 }
 
 export function evaluateChains(leads: Lead[]): ChainEvaluationResult {
-  // Clone leads to avoid mutating input directly
+  // Clone leads and sort deterministically so matching never depends on input array permutation
   const updatedLeads = leads.map(l => ({ ...l, tags: [...l.tags], chainIds: [...(l.chainIds !== undefined ? l.chainIds : [])] }));
   const activeChains: { chain: ChainRule; matchedLeads: Lead[] }[] = [];
 
@@ -85,14 +138,28 @@ export function evaluateChains(leads: Lead[]): ChainEvaluationResult {
     if (requiredNeeds.length === 0) continue;
 
     // Filter leads that match at least one need and are not out-of-scope
-    const candidateLeads = updatedLeads.filter(lead =>
-      lead.scopeStatus !== 'out-of-scope' &&
-      requiredNeeds.some(need => lead.tags.includes(need) || lead.ruleId === need)
+    const candidateLeads = stableSortGroupLeads(
+      updatedLeads.filter(lead =>
+        lead.scopeStatus !== 'out-of-scope' &&
+        requiredNeeds.some(need => lead.tags.includes(need) || lead.ruleId === need)
+      ),
     );
 
-    // Group leads by domain/origin boundary if required
+    // Group leads by validated origin/domain boundary (defaulting to exact origin unless sameApex explicitly enabled for in-scope peers)
     let groups: Lead[][] = [];
-    if (chain.sameOrigin === true) {
+    if (chain.sameApex === true && chain.sameOrigin !== true) {
+      const apexMap = new Map<string, Lead[]>();
+      for (const lead of candidateLeads) {
+        const apex = lead.scopeStatus === 'in-scope' ? extractApex(lead.origin) : lead.origin;
+        const list = apexMap.get(apex);
+        if (list !== undefined) {
+          list.push(lead);
+        } else {
+          apexMap.set(apex, [lead]);
+        }
+      }
+      groups = Array.from(apexMap.values());
+    } else {
       const originMap = new Map<string, Lead[]>();
       for (const lead of candidateLeads) {
         const list = originMap.get(lead.origin);
@@ -103,23 +170,9 @@ export function evaluateChains(leads: Lead[]): ChainEvaluationResult {
         }
       }
       groups = Array.from(originMap.values());
-    } else if (chain.sameApex === true) {
-      const apexMap = new Map<string, Lead[]>();
-      for (const lead of candidateLeads) {
-        const apex = extractApex(lead.origin);
-        const list = apexMap.get(apex);
-        if (list !== undefined) {
-          list.push(lead);
-        } else {
-          apexMap.set(apex, [lead]);
-        }
-      }
-      groups = Array.from(apexMap.values());
-    } else {
-      groups = [candidateLeads];
     }
 
-    // Evaluate each group against chain requirements
+    // Evaluate each sorted group deterministically against chain requirements
     for (const group of groups) {
       const matchedGroupLeads: Lead[] = [];
       let allNeedsSatisfied = true;
@@ -153,5 +206,9 @@ export function evaluateChains(leads: Lead[]): ChainEvaluationResult {
     }
   }
 
-  return { leads: updatedLeads, activeChains };
+  return {
+    leads: updatedLeads,
+    activeChains,
+    linkSummaries: buildChainLinkSummary(activeChains),
+  };
 }

@@ -207,6 +207,44 @@ describe('Production Canary Leak Prevention Integration Tests', () => {
     });
   });
 
+  it('omits plain header values and undeclared fields without changing the source', () => {
+    const marker = 'garden chair';
+    const url = 'https://garden:chair@example.com/path?note=garden-chair#garden-chair';
+    const state = createCleanTabState();
+    const extras = { extensionData: { memo: marker } };
+    const headers = { Authorization: marker, 'Set-Cookie': marker, 'X-Custom': marker };
+    const rawHeaders = [{ name: 'Cookie', value: marker }];
+    state.origin = url;
+    Object.assign(state, extras);
+    const [cookie] = state.cookies;
+    const [hop] = state.hops;
+    const [finding] = state.findings;
+    if (!cookie || !hop || !finding) throw new Error('Incomplete privacy fixture');
+    Object.assign(cookie, { ...extras, setterUrl: url, value: marker });
+    Object.assign(hop, { ...extras, headers, rawHeaders });
+    Object.assign(finding, extras);
+    Object.assign(state.subdomainTrust, extras);
+    Object.assign(state.coverage, extras);
+    state.coverage.ledger = [{ ...extras, type: 'navigation', source: 'network', url, timestamp: 1 }];
+    state.apiEndpoints = new Map([[url, {
+      ...extras, normalizedPath: url, isFirstParty: true, findings: state.findings,
+      lastHop: { ...extras, requestId: '2', tabId: 42, url, normalizedPath: url, method: 'GET',
+        status: 200, requestOrigin: url, headers, rawHeaders },
+    }]]);
+    const original = structuredClone(state);
+    const json = exportJsonReport(state);
+    for (const output of [json, exportMarkdownReport(state), exportSarifReport(state)]) {
+      expect(output).not.toMatch(/garden[ -]chair|garden:chair|extensionData/);
+    }
+    expect(JSON.parse(json)).toMatchObject({
+      origin: 'https://example.com',
+      cookies: [{ secure: true, setterUrl: 'https://example.com/path' }],
+      hops: [{ headers: {}, rawHeaders: [], status: 200 }],
+      apiEndpoints: [['https://example.com/path', { lastHop: { headers: {}, rawHeaders: [], status: 200 } }]],
+    });
+    expect(state).toEqual(original);
+  });
+
   describe('TASK 2 & SessionStorage: Rejection of unredacted state and success of sanitized state', () => {
     let mockSessionStore: Record<string, unknown> = {};
 

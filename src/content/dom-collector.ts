@@ -8,6 +8,8 @@
  * Also listens for CustomEvents from S3 (main-world-hooks) and relays them to background.
  */
 
+import type { GetCollectorGateResponse, RecheckCollectorGateMessage, RecheckCollectorGateResponse } from '../shared/messaging';
+
 export interface ExtractedFormInput {
   name?: string | undefined;
   type?: string | undefined;
@@ -59,6 +61,7 @@ export interface DomCollectionResult {
   metaTags: ExtractedMetaData[];
   comments: string[];
   hydrationGlobals: ExtractedHydrationGlobals;
+  /** Validated lowercase hostnames from PerformanceResourceTiming entries (no URLs, paths, queries, fragments, or credentials). */
   resourceTiming: string[];
   storageKeyNames: {
     localStorage: string[];
@@ -67,21 +70,41 @@ export interface DomCollectionResult {
   mediaObservations?: DomResourceCollectionPayload | undefined;
 }
 
-const INLINE_SCRIPT_BUDGET_BYTES = 2 * 1024 * 1024; // 2 MB budget
-const MAX_COMMENTS = 200;
+const INLINE_SCRIPT_BUDGET_BYTES = 256 * 1024; // 256 KiB budget
+const MAX_SINGLE_SCRIPT_BYTES = 64 * 1024;
+const MAX_COMMENTS = 50;
+const MAX_COMMENT_LENGTH = 512;
 const MAX_LINKS = 500;
 const MAX_RESOURCES = 500;
+
+const EMAIL_PII_REDACT_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
+const SSN_PII_REDACT_RE = /\b\d{3}-\d{2}-\d{4}\b/g;
+const COMMENT_AUTH_TOKEN_REDACT_RE = /\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{12,}/gi;
+
+function sanitizeDomSnippet(raw: string, maxLen: number): string {
+  const sliced = raw.slice(0, maxLen);
+  return sliced
+    .replace(EMAIL_PII_REDACT_RE, '[email]')
+    .replace(SSN_PII_REDACT_RE, '[ssn]');
+}
+
+function sanitizeCommentSnippet(raw: string, maxLen: number): string {
+  return sanitizeDomSnippet(raw, maxLen).replace(COMMENT_AUTH_TOKEN_REDACT_RE, '[auth-redacted]');
+}
 
 export interface CollectDomOptions {
   collectLeads?: boolean;
   collectMedia?: boolean;
+  collectHydration?: boolean;
+  onlyNewTiming?: boolean;
 }
 
 export function collectDomLeads(options?: CollectDomOptions): DomCollectionResult {
   const shouldCollectLeads = options?.collectLeads !== false;
   const shouldCollectMedia = options?.collectMedia !== false;
+  const shouldCollectHydration = shouldCollectLeads && options?.collectHydration === true;
   const baseLeads = shouldCollectLeads
-    ? collectGenericDomSignals()
+    ? collectGenericDomSignals(shouldCollectHydration)
     : {
         forms: [] as ExtractedFormData[],
         iframes: [] as ExtractedIframeData[],
@@ -96,11 +119,31 @@ export function collectDomLeads(options?: CollectDomOptions): DomCollectionResul
 
   return {
     ...baseLeads,
-    ...(shouldCollectMedia ? { mediaObservations: collectMediaObservations() } : {}),
+    ...(shouldCollectMedia ? { mediaObservations: collectMediaObservations(1, 1, options?.onlyNewTiming === true) } : {}),
   };
 }
 
-function collectGenericDomSignals(): Omit<DomCollectionResult, 'mediaObservations'> {
+export function sanitizeResourceTimingHost(rawName: string): string | null {
+  if (typeof rawName !== 'string' || rawName.length === 0 || rawName.length > 4096) {
+    return null;
+  }
+  try {
+    const parsed = new URL(rawName);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (host.length === 0 || host.length > 253) {
+      return null;
+    }
+    const verified = new URL(`https://${host}`);
+    return verified.hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function collectGenericDomSignals(collectHydration: boolean): Omit<DomCollectionResult, 'mediaObservations'> {
   // 1. Forms
   const forms: ExtractedFormData[] = [];
   const formElements = Array.from(document.querySelectorAll('form'));
@@ -159,12 +202,29 @@ function collectGenericDomSignals(): Omit<DomCollectionResult, 'mediaObservation
     const mapMatch = rawText.match(/\/\/[#@]\s*sourceMappingURL=([^\s]+)/) ??
                      rawText.match(/\/\*[#@]\s*sourceMappingURL=([^\s]+)\s*\*\//);
     if (mapMatch !== null && mapMatch[1] !== undefined && mapMatch[1].length > 0) {
-      sourceMappingURL = mapMatch[1];
+      const rawSmUrl = mapMatch[1].trim();
+      if (!rawSmUrl.toLowerCase().startsWith('data:')) {
+        const sanitizedSm = sanitizeClientUrl(rawSmUrl.slice(0, 1024));
+        if (sanitizedSm.length > 0) {
+          sourceMappingURL = sanitizedSm;
+        }
+      }
     }
 
     if (src.length === 0 && rawText.length > 0 && remainingBudget > 0) {
-      const sliceLen = Math.min(rawText.length, remainingBudget);
-      inlineContent = rawText.slice(0, sliceLen);
+      const cleanedText = rawText
+        .replace(/(\/\/[#@]\s*sourceMappingURL=)([^\s]+)/g, (_m, prefix: string, urlTok: string) =>
+          urlTok.trim().toLowerCase().startsWith('data:')
+            ? `${prefix}[data-redacted]`
+            : `${prefix}${sanitizeClientUrl(urlTok)}`,
+        )
+        .replace(/(\/\*[#@]\s*sourceMappingURL=)([^\s]+)(\s*\*\/)/g, (_m, prefix: string, urlTok: string, suffix: string) =>
+          urlTok.trim().toLowerCase().startsWith('data:')
+            ? `${prefix}[data-redacted]${suffix}`
+            : `${prefix}${sanitizeClientUrl(urlTok)}${suffix}`,
+        );
+      const sliceLen = Math.min(cleanedText.length, MAX_SINGLE_SCRIPT_BYTES, remainingBudget);
+      inlineContent = sanitizeDomSnippet(cleanedText, sliceLen);
       remainingBudget -= sliceLen;
     }
 
@@ -185,20 +245,8 @@ function collectGenericDomSignals(): Omit<DomCollectionResult, 'mediaObservation
     });
   }
 
-  // 5. Meta tags
+  // 5. Meta tags (unused generic meta content is not forwarded across IPC)
   const metaTags: ExtractedMetaData[] = [];
-  const metaElements = Array.from(document.querySelectorAll('meta'));
-  for (const meta of metaElements) {
-    const name = meta.getAttribute('name') ?? meta.getAttribute('property') ?? meta.getAttribute('http-equiv') ?? '';
-    const content = meta.getAttribute('content') ?? '';
-    let generator: string | undefined;
-    if (name.toLowerCase() === 'generator') {
-      generator = content;
-    }
-    if (name.length > 0 || content.length > 0) {
-      metaTags.push({ name, content, generator });
-    }
-  }
 
   // 6. HTML Comments
   const comments: string[] = [];
@@ -209,7 +257,7 @@ function collectGenericDomSignals(): Omit<DomCollectionResult, 'mediaObservation
     while ((node = iterator.nextNode()) !== null && count < MAX_COMMENTS) {
       const val = node.nodeValue?.trim();
       if (typeof val === 'string' && val.length > 0) {
-        comments.push(val.slice(0, 2048));
+        comments.push(sanitizeCommentSnippet(val, MAX_COMMENT_LENGTH));
         count++;
       }
     }
@@ -217,53 +265,55 @@ function collectGenericDomSignals(): Omit<DomCollectionResult, 'mediaObservation
     // Ignore iterator errors
   }
 
-  // 7. Hydration Globals & framework state tags
+  // 7. Framework Hydration Globals (only collected when explicit Deep Mode is enabled)
   const hydrationGlobals: ExtractedHydrationGlobals = {};
+  if (collectHydration) {
+    const nextDataEl = document.getElementById('__NEXT_DATA__');
+    if (nextDataEl !== null && typeof nextDataEl.textContent === 'string' && nextDataEl.textContent.length > 0) {
+      hydrationGlobals.nextData = sanitizeDomSnippet(nextDataEl.textContent, 50_000);
+    }
 
-  // Next.js: <script id="__NEXT_DATA__" type="application/json">
-  const nextDataEl = document.getElementById('__NEXT_DATA__');
-  if (nextDataEl !== null && typeof nextDataEl.textContent === 'string' && nextDataEl.textContent.length > 0) {
-    hydrationGlobals.nextData = nextDataEl.textContent.slice(0, 100_000);
+    const nuxtDataEl = document.getElementById('__NUXT_DATA__');
+    if (nuxtDataEl !== null && typeof nuxtDataEl.textContent === 'string' && nuxtDataEl.textContent.length > 0) {
+      hydrationGlobals.nuxt = sanitizeDomSnippet(nuxtDataEl.textContent, 50_000);
+    }
+
+    for (const script of scriptElements) {
+      const txt = script.textContent ?? '';
+      if (hydrationGlobals.nuxt === undefined && txt.includes('window.__NUXT__')) {
+        hydrationGlobals.nuxt = sanitizeDomSnippet(txt, 50_000);
+      }
+      if (hydrationGlobals.initialState === undefined && txt.includes('__INITIAL_STATE__')) {
+        hydrationGlobals.initialState = sanitizeDomSnippet(txt, 50_000);
+      }
+      if (hydrationGlobals.apolloState === undefined && txt.includes('__APOLLO_STATE__')) {
+        hydrationGlobals.apolloState = sanitizeDomSnippet(txt, 50_000);
+      }
+      if (hydrationGlobals.env === undefined && (txt.includes('window.__ENV__') || txt.includes('window.ENV'))) {
+        hydrationGlobals.env = sanitizeDomSnippet(txt, 50_000);
+      }
+    }
+
+    const rootDataEnv = document.documentElement.getAttribute('data-env') ?? document.body?.getAttribute('data-env');
+    if (typeof rootDataEnv === 'string' && rootDataEnv.length > 0 && hydrationGlobals.env === undefined) {
+      hydrationGlobals.env = sanitizeDomSnippet(rootDataEnv, 4096);
+    }
   }
 
-  // Nuxt.js: <script id="__NUXT_DATA__"> or window.__NUXT__
-  const nuxtDataEl = document.getElementById('__NUXT_DATA__');
-  if (nuxtDataEl !== null && typeof nuxtDataEl.textContent === 'string' && nuxtDataEl.textContent.length > 0) {
-    hydrationGlobals.nuxt = nuxtDataEl.textContent.slice(0, 100_000);
-  }
-
-  // Check script tags for state assignments or data attributes
-  for (const script of scriptElements) {
-    const txt = script.textContent ?? '';
-    if (hydrationGlobals.nuxt === undefined && txt.includes('window.__NUXT__')) {
-      hydrationGlobals.nuxt = txt.slice(0, 50_000);
-    }
-    if (hydrationGlobals.initialState === undefined && txt.includes('__INITIAL_STATE__')) {
-      hydrationGlobals.initialState = txt.slice(0, 50_000);
-    }
-    if (hydrationGlobals.apolloState === undefined && txt.includes('__APOLLO_STATE__')) {
-      hydrationGlobals.apolloState = txt.slice(0, 50_000);
-    }
-    if (hydrationGlobals.env === undefined && (txt.includes('window.__ENV__') || txt.includes('window.ENV'))) {
-      hydrationGlobals.env = txt.slice(0, 50_000);
-    }
-  }
-
-  // Check dataset on root or body
-  const rootDataEnv = document.documentElement.getAttribute('data-env') ?? document.body?.getAttribute('data-env');
-  if (typeof rootDataEnv === 'string' && rootDataEnv.length > 0 && hydrationGlobals.env === undefined) {
-    hydrationGlobals.env = rootDataEnv;
-  }
-
-  // 8. Performance resource timing
+  // 8. Performance resource timing (reduced to deduplicated validated hostnames only)
   const resourceTiming: string[] = [];
+  const seenTimingHosts = new Set<string>();
   try {
     if (typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function') {
       const entries = performance.getEntriesByType('resource');
       for (let i = 0; i < Math.min(entries.length, MAX_RESOURCES); i++) {
         const item = entries[i];
         if (item !== undefined && typeof item.name === 'string' && item.name.length > 0) {
-          resourceTiming.push(item.name);
+          const safeHost = sanitizeResourceTimingHost(item.name);
+          if (safeHost !== null && !seenTimingHosts.has(safeHost)) {
+            seenTimingHosts.add(safeHost);
+            resourceTiming.push(safeHost);
+          }
         }
       }
     }
@@ -317,7 +367,8 @@ function collectGenericDomSignals(): Omit<DomCollectionResult, 'mediaObservation
   };
 }
 
-const COLLECTOR_DOC_PATH_SUFFIX_RE = /\.(?:m3u8|mpd|pdf|docx?|docm|dotx?|dotm|xlsx?|xlsm|xlsb|xltx?|pptx?|pptm|ppsx?|potx?|odt|ott|ods|ots|odp|otp|rtf|vtt|srt|ttml|dfxp|mp4|webm|mov|m4v|mkv|mp3|wav|ogg|m4a|aac|flac|zip|tar|gz|tgz|7z|bak|sql)$/i;
+const COLLECTOR_DOC_PATH_SUFFIX_RE = /\.(?:m3u8|mpd|pdf|docx?|docm|dotx?|dotm|xlsx?|xlsm|xlsb|xltx?|pptx?|pptm|ppsx?|potx?|odt|ott|ods|ots|odp|otp|rtf|csv|vtt|srt|ttml|dfxp|mp4|webm|mov|m4v|mkv|mp3|wav|ogg|m4a|aac|flac|zip|tar|gz|tgz|7z|bak|sql|env|log)$/i;
+const COLLECTOR_DOTENV_BASENAME_RE = /^\.env(?:\.[a-z0-9_-]{1,32})?$/i;
 
 /**
  * HTML Living Standard srcset parser: extracts URL + descriptor pairs without naive comma splitting.
@@ -384,11 +435,14 @@ export function parseSrcsetAttribute(srcset: string): Array<{ url: string; descr
 function sanitizeMediaCandidateUrlForIpc(rawRef: string, baseUri: string): {
   sanitizedForIpc: string;
   isOpaqueBlob?: boolean;
-} | null {
-  if (typeof rawRef !== 'string') return null;
+  expiryBucketHint?: 'short' | 'medium' | 'long' | 'unknown';
+} | { rejectedReason: 'invalid' | 'unsupported' } {
+  if (typeof rawRef !== 'string') return { rejectedReason: 'invalid' };
   const trimmed = rawRef.trim();
-  if (trimmed.length === 0 || trimmed.length > MEDIA_LIMITS.maxUrlCodeUnits) return null;
-  if (/^(?:javascript|data|file|chrome|chrome-extension|about):/i.test(trimmed)) return null;
+  if (trimmed.length === 0 || trimmed.length > MEDIA_LIMITS.maxUrlCodeUnits) return { rejectedReason: 'invalid' };
+  if (/^(?:javascript|data|file|chrome|chrome-extension|about):/i.test(trimmed)) {
+    return { rejectedReason: 'unsupported' };
+  }
   if (/^blob:/i.test(trimmed)) {
     return { sanitizedForIpc: 'blob:[opaque]', isOpaqueBlob: true };
   }
@@ -397,11 +451,11 @@ function sanitizeMediaCandidateUrlForIpc(rawRef: string, baseUri: string): {
   try {
     parsed = new URL(trimmed, baseUri);
   } catch {
-    return null;
+    return { rejectedReason: 'invalid' };
   }
 
   const proto = parsed.protocol.toLowerCase();
-  if (proto !== 'http:' && proto !== 'https:') return null;
+  if (proto !== 'http:' && proto !== 'https:') return { rejectedReason: 'unsupported' };
 
   parsed.username = '';
   parsed.password = '';
@@ -409,12 +463,16 @@ function sanitizeMediaCandidateUrlForIpc(rawRef: string, baseUri: string): {
 
   const safeParams = new URLSearchParams();
   let paramCount = 0;
+  let expiryBucketHint: 'short' | 'medium' | 'long' | 'unknown' | undefined;
   for (const [k, v] of parsed.searchParams.entries()) {
     paramCount += 1;
-    if (paramCount > 48) break;
+    if (paramCount > 64) break;
     const kl = k.toLowerCase();
     const vl = v.trim().toLowerCase();
     const kv = `${kl}=${vl}`;
+    if (EXPIRY_QUERY_KEYS.has(kl)) {
+      expiryBucketHint = computeCollectorExpiryBucket(v);
+    }
     if (MEDIA_REPRESENTATION_FLAGS.has(kv)) {
       safeParams.append(k, vl);
     } else if (
@@ -424,7 +482,7 @@ function sanitizeMediaCandidateUrlForIpc(rawRef: string, baseUri: string): {
       safeParams.append(k, vl);
     } else if ((kl === 'w' || kl === 'h' || kl === 'width' || kl === 'height') && /^\d{1,5}$/.test(v.trim())) {
       safeParams.append(k, v.trim());
-    } else if ((kl === 'q' || kl === 'quality') && /^\d{1,3}$/.test(v.trim())) {
+    } else if ((kl === 'q' || k.toLowerCase() === 'quality') && /^\d{1,3}$/.test(v.trim())) {
       safeParams.append(k, v.trim());
     } else {
       // Mask ALL other query values cleanly at S2 collector boundary so raw tokens/signatures never cross IPC
@@ -435,6 +493,7 @@ function sanitizeMediaCandidateUrlForIpc(rawRef: string, baseUri: string): {
   const queryStr = safeParams.toString();
   return {
     sanitizedForIpc: `${parsed.origin}${parsed.pathname}${queryStr.length > 0 ? `?${queryStr}` : ''}`,
+    ...(expiryBucketHint !== undefined ? { expiryBucketHint } : {}),
   };
 }
 
@@ -449,7 +508,7 @@ function isMediaOrDocAnchorUrl(sanitizedUrl: string): boolean {
     } catch {
       decoded = seg;
     }
-    return COLLECTOR_DOC_PATH_SUFFIX_RE.test(decoded);
+    return COLLECTOR_DOC_PATH_SUFFIX_RE.test(decoded) || COLLECTOR_DOTENV_BASENAME_RE.test(decoded);
   } catch {
     return false;
   }
@@ -469,13 +528,98 @@ function resolveElementBaseUri(el: Element): string {
   return typeof location !== 'undefined' && typeof location.href === 'string' ? location.href : 'https://unknown';
 }
 
+let observedTimingBufferFullEvent = false;
+let lastTimingDocGen = -1;
+let lastTimingSeenCount = 0;
+
+function resetTimingTracking(): void {
+  observedTimingBufferFullEvent = false;
+  lastTimingDocGen = -1;
+  lastTimingSeenCount = 0;
+}
+
+const MAX_ELEMENTS_PER_SELECTOR = 10_000;
+const MAX_OPEN_SHADOW_ROOTS = 16;
+
+function collectOpenShadowRoots(): ShadowRoot[] {
+  const roots: ShadowRoot[] = [];
+  try {
+    const hosts = document.querySelectorAll?.('*');
+    if (hosts === undefined) return roots;
+    const limit = Math.min(hosts.length, 600);
+    for (let i = 0; i < limit && roots.length < MAX_OPEN_SHADOW_ROOTS; i++) {
+      const sr = (hosts[i] as Element & { shadowRoot?: ShadowRoot | null })?.shadowRoot;
+      if (sr && typeof sr.querySelectorAll === 'function') {
+        roots.push(sr);
+      }
+    }
+  } catch {
+    // Ignore restricted shadow roots
+  }
+  return roots;
+}
+
+function queryBoundedElements(selector: string, shadowRoots: readonly ShadowRoot[]): Element[] {
+  const out: Element[] = [];
+  const primary = document.querySelectorAll?.(selector);
+  if (primary !== undefined) {
+    for (let i = 0; i < primary.length && out.length < MAX_ELEMENTS_PER_SELECTOR; i++) {
+      const el = primary[i];
+      if (el) out.push(el);
+    }
+  }
+  for (const sr of shadowRoots) {
+    if (out.length >= MAX_ELEMENTS_PER_SELECTOR) break;
+    const nested = sr.querySelectorAll?.(selector);
+    if (nested === undefined) continue;
+    for (let i = 0; i < nested.length && out.length < MAX_ELEMENTS_PER_SELECTOR; i++) {
+      const el = nested[i];
+      if (el) out.push(el);
+    }
+  }
+  return out;
+}
+
 export function collectMediaObservations(
   documentGeneration = 1,
   routeGeneration = 1,
+  onlyNewTiming = false,
 ): DomResourceCollectionPayload {
   const candidates: RawDomResourceCandidate[] = [];
   let rawCandidateCount = 0;
   let droppedAtCollector = 0;
+  let exactRepeatCount = 0;
+  let invalidCandidateCount = 0;
+  let imageCount = 0;
+  let imageDrops = 0;
+  let timingUnsampledCount = 0;
+  const collectorDropsBySource: Partial<Record<MediaObservedVia, number>> = {};
+  const sourceLedger: MediaSourceLedger = {};
+  const ledgerFor = (via: MediaObservedVia) => {
+    let entry = sourceLedger[via];
+    if (!entry) {
+      entry = { visited: 0, invalid: 0, unsupported: 0, exactRepeat: 0, budgetDrop: 0, admitted: 0 };
+      sourceLedger[via] = entry;
+    }
+    return entry;
+  };
+  // Exact minimized observations within this document/context are one work item.
+  const admittedSignatures = new Set<string>();
+  // Keep scarce slots available for late document declarations and timing metadata.
+  const documentReservation = 200;
+  const timingReservation = 64;
+  let documentsAdmitted = 0;
+  let timingsAdmitted = 0;
+
+  const hasAdmissionSlot = (isDocument: boolean, isTiming: boolean): boolean => {
+    const unspentReservations = Math.max(0, documentReservation - documentsAdmitted) +
+      Math.max(0, timingReservation - timingsAdmitted);
+    const generalCapacity = MEDIA_LIMITS.maxRawPerDocument - unspentReservations;
+    if (candidates.length < generalCapacity) return true;
+    if (isDocument && documentsAdmitted < documentReservation) return true;
+    if (isTiming && timingsAdmitted < timingReservation) return true;
+    return false;
+  };
 
   const pushCandidate = (
     rawRef: string | null | undefined,
@@ -484,15 +628,49 @@ export function collectMediaObservations(
   ): void => {
     if (typeof rawRef !== 'string' || rawRef.trim().length === 0) return;
     rawCandidateCount += 1;
-    if (candidates.length >= MEDIA_LIMITS.maxRawPerDocument) {
-      droppedAtCollector += 1;
+    const ledger = ledgerFor(meta.observedVia);
+    ledger.visited += 1;
+    const clean = sanitizeMediaCandidateUrlForIpc(rawRef, baseUri);
+    if ('rejectedReason' in clean) {
+      if (clean.rejectedReason === 'unsupported') ledger.unsupported += 1;
+      else ledger.invalid += 1;
+      invalidCandidateCount += 1;
       return;
     }
-    const clean = sanitizeMediaCandidateUrlForIpc(rawRef, baseUri);
-    if (!clean) return;
+    const signature = JSON.stringify([clean.sanitizedForIpc, meta.observedVia, meta.observationKind,
+      meta.sourceName, meta.groupId, meta.declaredMime?.toLowerCase(), meta.relationHint,
+      meta.descriptor, meta.initiatorType]);
+    if (admittedSignatures.has(signature)) {
+      exactRepeatCount += 1;
+      ledger.exactRepeat += 1;
+      return;
+    }
+    const path = rawRef.slice(0, MEDIA_LIMITS.maxUrlCodeUnits).split(/[?#]/, 1)[0] ?? '';
+    // Image CDNs commonly use extensionless paths. Mirror the worker's DOM hints.
+    const imageElement = meta.sourceName === 'img.src' || meta.sourceName === 'picture.source.srcset' ||
+      meta.sourceName === 'srcset' || meta.sourceName === 'svg:image' || meta.sourceName === 'a.img.src';
+    const image = (meta.declaredMime === undefined || meta.declaredMime.toLowerCase().startsWith('image/')) &&
+      (imageElement || /\.(?:png|jpe?g|gif|webp|svg|avif|bmp|ico)$/i.test(path));
+    const isTiming = meta.observedVia === 'resource-timing';
+    const isDocument = !image && (isMediaOrDocAnchorUrl(clean.sanitizedForIpc) ||
+      /(?:pdf|docx?|xlsx?|pptx?|csv|rtf|odt|ods|odp|vtt|srt|ttml|dfxp|zip|tar|gz|7z|sql|env|log)(?:$|[?#])/i.test(path));
+    if (!hasAdmissionSlot(isDocument, isTiming) ||
+        (image && imageCount >= MEDIA_LIMITS.rawImageWorkCapPerDocument)) {
+      droppedAtCollector += 1;
+      ledger.budgetDrop += 1;
+      if (image) imageDrops++;
+      collectorDropsBySource[meta.observedVia] = (collectorDropsBySource[meta.observedVia] ?? 0) + 1;
+      return;
+    }
+    admittedSignatures.add(signature);
+    ledger.admitted += 1;
+    if (isDocument && documentsAdmitted < documentReservation) documentsAdmitted++;
+    if (isTiming && timingsAdmitted < timingReservation) timingsAdmitted++;
+    if (image) imageCount++;
     candidates.push({
       ...meta,
       rawUrl: clean.sanitizedForIpc,
+      ...(clean.expiryBucketHint !== undefined ? { expiryBucketHint: clean.expiryBucketHint } : {}),
       ...(clean.isOpaqueBlob === true ? { isOpaqueBlob: true } : {}),
     });
   };
@@ -531,10 +709,14 @@ export function collectMediaObservations(
       groupCounter += 1;
       return `${prefix}-${groupCounter}`;
     };
+    const passDeadline = Date.now() + 1000;
+    const withinWorkBudget = (): boolean => Date.now() <= passDeadline;
+    const shadowRoots = collectOpenShadowRoots();
 
     // 1. Video / Audio elements with poster, nested <source>, nested <track>, and curated data-* attrs
-    const mediaEls = Array.from(document.querySelectorAll?.('video, audio') ?? []);
+    const mediaEls = queryBoundedElements('video, audio', shadowRoots);
     for (const mediaEl of mediaEls) {
+      if (!withinWorkBudget()) break;
       const baseUri = resolveElementBaseUri(mediaEl);
       const gid = nextGroup('media');
       const tag = mediaEl.tagName.toLowerCase();
@@ -578,8 +760,9 @@ export function collectMediaObservations(
     }
 
     // 2. Picture elements & responsive srcset / img
-    const pictures = Array.from(document.querySelectorAll?.('picture') ?? []);
+    const pictures = queryBoundedElements('picture', shadowRoots);
     for (const pic of pictures) {
+      if (!withinWorkBudget()) break;
       const gid = nextGroup('pic');
       for (const srcEl of Array.from(pic.querySelectorAll?.('source[srcset]') ?? [])) {
         const b = resolveElementBaseUri(srcEl);
@@ -607,8 +790,9 @@ export function collectMediaObservations(
       }
     }
 
-    const imgs = Array.from(document.querySelectorAll?.('img') ?? []);
+    const imgs = queryBoundedElements('img', shadowRoots);
     for (const img of imgs) {
+      if (!withinWorkBudget()) break;
       if (img.closest?.('picture')) continue;
       const b = resolveElementBaseUri(img);
       const hasSrcset = img.getAttribute('srcset');
@@ -656,14 +840,15 @@ export function collectMediaObservations(
     }
 
     // 4. Ordinary document/media anchors (<a href>, <a download>, curated data-*)
-    for (const a of Array.from(document.querySelectorAll?.('a[href]') ?? [])) {
+    for (const a of queryBoundedElements('a[href]', shadowRoots)) {
+      if (!withinWorkBudget()) break;
       const b = resolveElementBaseUri(a);
       const rawHref = a.getAttribute('href') ?? '';
       const hasDownload = a.hasAttribute('download');
       const clean = sanitizeMediaCandidateUrlForIpc(rawHref, b);
       const nestedThumb = a.querySelector?.('img[src]');
       const gid = (hasDownload || nestedThumb) ? nextGroup('anchor') : undefined;
-      if (clean !== null && (hasDownload || isMediaOrDocAnchorUrl(clean.sanitizedForIpc))) {
+      if (hasDownload || ('sanitizedForIpc' in clean && isMediaOrDocAnchorUrl(clean.sanitizedForIpc))) {
         pushCandidate(rawHref, b, {
           observedVia: 'dom-attribute',
           observationKind: 'declared-reference',
@@ -749,7 +934,7 @@ export function collectMediaObservations(
                 groupId: gid,
                 relationHint: keyLower === 'thumbnailurl' ? 'thumbnail' : 'original',
               });
-            } else if ((keyLower === 'associatedmedia' || keyLower === 'encoding') && val !== undefined) {
+            } else if ((keyLower === '@graph' || keyLower === 'associatedmedia' || keyLower === 'encoding') && val !== undefined) {
               walkJsonLd(val, depth + 1);
             }
           }
@@ -775,13 +960,54 @@ export function collectMediaObservations(
   }
 
   // 8. Resource Timing entries (recorded separately as browser-resource-entry, never merged blindly with declarations)
-  let timingBufferFull = false;
+  let timingBufferFull = observedTimingBufferFullEvent;
   try {
     if (typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function') {
-      const entries = performance.getEntriesByType('resource') as PerformanceResourceTiming[];
-      if (entries.length >= 250) timingBufferFull = true;
+      const allEntries = performance.getEntriesByType('resource') as PerformanceResourceTiming[];
+      if (allEntries.length >= 250) timingBufferFull = true;
+      const entries =
+        onlyNewTiming && documentGeneration === lastTimingDocGen && lastTimingSeenCount > 0 && lastTimingSeenCount <= allEntries.length
+          ? allEntries.slice(lastTimingSeenCount)
+          : allEntries;
+      lastTimingDocGen = documentGeneration;
+      lastTimingSeenCount = allEntries.length;
+
       const base = typeof location !== 'undefined' ? location.href : 'https://unknown';
-      for (const item of entries.slice(0, MEDIA_LIMITS.maxRawPerDocument)) {
+      const sampleLimit = MEDIA_LIMITS.maxRawPerDocument;
+      let sampled: PerformanceResourceTiming[];
+      if (entries.length <= sampleLimit) {
+        sampled = entries;
+      } else {
+        const headCount = Math.floor(sampleLimit * 0.4);
+        const tailCount = Math.floor(sampleLimit * 0.4);
+        const midCount = sampleLimit - headCount - tailCount;
+        const midStart = headCount;
+        const midEnd = entries.length - tailCount;
+        const midSpan = Math.max(1, midEnd - midStart);
+        const midEntries: PerformanceResourceTiming[] = [];
+        for (let i = 0; i < midCount; i++) {
+          const idx = midStart + Math.floor((i * midSpan) / midCount);
+          const item = entries[idx];
+          if (item) midEntries.push(item);
+        }
+        sampled = [
+          ...entries.slice(0, headCount),
+          ...midEntries,
+          ...entries.slice(entries.length - tailCount),
+        ];
+      }
+      const unsampled = entries.length - sampled.length;
+      timingUnsampledCount = unsampled;
+      if (unsampled > 0) {
+        const timingLedger = ledgerFor('resource-timing');
+        timingLedger.visited += unsampled;
+        timingLedger.budgetDrop += unsampled;
+        rawCandidateCount += unsampled;
+        droppedAtCollector += unsampled;
+        collectorDropsBySource['resource-timing'] =
+          (collectorDropsBySource['resource-timing'] ?? 0) + unsampled;
+      }
+      for (const item of sampled) {
         if (typeof item.name === 'string' && item.name.length > 0) {
           pushCandidate(item.name, base, {
             observedVia: 'resource-timing',
@@ -802,6 +1028,12 @@ export function collectMediaObservations(
     routeGeneration,
     rawCandidateCount,
     droppedAtCollector,
+    exactRepeatCount,
+    invalidCandidateCount,
+    timingUnsampledCount,
+    imageDrops,
+    collectorDropsBySource,
+    sourceLedger,
     ...(timingBufferFull ? { timingBufferFull: true } : {}),
     candidates,
   };
@@ -841,12 +1073,38 @@ import type { MainWorldLeadsEventMessage } from '../shared/messaging';
 import type {
   RawDomResourceCandidate,
   DomResourceCollectionPayload,
+  MediaObservedVia,
+  MediaSourceLedger,
 } from '../leads/media-contracts';
+
+const EXPIRY_QUERY_KEYS = new Set(['x-amz-expires', 'x-goog-expires', 'expires', 'expiry', 'se']);
+
+function computeCollectorExpiryBucket(rawVal: string): 'short' | 'medium' | 'long' | 'unknown' {
+  const trimmed = rawVal.trim();
+  if (/^\d+$/.test(trimmed)) {
+    const n = Number.parseInt(trimmed, 10);
+    const ttlSec = n > 1_000_000_000 ? n - Math.floor(Date.now() / 1000) : n;
+    if (!Number.isFinite(ttlSec) || ttlSec < 0) return 'unknown';
+    if (ttlSec <= 3600) return 'short';
+    if (ttlSec <= 7 * 86400) return 'medium';
+    return 'long';
+  }
+  const isoMs = Date.parse(trimmed);
+  if (Number.isFinite(isoMs)) {
+    const ttlSec = Math.floor((isoMs - Date.now()) / 1000);
+    if (ttlSec < 0) return 'unknown';
+    if (ttlSec <= 3600) return 'short';
+    if (ttlSec <= 7 * 86400) return 'medium';
+    return 'long';
+  }
+  return 'unknown';
+}
 
 const MEDIA_SPEC_VERSION = '1.0' as const;
 const MEDIA_LIMITS = {
   maxUrlCodeUnits: 4096,
   maxRawPerDocument: 2000,
+  rawImageWorkCapPerDocument: 400,
   maxSourceNameLen: 64,
   maxJsonLdNodes: 64,
 } as const;
@@ -904,6 +1162,7 @@ export const MEDIA_ALLOWED_META_NAMES_S2 = new Set([
 const MEDIA_ALLOWED_META_NAMES = MEDIA_ALLOWED_META_NAMES_S2;
 
 export const MEDIA_ALLOWED_JSONLD_KEYS_S2 = new Set([
+  '@graph',
   'contenturl',
   'embedurl',
   'thumbnailurl',
@@ -974,6 +1233,7 @@ let triggerCollectionFn: (() => void) | null = null;
 export function resetDomCollectorForTesting(): void {
   domCollectorInstalledInClosure = false;
   triggerCollectionFn = null;
+  resetTimingTracking();
 }
 
 export function initDomCollector(): void {
@@ -1104,66 +1364,115 @@ export function initDomCollector(): void {
     }, delayMs);
   }
 
-  const documentGeneration = 1;
   let routeGeneration = 1;
   let lastObservedHref = typeof location !== 'undefined' ? location.href : '';
+  let sequence = 0;
+  let hiddenByNavigation = false;
+  let observer: MutationObserver | undefined;
+  let failures = 0;
+  let retryAfter = 0;
 
-  function dispatchDomCollection(collectLeads: boolean, collectMedia: boolean): void {
-    if (!collectLeads && !collectMedia) return;
-    const data = collectDomLeads({ collectLeads, collectMedia });
-    if (data.mediaObservations !== undefined) {
-      data.mediaObservations.documentGeneration = documentGeneration;
-      data.mediaObservations.routeGeneration = routeGeneration;
+  function checkRoute(): void {
+    if (location.href === lastObservedHref) return;
+    lastObservedHref = location.href;
+    routeGeneration++;
+    sequence++;
+    observer?.disconnect();
+  }
+
+  async function requestCollection(): Promise<boolean> {
+    checkRoute();
+    const attempt = ++sequence;
+    const href = location.href;
+    const route = routeGeneration;
+    const isCurrent = () => !hiddenByNavigation && sequence === attempt && routeGeneration === route && location.href === href;
+    if (typeof chrome === 'undefined' || typeof chrome.runtime?.sendMessage !== 'function') return false;
+    const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
+    const started = Date.now();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      // All three permission exchanges share one deadline. Late replies cannot extend it.
+      const timeout = new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), 3000); });
+      const response: unknown = await Promise.race([
+        chrome.runtime.sendMessage({ type: 'GET_COLLECTOR_GATE', requestId, routeGeneration: route }), timeout,
+      ]);
+      if (response === null || typeof response !== 'object' || !isCurrent()) return false;
+      const { type, leadsAllowed, mediaAllowed, hydrationAllowed, approval } = response as Partial<GetCollectorGateResponse>;
+      if (type !== 'GET_COLLECTOR_GATE_RESPONSE' || typeof leadsAllowed !== 'boolean' ||
+          typeof mediaAllowed !== 'boolean' || typeof hydrationAllowed !== 'boolean' ||
+          (hydrationAllowed && !leadsAllowed) || (!leadsAllowed && !mediaAllowed) || !approval ||
+          approval.requestId !== requestId || approval.routeGeneration !== route ||
+          typeof approval.binding !== 'string' || !/^[a-f0-9-]{36}$/.test(approval.binding) ||
+          !Number.isSafeInteger(approval.generation) || approval.generation < 0 ||
+          !Number.isSafeInteger(approval.revision) || approval.revision < 0 ||
+          !Number.isSafeInteger(approval.expiresAt) || approval.expiresAt <= Date.now() ||
+          approval.expiresAt > Date.now() + 3000 || Date.now() - started >= 3000) return false;
+      const live = () => isCurrent() && Date.now() < approval.expiresAt && Date.now() - started < 3000;
+      const recheck = async (stage: 'read' | 'send'): Promise<boolean> => {
+        if (!live()) return false;
+        const check: RecheckCollectorGateMessage = {
+          type: 'RECHECK_COLLECTOR_GATE', stage, approval, leadsAllowed, mediaAllowed, hydrationAllowed,
+        };
+        const reply: unknown = await Promise.race([chrome.runtime.sendMessage(check), timeout]);
+        if (reply === null || typeof reply !== 'object') return false;
+        const validated = reply as Partial<RecheckCollectorGateResponse>;
+        return validated.type === 'RECHECK_COLLECTOR_GATE_RESPONSE' && validated.stage === stage &&
+          validated.requestId === requestId && validated.allowed === true;
+      };
+      if (!(await recheck('read')) || !live()) return false;
+      const data = collectDomLeads({
+        collectLeads: leadsAllowed,
+        collectMedia: mediaAllowed,
+        collectHydration: hydrationAllowed === true,
+      });
+      if (!(await recheck('send')) || !live()) return false;
+      const documentGeneration = approval.generation + 1;
+      if (data.mediaObservations !== undefined) {
+        data.mediaObservations.documentGeneration = documentGeneration;
+        data.mediaObservations.routeGeneration = route;
+      }
+      const ack: unknown = await chrome.runtime.sendMessage({
+        type: 'DOM_LEADS_COLLECTED', approval, generation: approval.generation,
+        url: sanitizeClientUrl(href), origin: location.origin, documentGeneration,
+        routeGeneration: route, data,
+      });
+      if (!live() || (ack as { type?: string } | undefined)?.type !== 'COLLECTION_RECEIVED') return false;
+      observeChanges();
+      return true;
+    } finally {
+      clearTimeout(timer);
     }
-    void chrome.runtime?.sendMessage?.({
-      type: 'DOM_LEADS_COLLECTED',
-      url: sanitizeClientUrl(location.href),
-      origin: location.origin,
-      documentGeneration,
-      routeGeneration,
-      data,
-    }).catch(() => undefined);
+  }
+
+  function cancelCollection(): void {
+    sequence++;
+    observer?.disconnect();
+    if (debounceTimer !== null) clearTimeout(debounceTimer);
+    debounceTimer = null;
+  }
+
+  // Do not use a prior approval across a settings change or reset.
+  if (typeof chrome !== 'undefined') {
+    chrome.storage?.onChanged?.addListener((changes, area) => {
+      if (area === 'local' && 'settings' in changes) cancelCollection();
+    });
   }
 
   function performCollection(): void {
-    try {
-      const currentHref = typeof location !== 'undefined' ? location.href : '';
-      if (currentHref !== lastObservedHref) {
-        routeGeneration += 1;
-        lastObservedHref = currentHref;
-      }
-
-      if (typeof chrome !== 'undefined' && typeof chrome.runtime?.sendMessage === 'function') {
-        void Promise.resolve(
-          chrome.runtime.sendMessage({
-            type: 'GET_COLLECTOR_GATE',
-            url: sanitizeClientUrl(currentHref),
-          }),
-        )
-          .then((gateRes: unknown) => {
-            const gate =
-              gateRes !== null && typeof gateRes === 'object'
-                ? (gateRes as { leadsAllowed?: unknown; mediaAllowed?: unknown })
-                : undefined;
-            if (
-              gate !== undefined &&
-              typeof gate.leadsAllowed === 'boolean' &&
-              typeof gate.mediaAllowed === 'boolean'
-            ) {
-              dispatchDomCollection(gate.leadsAllowed, gate.mediaAllowed);
-            } else {
-              dispatchDomCollection(true, true);
-            }
-          })
-          .catch(() => {
-            dispatchDomCollection(true, true);
-          });
-      } else {
-        dispatchDomCollection(true, true);
-      }
-    } catch {
-      // Ignore collection errors
+    if (hiddenByNavigation) return;
+    observer?.disconnect();
+    if (Date.now() < retryAfter) {
+      // Only a fresh lifecycle event can schedule another attempt. Never replay page data.
+      scheduleCollection(retryAfter - Date.now());
+      return;
     }
+    const task = requestCollection();
+    const attempt = sequence;
+    void task.catch(() => false).then(accepted => {
+      if (attempt !== sequence) return;
+      failures = accepted ? 0 : Math.min(5, failures + 1);
+      retryAfter = accepted ? 0 : Date.now() + 250 * 2 ** (failures - 1);
+    });
   }
 
   triggerCollectionFn = performCollection;
@@ -1184,64 +1493,45 @@ export function initDomCollector(): void {
     window.addEventListener('load', () => performCollection(), { once: true });
   }
 
-  // MutationObserver for dynamic additions in SPAs (forms, scripts, iframes, meta tags, media/doc elements)
-  if (typeof MutationObserver !== 'undefined') {
-    try {
-      const observer = new MutationObserver((mutations) => {
-        let shouldCollect = false;
-        for (const mut of mutations) {
-          if (mut.addedNodes.length > 0) {
-            for (const node of Array.from(mut.addedNodes)) {
-              if (node.nodeType === 1) { // Node.ELEMENT_NODE
-                const el = node as Element;
-                const tag = el.tagName;
-                if (
-                  tag === 'FORM' ||
-                  tag === 'SCRIPT' ||
-                  tag === 'IFRAME' ||
-                  tag === 'META' ||
-                  tag === 'A' ||
-                  tag === 'VIDEO' ||
-                  tag === 'AUDIO' ||
-                  tag === 'SOURCE' ||
-                  tag === 'TRACK' ||
-                  tag === 'PICTURE' ||
-                  tag === 'IMG' ||
-                  tag === 'LINK' ||
-                  tag === 'OBJECT' ||
-                  tag === 'EMBED' ||
-                  (el.firstElementChild !== null && el.querySelector?.('form, script, iframe, meta, video, audio, source, track, picture, img, a, object, embed') !== null)
-                ) {
-                  shouldCollect = true;
-                  break;
-                }
-              }
-            }
-          }
-          if (shouldCollect) break;
-        }
-        if (shouldCollect) {
-          scheduleCollection(600);
-        }
+  // Only observe after approval. Never inspect a mutation's contents to decide whether to request access.
+  let perfBufferHooked = false;
+  function observeChanges(): void {
+    if (!perfBufferHooked && typeof performance !== 'undefined' && typeof performance.addEventListener === 'function') {
+      perfBufferHooked = true;
+      performance.addEventListener('resourcetimingbufferfull', () => {
+        observedTimingBufferFullEvent = true;
       });
-
-      const root = document.documentElement ?? document.body;
-      if (root !== null && root !== undefined) {
-        observer.observe(root, { childList: true, subtree: true });
+    }
+    if (typeof MutationObserver === 'undefined') return;
+    observer ??= new MutationObserver(mutations => {
+      if (mutations.some(mutation => mutation.addedNodes.length > 0 || mutation.type === 'attributes')) {
+        scheduleCollection(600);
       }
-    } catch {
-      // MutationObserver initialization error swallowed
+    });
+    const root = document.documentElement ?? document.body;
+    if (root !== null && root !== undefined) {
+      observer.observe(root, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['src', 'srcset', 'href', 'poster', 'data', 'data-src', 'data-original', 'data-full', 'data-download-url'],
+      });
     }
   }
 
-  // SPA navigation events
-  window.addEventListener('popstate', () => {
-    routeGeneration += 1;
+  function routeChanged(): void {
+    checkRoute();
     scheduleCollection(300);
+  }
+  window.addEventListener('popstate', routeChanged);
+  window.addEventListener('hashchange', routeChanged);
+  window.addEventListener('pagehide', () => {
+    hiddenByNavigation = true;
+    cancelCollection();
   });
-  window.addEventListener('hashchange', () => {
-    routeGeneration += 1;
-    scheduleCollection(300);
+  window.addEventListener('pageshow', event => {
+    hiddenByNavigation = false;
+    if (event.persisted) scheduleCollection(300);
   });
 }
 

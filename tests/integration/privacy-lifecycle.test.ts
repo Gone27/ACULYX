@@ -1,9 +1,13 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { Mock } from 'vitest';
 
-const { mockLocalStorageData, mockSessionStorageData } = vi.hoisted(() => {
+const { mockLocalStorageData, mockSessionStorageData, runtimeMessageListeners, runtimeConnectListeners } = vi.hoisted(() => {
   const mockLocalStorageData: Record<string, unknown> = {};
   const mockSessionStorageData: Record<string, unknown> = {};
+  const runtimeMessageListeners: Array<
+    (msg: unknown, sender: chrome.runtime.MessageSender, sendResponse: (res: unknown) => void) => boolean
+  > = [];
+  const runtimeConnectListeners: Array<(port: chrome.runtime.Port) => void> = [];
 
   const dummyEvent = () => ({
     addListener: vi.fn(),
@@ -39,8 +43,21 @@ const { mockLocalStorageData, mockSessionStorageData } = vi.hoisted(() => {
       create: vi.fn().mockResolvedValue({}),
     },
     runtime: {
-      onConnect: dummyEvent(),
-      onMessage: dummyEvent(),
+      id: 'mock-ext-id',
+      onConnect: {
+        addListener: vi.fn((cb: (port: chrome.runtime.Port) => void) => {
+          runtimeConnectListeners.push(cb);
+        }),
+        removeListener: vi.fn(),
+        hasListener: vi.fn(),
+      },
+      onMessage: {
+        addListener: vi.fn((cb: (msg: unknown, sender: chrome.runtime.MessageSender, sendResponse: (res: unknown) => void) => boolean) => {
+          runtimeMessageListeners.push(cb);
+        }),
+        removeListener: vi.fn(),
+        hasListener: vi.fn(),
+      },
       getURL: vi.fn((path: string) => `chrome-extension://mock/${path}`),
     },
     action: {
@@ -123,7 +140,7 @@ const { mockLocalStorageData, mockSessionStorageData } = vi.hoisted(() => {
     },
   };
 
-  return { mockLocalStorageData, mockSessionStorageData };
+  return { mockLocalStorageData, mockSessionStorageData, runtimeMessageListeners, runtimeConnectListeners };
 });
 
 import {
@@ -135,8 +152,9 @@ import {
 import { tabStates } from '../../src/background/lifecycle';
 import { incognitoTabIds } from '../../src/background/capture';
 import { CapturePolicy } from '../../src/background/capture-policy';
-import { LocalStorage } from '../../src/shared/storage';
-import type { Hop } from '../../src/shared/types';
+import { LocalStorage, SessionStorage } from '../../src/shared/storage';
+import { globalMediaStore } from '../../src/leads';
+import type { Hop, TabState } from '../../src/shared/types';
 
 describe('Privacy Lifecycle Production Integration', () => {
   beforeEach(() => {
@@ -319,6 +337,325 @@ describe('Privacy Lifecycle Production Integration', () => {
         (k) => k.startsWith('history:') || k.startsWith('auth_diff:') || k.startsWith('graph:'),
       );
       expect(leakedKeys).toHaveLength(0);
+    });
+  });
+
+  describe('S4 snapshot and commit protocol', () => {
+    type Reply = { denied?: boolean; snapshot?: import('../../src/shared/messaging').DevToolsPolicySnapshot; type?: string };
+    const dispatch = (message: Record<string, unknown>, page = 'src/devtools/panel.html'): Promise<Reply> => new Promise(resolve => {
+      const handler = runtimeMessageListeners[0];
+      if (!handler) throw new Error('Missing worker handler');
+      handler(message, { id: 'mock-ext-id', url: 'chrome-extension://mock/' + page },
+        response => resolve(response as Reply));
+    });
+    const request = { type: 'GET_DEVTOOLS_POLICY_SNAPSHOT', tabId: 68 };
+    beforeEach(() => {
+      mockLocalStorageData.settings = { schemaVersion: 2, monitoringMode: 'all-sites', leadsEnabled: true };
+      (chrome.permissions.getAll as Mock).mockResolvedValue({ origins: ['<all_urls>'] });
+      (chrome.tabs.get as Mock).mockResolvedValue({ id: 68, url: 'https://app.example/', incognito: false });
+    });
+    it('rejects other extension pages at every S4 stage, even with a current stamp', async () => {
+      const stamp = (await dispatch(request)).snapshot?.stamp;
+      expect(stamp).toBeTruthy();
+      for (const page of ['src/options/options.html', 'src/sidepanel/sidepanel.html', 'src/devtools/panel.html.extra']) {
+        expect((await dispatch(request, page)).denied).toBe(true);
+        const base = { tabId: 68, stamp, requestOrigin: 'https://app.example', resource: 'https://app.example/' };
+        expect((await dispatch({ ...base, type: 'VALIDATE_DEVTOOLS_SUBMISSION' }, page)).type).not.toBe('DEVTOOLS_SUBMISSION_READY');
+        expect((await dispatch({ ...base, type: 'DEVTOOLS_LEADS_COLLECTED', leads: [] }, page)).type).not.toBe('DEVTOOLS_ACCEPTED');
+      }
+    });
+    it('denies mismatched tab IDs and malformed profile selectors before issuing a stamp', async () => {
+      (chrome.tabs.get as Mock).mockResolvedValueOnce({ id: 69, url: 'https://app.example/', incognito: false });
+      expect((await dispatch(request)).denied).toBe(true);
+      Object.assign(mockLocalStorageData.settings as object, { activeScopeProfileId: 123 });
+      expect((await dispatch(request)).denied).toBe(true);
+    });
+    it('accepts profile-less broad capture and rejects a commit after same-origin navigation', async () => {
+      const snapshot = (await dispatch(request)).snapshot;
+      expect(snapshot?.pageCaptureAllowed).toBe(true);
+      expect(snapshot?.profileStatus).toBe('profile-not-configured');
+      const message = { type: 'DEVTOOLS_LEADS_COLLECTED', tabId: 68, stamp: snapshot?.stamp,
+        resource: 'https://app.example/api', requestOrigin: 'https://app.example', leads: [] };
+      const preflight = { type: 'VALIDATE_DEVTOOLS_SUBMISSION', tabId: message.tabId, stamp: message.stamp,
+        requestOrigin: message.requestOrigin, resource: message.resource };
+      expect((await dispatch(preflight)).type).toBe('DEVTOOLS_SUBMISSION_READY');
+      expect((await dispatch(message)).type).toBe('DEVTOOLS_ACCEPTED');
+      tabGenerations.set(68, 1);
+      expect((await dispatch(preflight)).type).not.toBe('DEVTOOLS_SUBMISSION_READY');
+      expect((await dispatch(message)).type).not.toBe('DEVTOOLS_ACCEPTED');
+    });
+    it('denies missing broad grants, unresolved profiles, private tabs, closed tabs and restricted pages', async () => {
+      (chrome.permissions.getAll as Mock).mockResolvedValueOnce({ origins: ['https://*/*'] });
+      expect((await dispatch(request)).snapshot?.pageCaptureAllowed).toBe(false);
+      Object.assign(mockLocalStorageData.settings as object, { activeScopeProfileId: 'missing' });
+      expect((await dispatch(request)).snapshot?.profileStatus).toBe('profile-unresolved');
+      (chrome.tabs.get as Mock).mockResolvedValueOnce({ url: 'https://app.example', incognito: true })
+        .mockRejectedValueOnce(new Error('tab closed')).mockResolvedValueOnce({ url: 'about:blank', incognito: false });
+      for (let i = 0; i < 3; i++) expect((await dispatch(request)).denied).toBe(true);
+    });
+  });
+
+  describe('MEDIA_DISMISS_ACTION tri-valued privacy IPC boundary', () => {
+    const dispatchRuntimeMessage = async (msg: Record<string, unknown>): Promise<{ success?: boolean; error?: string }> => {
+      const listener = runtimeMessageListeners[0];
+      if (!listener) throw new Error('Expected chrome.runtime.onMessage listener to be registered');
+      return new Promise((resolve) => {
+        const sender: chrome.runtime.MessageSender = {
+          id: 'mock-ext-id',
+          url: 'chrome-extension://mock/src/sidepanel/sidepanel.html',
+        };
+        const handledAsync = listener(msg, sender, (resp: unknown) => {
+          resolve((resp as { success?: boolean; error?: string }) ?? {});
+        });
+        if (!handledAsync) {
+          resolve({});
+        }
+      });
+    };
+
+    beforeEach(async () => {
+      await globalMediaStore.clearAllDismissals();
+      globalMediaStore.clearAll();
+      (chrome.storage.local.set as Mock).mockClear();
+    });
+
+    it('keeps MEDIA_DISMISS_ACTION ephemeral when tab is absent from incognitoTabIds and tabStates, including delayed resolution and restore', async () => {
+      const unknownTabId = 777;
+      (chrome.tabs.get as Mock).mockRejectedValue(new Error('Tab privacy unavailable yet'));
+
+      const setSpy = vi.spyOn(chrome.storage.local, 'set');
+      const resUnknown = await dispatchRuntimeMessage({
+        type: 'MEDIA_DISMISS_ACTION',
+        action: 'dismiss',
+        tabId: unknownTabId,
+        topOrigin: 'https://dismiss.example',
+        resourceClass: 'pdf',
+        identity: 'id-unknown-1',
+        sanitizedUrl: 'https://dismiss.example/private.pdf',
+      });
+      expect(resUnknown.success).toBe(true);
+      // Unknown privacy MUST NOT persist to chrome.storage.local or appear in regular inventory
+      expect(setSpy).not.toHaveBeenCalled();
+      expect(globalMediaStore.getTabInventory(888, 'https://dismiss.example', true, false).mediaDismissals).toHaveLength(0);
+      expect(globalMediaStore.getTabInventory(unknownTabId, 'https://dismiss.example', true).mediaDismissals).toHaveLength(1);
+
+      // Missing tabId on IPC must likewise stay ephemeral
+      const resNoTab = await dispatchRuntimeMessage({
+        type: 'MEDIA_DISMISS_ACTION',
+        action: 'dismiss',
+        topOrigin: 'https://dismiss.example',
+        resourceClass: 'pdf',
+        identity: 'id-missing-tab',
+        sanitizedUrl: 'https://dismiss.example/no-tab.pdf',
+      });
+      expect(resNoTab.success).toBe(true);
+      expect(setSpy).not.toHaveBeenCalled();
+      expect(globalMediaStore.getTabInventory(888, 'https://dismiss.example', true, false).mediaDismissals).toHaveLength(0);
+
+      // Regular tab positively identified via tabStates.isIncognito === false persists cleanly
+      const regularTabId = 778;
+      tabStates.set(regularTabId, { isIncognito: false } as unknown as TabState);
+      const resRegular = await dispatchRuntimeMessage({
+        type: 'MEDIA_DISMISS_ACTION',
+        action: 'dismiss',
+        tabId: regularTabId,
+        topOrigin: 'https://dismiss.example',
+        resourceClass: 'pdf',
+        identity: 'id-regular-1',
+        sanitizedUrl: 'https://dismiss.example/public.pdf',
+      });
+      expect(resRegular.success).toBe(true);
+      expect(setSpy).toHaveBeenCalledTimes(1);
+      expect(globalMediaStore.getTabInventory(888, 'https://dismiss.example', true, false).mediaDismissals.map((d) => d.identity)).toEqual([
+        'id-regular-1',
+      ]);
+
+      // Restore from an unresolved tab must NOT delete or persist regular dismissals
+      setSpy.mockClear();
+      const resRestoreUnknown = await dispatchRuntimeMessage({
+        type: 'MEDIA_DISMISS_ACTION',
+        action: 'restore',
+        tabId: unknownTabId,
+        topOrigin: 'https://dismiss.example',
+        resourceClass: 'pdf',
+        identity: 'id-regular-1',
+      });
+      expect(resRestoreUnknown.success).toBe(true);
+      expect(setSpy).not.toHaveBeenCalled();
+      expect(globalMediaStore.getTabInventory(888, 'https://dismiss.example', true, false).mediaDismissals).toHaveLength(1);
+    });
+
+    it('handles delayed tab-state resolution and positively isolates incognito vs regular IPC dismissals', async () => {
+      const delayedTabId = 779;
+      (chrome.tabs.get as Mock).mockRejectedValueOnce(new Error('Not ready'));
+
+      // Phase 1: dismiss before tabStates knows privacy -> stays ephemeral
+      const setSpy = vi.spyOn(chrome.storage.local, 'set');
+      await dispatchRuntimeMessage({
+        type: 'MEDIA_DISMISS_ACTION',
+        action: 'dismiss',
+        tabId: delayedTabId,
+        topOrigin: 'https://delayed.example',
+        resourceClass: 'archive',
+        identity: 'id-before-resolve',
+        sanitizedUrl: 'https://delayed.example/dump.zip',
+      });
+      expect(setSpy).not.toHaveBeenCalled();
+      expect(globalMediaStore.getTabInventory(888, 'https://delayed.example', true, false).mediaDismissals).toHaveLength(0);
+
+      // Phase 2a: Delayed resolution identifies tab 780 as positively incognito -> memory-only forever
+      const privTabId = 780;
+      incognitoTabIds.add(privTabId);
+      await dispatchRuntimeMessage({
+        type: 'MEDIA_DISMISS_ACTION',
+        action: 'dismiss',
+        tabId: privTabId,
+        topOrigin: 'https://delayed.example',
+        resourceClass: 'archive',
+        identity: 'id-priv-only',
+        sanitizedUrl: 'https://delayed.example/priv.zip',
+      });
+      expect(setSpy).not.toHaveBeenCalled();
+      expect(globalMediaStore.getTabInventory(privTabId, 'https://delayed.example', true, true).mediaDismissals.map((d) => d.identity)).toEqual([
+        'id-priv-only',
+      ]);
+      expect(globalMediaStore.getTabInventory(888, 'https://delayed.example', true, false).mediaDismissals).toHaveLength(0);
+
+      // Phase 2b: Delayed resolution establishes regular tabStates entry for delayedTabId -> subsequent regular dismiss persists without leaking prior unknown dismissal
+      tabStates.set(delayedTabId, { isIncognito: false } as unknown as TabState);
+      await dispatchRuntimeMessage({
+        type: 'MEDIA_DISMISS_ACTION',
+        action: 'dismiss',
+        tabId: delayedTabId,
+        topOrigin: 'https://delayed.example',
+        resourceClass: 'archive',
+        identity: 'id-after-resolve',
+        sanitizedUrl: 'https://delayed.example/regular.zip',
+      });
+      expect(setSpy).toHaveBeenCalledTimes(1);
+      expect(globalMediaStore.getTabInventory(888, 'https://delayed.example', true, false).mediaDismissals.map((d) => d.identity)).toEqual([
+        'id-after-resolve',
+      ]);
+      expect(globalMediaStore.getTabInventory(privTabId, 'https://delayed.example', true, true).mediaDismissals.map((d) => d.identity)).toEqual([
+        'id-priv-only',
+      ]);
+    });
+
+    it('CAP-04: never writes incognito or unresolved-privacy tab states to chrome.storage.session on hop completion', async () => {
+      const privTabId = 901;
+      const unknownTabId = 902;
+      incognitoTabIds.add(privTabId);
+      tabStates.set(privTabId, {
+        tabId: privTabId,
+        url: 'https://priv.example/a',
+        origin: 'https://priv.example',
+        hops: [],
+        findings: [],
+        cookies: [],
+        grade: 'A',
+        score: 100,
+        scoreVersion: '1.0.0',
+        scoreBreakdown: [],
+        coverage: {
+          hopsExpected: 0,
+          hopsCaptured: 0,
+          hasCache: false,
+          hasServiceWorker: false,
+          serviceWorkerStatus: 'not-controlled',
+          serviceWorkerUrl: null,
+          isRestricted: false,
+          metaCspFound: false,
+          metaCspPolicies: [],
+        },
+        subdomainTrust: { hasEscalationPath: false, vectors: [] },
+        monitoredByUser: true,
+        updatedAt: Date.now(),
+        scopeStatus: 'unknown',
+        isIncognito: true,
+      });
+
+      (chrome.tabs.get as Mock).mockRejectedValue(new Error('Tab privacy unresolved'));
+      const setSessionSpy = vi.spyOn(SessionStorage, 'setTabState');
+      const removeSessionSpy = vi.spyOn(SessionStorage, 'removeTabState');
+
+      const baseHop = (id: string, url: string): Hop => ({
+        requestId: id,
+        url,
+        status: 200,
+        headers: { 'content-type': 'text/html' },
+        rawHeaders: [{ name: 'Content-Type', value: 'text/html' }],
+        fromCache: false,
+        isHstsUpgrade: false,
+        capturedAt: 'onResponseStarted',
+        headersDiffer: false,
+        timestamp: Date.now(),
+        redirectCount: 0,
+      });
+
+      await onHopComplete(privTabId, baseHop('h-priv', 'https://priv.example/a'), undefined);
+      await onHopComplete(unknownTabId, baseHop('h-unk', 'https://unk.example/b'), undefined);
+      await new Promise((r) => setTimeout(r, 600));
+
+      expect(setSessionSpy).not.toHaveBeenCalled();
+      expect(removeSessionSpy).toHaveBeenCalled();
+      expect(mockSessionStorageData[`tab:${privTabId}`]).toBeUndefined();
+      expect(mockSessionStorageData[`tab:${unknownTabId}`]).toBeUndefined();
+    });
+
+    it('CAP-04: suppresses extension UI port broadcasts for first-navigation incognito and unresolved tabs', async () => {
+      const privRaceTabId = 905;
+      const unresolvedRaceTabId = 906;
+      const portMessages: unknown[] = [];
+      let portMsgCb: ((msg: unknown) => void) | undefined;
+      const mockPort = {
+        name: 'aculyx-sidepanel',
+        postMessage: vi.fn((msg: unknown) => portMessages.push(msg)),
+        onMessage: { addListener: vi.fn((cb: (msg: unknown) => void) => { portMsgCb = cb; }) },
+        onDisconnect: { addListener: vi.fn() },
+      } as unknown as chrome.runtime.Port;
+
+      for (const listener of runtimeConnectListeners) {
+        listener(mockPort);
+      }
+      portMsgCb?.({ type: 'SUBSCRIBE_TAB', tabId: privRaceTabId });
+      portMsgCb?.({ type: 'SUBSCRIBE_TAB', tabId: unresolvedRaceTabId });
+      portMessages.length = 0;
+
+      (chrome.tabs.get as Mock).mockImplementation(async (id: number) => {
+        await new Promise((r) => setTimeout(r, 15));
+        if (id === privRaceTabId) return { id, incognito: true };
+        throw new Error('Unresolved tab');
+      });
+
+      const firstNavHop = (id: string, url: string): Hop => ({
+        requestId: id,
+        url,
+        status: 200,
+        headers: { 'content-type': 'text/html', 'cache-control': 'public' },
+        rawHeaders: [{ name: 'Content-Type', value: 'text/html' }],
+        fromCache: false,
+        isHstsUpgrade: false,
+        capturedAt: 'onResponseStarted',
+        headersDiffer: false,
+        timestamp: Date.now(),
+        redirectCount: 0,
+      });
+
+      // Simulate first navigation where isIncognito is initially unknown (undefined)
+      await onHopComplete(privRaceTabId, firstNavHop('race-p1', 'https://incog-race.example/'), undefined);
+      await onHopComplete(unresolvedRaceTabId, firstNavHop('race-u1', 'https://unk-race.example/'), undefined);
+      await new Promise((r) => setTimeout(r, 200));
+
+      const leakedBroadcasts = portMessages.filter(
+        (m) =>
+          typeof m === 'object' &&
+          m !== null &&
+          ((m as { type?: string }).type === 'TAB_STATE_UPDATE' ||
+            (m as { type?: string }).type === 'LEAD_STATE_UPDATE'),
+      );
+      expect(leakedBroadcasts).toHaveLength(0);
+      expect(mockSessionStorageData[`tab:${privRaceTabId}`]).toBeUndefined();
+      expect(mockSessionStorageData[`tab:${unresolvedRaceTabId}`]).toBeUndefined();
     });
   });
 });

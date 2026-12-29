@@ -34,6 +34,14 @@ function hasWildcardSource(sourceList: string, hasStrictDynamic: boolean): boole
   return tokens.some((token) => token === '*' || token === 'http:' || token === 'https:');
 }
 
+const BROAD_FRAME_ANCESTORS_TOKENS = new Set(['*', 'https:', 'http:', 'data:']);
+const BROAD_FRAME_ANCESTORS_WILDCARD_RE = /^(?:(?:https?|wss?):\/\/)?\*(?::(?:\*|\d+))?(?:\/.*)?$/i;
+
+function isBroadFrameAncestorsSource(token: string): boolean {
+  const lower = token.toLowerCase();
+  return BROAD_FRAME_ANCESTORS_TOKENS.has(lower) || BROAD_FRAME_ANCESTORS_WILDCARD_RE.test(lower);
+}
+
 function findBypassProneHosts(sourceList: string): string[] {
   const matched = new Set<string>();
   for (const token of sourceTokens(sourceList)) {
@@ -151,10 +159,10 @@ function checkSinglePolicy(finalHop: Hop, metaCspFound = false): CspResult {
       findings.push({
         ruleId: 'CSP-009',
         category: 'header',
-        severity: 'info',
+        severity: 'low',
         confidence: 'heuristic',
         provenance: 'response-header',
-        outcome: 'pass',
+        outcome: fromCache ? 'partial-coverage' : 'fail',
         title: 'CSP script-src trusts third-party host(s) with historically bypass-prone endpoints or libraries',
         impact:
           'Observed configuration: allowlisted host(s) appear in a curated list of domains that have historically hosted JSONP/script-gadget endpoints; actual bypass risk depends on hosted paths and versions.',
@@ -336,7 +344,7 @@ function checkSinglePolicy(finalHop: Hop, metaCspFound = false): CspResult {
   const fa = directives.get('frame-ancestors');
   if (fa !== undefined) {
     const ft = sourceTokens(fa.toLowerCase());
-    if (ft.some((x) => x === '*' || x === 'https:' || x === 'http:' || x === 'data:')) {
+    if (ft.some((x) => isBroadFrameAncestorsSource(x))) {
       findings.push(mk('CSP-005W', 'medium', "CSP frame-ancestors allows any origin to embed this page",
         'Any site can frame this page, and because frame-ancestors is present browsers ignore X-Frame-Options, so clickjacking protection is effectively absent.',
         `frame-ancestors ${fa}`, "Use frame-ancestors 'none' or 'self' (or an explicit allowlist)."));
@@ -434,10 +442,10 @@ function checkSinglePolicy(finalHop: Hop, metaCspFound = false): CspResult {
           findings.push({
             ruleId: 'CSP-009',
             category: 'header',
-            severity: 'info',
+            severity: 'low',
             confidence: 'heuristic',
             provenance: 'response-header',
-            outcome: 'pass',
+            outcome: fromCache ? 'partial-coverage' : 'fail',
             title: 'CSP allowlist bypass or structural weakness',
             impact: f.description,
             evidence: sanitizeEvidence(`${f.directive}: ${f.value ?? ''}`),
@@ -492,10 +500,19 @@ function collectEnforcedPolicies(hop: Hop): string[] {
   return values.flatMap((v) => v.split(',')).map((v) => v.trim()).filter((v) => v.length > 0);
 }
 
+export function hasRestrictiveFrameAncestors(directives: Map<string, string>): boolean {
+  const fa = directives.get('frame-ancestors');
+  if (fa === undefined) return false;
+  const ft = sourceTokens(fa.toLowerCase());
+  return !ft.some((x) => isBroadFrameAncestorsSource(x));
+}
+
 /**
  * Evaluate the response's CSP. When several policies are enforced (CDN + origin is common) the
  * effective policy is their intersection, so a weakness is only real if EVERY policy has it.
- * The previous "last header wins" behaviour reported the wrong policy in both directions.
+ * Exception: framing restrictions protect the response if AT LEAST ONE policy imposes a
+ * restrictive frame-ancestors directive; otherwise broad wildcard (CSP-005W) or missing (CSP-005)
+ * protection is retained cleanly across layered policies.
  */
 export function checkCsp(finalHop: Hop, metaCspFound = false): CspResult {
   const policies = collectEnforcedPolicies(finalHop);
@@ -508,8 +525,34 @@ export function checkCsp(finalHop: Hop, metaCspFound = false): CspResult {
   const inAll = (ruleId: string): boolean => results.every((r) => r.findings.some((f) => f.ruleId === ruleId));
   const findings = first.findings.filter((f) => inAll(f.ruleId));
 
+  // If no enforced policy restricts frame-ancestors, retain framing weakness even when one policy omits it and another uses a wildcard.
+  const anyRestrictiveFrameAncestors = results.some((r) => hasRestrictiveFrameAncestors(r.directives));
+  if (!anyRestrictiveFrameAncestors && !findings.some((f) => f.ruleId === 'CSP-005W' || f.ruleId === 'CSP-005')) {
+    const wildcardFinding = results.flatMap((r) => r.findings).find((f) => f.ruleId === 'CSP-005W');
+    if (wildcardFinding) {
+      findings.push(wildcardFinding);
+    }
+  }
+
   const directives = new Map<string, string>();
-  for (const r of results) for (const [k, v] of r.directives) if (!directives.has(k)) directives.set(k, v);
+  for (const r of results) {
+    for (const [k, v] of r.directives) {
+      if (k === 'frame-ancestors') {
+        // Only record frame-ancestors as restrictive if at least one policy restricts it cleanly.
+        if (hasRestrictiveFrameAncestors(r.directives) && !directives.has(k)) {
+          directives.set(k, v);
+        }
+      } else if (!directives.has(k)) {
+        directives.set(k, v);
+      }
+    }
+  }
+  if (!directives.has('frame-ancestors') && !anyRestrictiveFrameAncestors) {
+    const anyWildcard = results.find((r) => r.directives.has('frame-ancestors'))?.directives.get('frame-ancestors');
+    if (anyWildcard !== undefined && results.every((r) => r.directives.has('frame-ancestors'))) {
+      directives.set('frame-ancestors', anyWildcard);
+    }
+  }
 
   findings.push({
     ruleId: 'CSP-011',

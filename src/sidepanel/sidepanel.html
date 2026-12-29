@@ -7,13 +7,14 @@
   <link rel="stylesheet" href="../shared/design-tokens.css">
   <link rel="stylesheet" href="../shared/motion.css">
   <link rel="stylesheet" href="sidepanel.css">
+  <link rel="stylesheet" href="../shared/privacy-notice.css">
 </head>
 <body class="view-overview">
   <!-- Header bar -->
   <header class="sidepanel-header" role="banner">
     <div class="header-main">
       <img class="header-wordmark" src="../assets/aculyx-wordmark.png" alt="ACULYX — Header &amp; Cookie Security Checker" width="1024" height="395">
-      <span class="tier-badge" id="tier-badge">Standard</span>
+      <span class="tier-badge standard" id="tier-badge">Normal</span>
     </div>
     <div class="header-actions">
       <div class="zoom-controls" id="sp-zoom-controls" role="group" aria-label="Sidepanel zoom">
@@ -24,10 +25,15 @@
       <button class="palette-hint-btn" id="palette-open-btn" title="Open Command Palette (Ctrl+K)" aria-label="Open Command Palette">
         <kbd class="kbd-badge">Ctrl+K</kbd>
       </button>
-      <button class="icon-btn" id="refresh-btn" title="Refresh State" aria-label="Refresh State">🔄</button>
-      <a href="" id="options-link" class="icon-btn" title="Settings" aria-label="Settings">⚙</a>
+      <button class="icon-btn" id="refresh-btn" title="Refresh site data" aria-label="Refresh site data"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2 6M20 4v7h-7"/></svg></button>
+      <a href="" id="options-link" class="icon-btn" title="Settings" aria-label="Open panel settings">⚙</a>
     </div>
   </header>
+
+  <details id="privacy-notice" hidden>
+    <summary aria-live="polite" aria-atomic="true"></summary>
+    <div></div>
+  </details>
 
   <!-- Navigation Tab Bar: 4-Tab Investigation Architecture -->
   <nav class="sidepanel-nav" role="tablist" aria-label="Investigation Navigation">
@@ -47,25 +53,21 @@
   <div class="views-container">
     <!-- VIEW 1: Overview -->
     <div id="view-overview" class="panel-view active" role="tabpanel" aria-labelledby="tab-overview">
-      <!-- Origin & Posture Banner -->
-      <section class="overview-card posture-banner" aria-label="Security Posture">
+      <section class="overview-card posture-banner" aria-labelledby="overview-origin-val">
         <div class="posture-top-row">
           <div class="posture-origin-meta">
-            <span class="overview-eyebrow">Monitored Origin</span>
-            <div class="posture-origin-line">
-              <span class="posture-origin-text" id="overview-origin-val">—</span>
-              <span class="posture-mode-pill" id="overview-mode-pill">Per-site</span>
-            </div>
-            <span class="posture-apex-text" id="overview-apex-val">Apex: —</span>
+            <div class="site-label"><span class="overview-eyebrow">Current site</span><span data-glossary-slot="origin"></span></div>
+            <h1 class="posture-origin-text" id="overview-origin-val">Checking…</h1>
           </div>
           <div class="posture-grade-cluster">
             <div class="grade-badge-circle grade-unknown" id="overview-grade-badge">?</div>
             <div class="grade-score-meta">
-              <span class="grade-score-num" id="overview-score-val">—/100</span>
-              <span class="grade-quality-subscore" id="overview-quality-val">Quality: —</span>
+              <span class="grade-score-num" id="overview-score-val">Pending</span>
+              <span class="grade-help">Grade <span data-glossary-slot="site-grade"></span></span>
             </div>
           </div>
         </div>
+        <p id="overview-grade-reason" class="dashboard-note" hidden></p>
         <div class="posture-capture-bar" id="sp-capture-bar">
           <div class="posture-capture-info">
             <span class="capture-indicator-slot" id="sp-capture-slot" aria-hidden="true">
@@ -76,83 +78,90 @@
                 <circle cx="12" cy="12" r="2.4" fill="var(--bg, #070611)"/>
               </svg>
             </span>
-            <span class="capture-status-text" id="sp-capture-status" role="status" aria-live="polite">Checking capture permission…</span>
+            <span class="capture-status-text" id="sp-capture-status" role="status" aria-live="polite">Checking this site…</span>
           </div>
-          <div class="posture-capture-actions">
-            <button class="panel-action-btn capture-cta-btn" id="sp-capture-btn" type="button" hidden title="Request browser access for this scheme and host across all ports">Capture this site</button>
-            <button class="panel-action-btn capture-reload-btn" id="sp-reload-capture-btn" type="button" hidden>Reload page to start capture</button>
+          <time id="overview-updated" hidden></time>
+        </div>
+        <div class="posture-mode-bar" id="sp-overview-mode-bar" data-help-row>
+          <div class="posture-mode-meta">
+            <span class="posture-mode-label"><strong id="sp-overview-mode-val">Normal</strong> mode <span data-glossary-slot="operating-mode"></span></span>
+            <span class="posture-mode-desc" id="sp-overview-mode-desc">Passive analysis</span>
           </div>
+          <button type="button" class="panel-action-btn sp-mode-switch-btn" id="sp-overview-mode-btn">Mode settings</button>
         </div>
       </section>
 
-      <!-- Dynamic Next Recommended Action Callout -->
-      <section class="overview-card action-callout-card" id="overview-action-card" aria-label="Next Recommended Action">
-        <div class="action-callout-header">
-          <span class="action-callout-icon" id="overview-action-icon">💡</span>
-          <span class="action-callout-title">Recommended Next Step</span>
+      <section class="overview-card action-callout-card" id="overview-action-card" aria-labelledby="overview-action-heading">
+        <h2 class="overview-card-title" id="overview-action-heading">Next step</h2>
+        <div>
+          <p class="action-callout-text" id="overview-action-text">Checking this site…</p>
+          <p class="dashboard-note" id="overview-action-why" role="status" aria-atomic="true"></p>
         </div>
-        <p class="action-callout-text" id="overview-action-text">Initializing security posture baseline. Browse the target application to accumulate attack surface intelligence.</p>
-        <button class="panel-action-btn action-callout-cta" id="overview-action-cta" hidden>Explore Findings →</button>
+        <p class="dashboard-note" id="private-cleanup-status" role="status" hidden></p>
+        <p class="dashboard-note" id="settings-shortcut-notice" role="status" hidden></p>
+        <div class="dashboard-actions">
+          <button class="panel-action-btn" id="sp-capture-btn" type="button" aria-describedby="overview-action-why" hidden>Grant access to this site</button>
+          <button class="panel-action-btn" id="sp-reload-capture-btn" aria-describedby="overview-action-why" type="button" hidden>Reload page to start capture</button>
+          <button class="panel-action-btn" id="overview-action-cta" aria-describedby="overview-action-why" type="button" hidden></button>
+        </div>
+        <details class="local-help" id="start-here">
+          <summary>Start here · Access and privacy</summary>
+          <p class="dashboard-note"><strong>Choose what to share.</strong> Per-site asks before monitoring each site. All sites needs broader access. Off stops new observations. You can remove grants in your browser.</p>
+          <p class="dashboard-note"><strong>Read the coverage.</strong> ACULYX observes traffic your browser sees after access is granted. A grade covers only the recorded checks. A lead needs review. A separate action marked as sending a request contacts another service.</p>
+          <p class="dashboard-note"><strong>Manage local data.</strong> History defaults to 7 days and 10 entries per site. Optional saved reviews expire after 180 days. Use Delete reviews for those records. Changing the monitoring mode is separate from deleting data.</p>
+          <div class="start-choices">
+            <button class="lead-btn" id="start-monitoring-settings" type="button">Review site access</button>
+            <button class="lead-btn" id="start-history-settings" type="button">Manage history</button>
+          </div>
+        </details>
+        <details class="local-help" id="support-details" hidden>
+          <summary>Local diagnostics</summary>
+          <p class="dashboard-note">Retry reads extension data without reloading the site. You can save the codes below on this device. Nothing is sent.</p>
+          <pre id="local-diagnostics"></pre>
+          <button class="lead-btn" type="button" id="save-diagnostics">Save codes as JSON</button>
+        </details>
       </section>
 
-      <!-- Coverage & Ledger Status Card -->
-      <section class="overview-card coverage-summary-card" aria-label="Capture Coverage">
+      <section class="overview-card recent-findings-card" aria-labelledby="preview-heading">
         <div class="card-header-row">
-          <h3 class="overview-card-title">Capture Coverage &amp; Blind Spots</h3>
-          <span class="status-indicator-pill" id="overview-coverage-status">Evaluating</span>
-        </div>
-        <div class="coverage-stats-row">
-          <div class="coverage-stat-box">
-            <span class="coverage-stat-lbl">Hops</span>
-            <span class="coverage-stat-num" id="overview-hops-val">0 / 0</span>
-          </div>
-          <div class="coverage-stat-box">
-            <span class="coverage-stat-lbl">Cache</span>
-            <span class="coverage-stat-num" id="overview-cache-val">None</span>
-          </div>
-          <div class="coverage-stat-box">
-            <span class="coverage-stat-lbl">Service Worker</span>
-            <span class="coverage-stat-num" id="overview-sw-val">None</span>
-          </div>
-          <div class="coverage-stat-box">
-            <span class="coverage-stat-lbl">Scope</span>
-            <span class="coverage-stat-num" id="overview-scope-val">Unknown</span>
-          </div>
-        </div>
-        <div class="blindspots-container" id="overview-blindspots-container" hidden>
-          <span class="blindspots-title">Audit Blind Spots:</span>
-          <ul class="blindspots-list" id="overview-blindspots-list"></ul>
-        </div>
-      </section>
-
-      <!-- Key Hygiene Findings Card -->
-      <section class="overview-card hygiene-card" aria-label="Top Hygiene Findings">
-        <div class="card-header-row">
-          <h3 class="overview-card-title">Key Hygiene Findings</h3>
-          <span class="section-count-badge" id="overview-hygiene-count">0</span>
-        </div>
-        <div class="hygiene-items-list" id="overview-hygiene-list">
-          <div class="empty-hint" id="overview-hygiene-empty">No security header or cookie hygiene violations observed.</div>
-        </div>
-      </section>
-
-      <!-- Recent Findings Card -->
-      <section class="overview-card recent-findings-card" aria-label="Recent Findings">
-        <div class="card-header-row">
-          <h3 class="overview-card-title">Recent Findings</h3>
-          <span class="section-count-badge" id="overview-recent-count">0</span>
+          <h2 id="preview-heading" class="overview-card-title">Findings <span class="section-count-badge" id="overview-recent-count" hidden></span></h2>
+          <button id="overview-view-all" type="button" hidden>View all findings</button>
         </div>
         <div id="overview-recent-list">
-          <div class="empty-hint" id="overview-recent-empty">No findings yet</div>
+          <div class="empty-hint" id="overview-recent-empty">Waiting for results…</div>
         </div>
+      </section>
+
+      <section class="overview-card coverage-summary-card" aria-labelledby="coverage-heading">
+        <div class="card-header-row">
+          <h2 id="coverage-heading" class="overview-card-title">Coverage</h2>
+          <span class="status-indicator-pill" id="overview-coverage-status">Checking</span>
+        </div>
+        <p class="dashboard-note" id="overview-hops-val">Waiting for page data.</p>
+        <details id="coverage-details">
+          <summary>How coverage was measured</summary>
+          <p class="dashboard-note">Each response, including a redirect to another page, counts as one navigation step.</p>
+          <dl>
+            <div data-help-row><dt>Saved copy <span data-glossary-slot="cache"></span></dt><dd id="overview-cache-val"></dd></div>
+            <div data-help-row><dt>Service worker <span data-glossary-slot="worker"></span></dt><dd id="overview-sw-val"></dd></div>
+            <div data-help-row><dt>Scope <span data-glossary-slot="scope-profile"></span></dt><dd id="overview-scope-val"></dd></div>
+            <div><dt>Monitoring</dt><dd id="overview-mode-pill"></dd></div>
+            <div><dt>Base domain</dt><dd id="overview-apex-val"></dd></div>
+            <div><dt>Configuration quality</dt><dd id="overview-quality-val"></dd></div>
+          </dl>
+          <div id="overview-blindspots-container" hidden>
+            <strong>What may be missing</strong>
+            <ul id="overview-blindspots-list"></ul>
+          </div>
+        </details>
       </section>
 
       <!-- Vulnerability Radar Statistics Card (with polar radar visualization) -->
-      <section class="overview-card radar-overview-card" id="view-radar" aria-label="Vulnerability Radar">
+      <section class="overview-card radar-overview-card" id="view-radar" aria-label="Lead radar">
         <div class="card-header-row">
-          <h3 class="overview-card-title">Vulnerability Radar</h3>
+          <h3 class="overview-card-title">Lead radar <span data-glossary-slot="lead-radar"></span></h3>
           <div class="radar-filter-controls">
-            <label class="filter-label">Filter:
+            <label class="filter-label">Severity:
               <select id="radar-severity-filter" class="panel-select">
                 <option value="all">All Severities</option>
                 <option value="critical">Critical</option>
@@ -165,6 +174,7 @@
           </div>
         </div>
 
+        <p id="radar-summary" role="status" class="dashboard-note"></p>
         <div class="radar-panel-container">
           <svg class="sidepanel-radar-svg" id="sidepanel-radar-svg" viewBox="-120 -120 240 240" role="img" aria-label="Vulnerability Lead Radar">
             <g id="sp-radar-rings"></g>
@@ -228,14 +238,32 @@
               <option value="out-of-scope">Out-of-Scope</option>
               <option value="unknown">Unknown</option>
             </select>
+            <select id="leads-filter-status" class="panel-select" aria-label="Filter by triage status">
+              <option value="all">All Statuses</option>
+              <option value="active">Active Only</option>
+              <option value="resolved">Resolved</option>
+              <option value="false_positive">False Positive</option>
+            </select>
+            <select id="leads-sort-mode" class="panel-select" aria-label="Sort leads">
+              <option value="worker_priority">Sort: Worker Priority</option>
+              <option value="severity">Sort: Severity</option>
+              <option value="recency">Sort: Newest First</option>
+              <option value="ml_advisory">Sort: ML advisory (experimental)</option>
+            </select>
           </div>
           <div class="filter-row filter-row-checks">
-            <label class="check-label"><input type="checkbox" id="leads-filter-new-only"> New Only</label>
+            <span id="leads-status-counts" class="leads-status-counts" role="status" aria-live="polite">Active: 0 · Resolved: 0 · FP: 0</span>
+            <label class="check-label"><input type="checkbox" id="leads-filter-new-only"> New / Changed</label>
+            <button class="panel-action-btn" id="leads-set-checkpoint" type="button" disabled>Set novelty checkpoint</button>
+            <span id="leads-checkpoint-status" role="status" aria-live="polite">No checkpoint set in this session.</span>
             <label class="check-label"><input type="checkbox" id="leads-filter-chain-only"> In Chain Only</label>
             <div class="leads-export-actions">
               <button class="panel-action-btn" id="export-leads-md-btn" title="Export Markdown Report">MD</button>
               <button class="panel-action-btn" id="export-leads-json-btn" title="Export JSON Report">JSON</button>
+              <button class="panel-action-btn" id="preview-har" title="Preview sanitized navigation HAR">HAR</button>
               <button class="panel-action-btn" id="export-leads-sarif-btn" title="Export SARIF Report">SARIF</button>
+              <button class="panel-action-btn" id="export-leads-csv-btn" title="Export spreadsheet-safe sanitized CSV">CSV</button>
+              <button class="panel-action-btn" id="export-postman-btn" title="Export in-scope observed paths as a credential-free Postman collection">Postman</button>
             </div>
           </div>
         </div>
@@ -243,13 +271,31 @@
         <!-- Shortcut helper hint -->
         <div class="keyboard-hints-bar">
           <span><kbd>j</kbd>/<kbd>k</kbd> navigate</span>
+          <span><kbd>Enter</kbd>/<kbd>o</kbd> expand</span>
+          <span><kbd>r</kbd> preview</span>
           <span><kbd>p</kbd> pin</span>
           <span><kbd>v</kbd> triage</span>
           <span><kbd>Ctrl+K</kbd> palette</span>
+          <span id="leads-a11y-status" class="sr-only" role="status" aria-live="polite"></span>
         </div>
+
+        <section class="review-summary" aria-label="Local researcher review summary">
+          <strong>Local review labels</strong>
+          <span id="review-summary-counts">Loading local labels…</span>
+          <span id="review-summary-families"></span>
+        </section>
 
         <!-- Lead Cards List -->
         <div class="sidepanel-leads-container">
+          <section class="overview-card hygiene-card" aria-label="Site checks" hidden id="site-issues" tabindex="-1">
+            <div class="card-header-row">
+              <h3 class="overview-card-title">Site checks</h3>
+              <span class="section-count-badge" id="overview-hygiene-count">0</span>
+            </div>
+            <div class="hygiene-items-list" id="overview-hygiene-list">
+              <div class="empty-hint" id="overview-hygiene-empty">Waiting for page data.</div>
+            </div>
+          </section>
           <div id="sp-leads-empty" class="leads-empty-state">
             <span class="empty-icon">📡</span>
             <p class="empty-title">No leads match current filters</p>
@@ -265,6 +311,7 @@
                 <span class="subtab-count" id="media-count-badge">0</span>
               </div>
               <div class="media-section-controls">
+                <button type="button" class="lead-btn" id="media-save-coverage" title="Save local counts and coverage limits without resource URLs">Save coverage JSON</button>
                 <select id="media-filter-class" class="panel-select" aria-label="Filter media class">
                   <option value="all">All Classes</option>
                   <option value="pdf">PDF</option>
@@ -274,6 +321,7 @@
                   <option value="audio">Audio</option>
                   <option value="sidecar">Sidecars</option>
                   <option value="archive">Archives</option>
+                  <option value="config">Config &amp; Logs</option>
                   <option value="image">Images</option>
                   <option value="unknown">Unknown</option>
                 </select>
@@ -426,7 +474,8 @@
         <div class="panel-subbar">
           <span class="subbar-title">Reconnaissance Intelligence</span>
           <div class="recon-actions">
-            <button class="panel-btn-primary" id="download-wordlist-btn">📥 Download Wordlist (.txt)</button>
+            <button class="panel-btn-primary" id="download-path-wordlist-btn">📥 ffuf paths</button>
+            <button class="panel-btn-primary" id="download-param-wordlist-btn">📥 ffuf params</button>
             <button class="panel-btn-danger" id="reset-recon-btn" title="Clear all remembered recon memory">🗑 Reset</button>
           </div>
         </div>
@@ -526,82 +575,407 @@
       </div>
     </div>
 
-    <!-- VIEW 5: In-Panel Settings Overlay -->
+    <!-- VIEW 5: Full In-Panel Settings Overlay -->
     <div id="view-settings" class="settings-panel-overlay" role="region" aria-label="Sidepanel Settings" hidden>
       <div class="settings-panel-header">
-        <h2 class="settings-panel-title">
-          <span aria-hidden="true">⚙</span> Settings
-        </h2>
-        <button type="button" class="settings-panel-close-btn" id="settings-close-btn" aria-label="Close settings">✕</button>
+        <div class="settings-panel-header-left">
+          <button type="button" class="lead-btn settings-back-btn" id="sp-settings-cancel-btn">← Back</button>
+          <h2 class="settings-panel-title">
+            <span aria-hidden="true">⚙</span> Settings
+          </h2>
+          <span class="sp-settings-mode-pill" id="sp-settings-mode-pill">Normal Mode</span>
+        </div>
+        <div class="settings-panel-header-right">
+          <span class="sp-settings-active-cat" id="sp-settings-active-category">Overview &amp; Mode</span>
+          <button type="button" class="settings-panel-close-btn" id="settings-close-btn" aria-label="Close settings">✕</button>
+        </div>
       </div>
-      <div class="settings-panel-body">
-        <!-- Monitoring Mode Section -->
-        <section class="settings-panel-section">
-          <h3 class="settings-section-title">Monitoring Mode</h3>
-          <div class="settings-radio-group">
-            <label class="settings-radio-option">
-              <input type="radio" name="sp-monitoring-mode" value="per-site" id="sp-mode-per-site">
-              <div class="settings-radio-meta">
-                <span class="settings-radio-title">Per-site (Default)</span>
-                <span class="settings-field-desc">Analyze and probe only explicitly enabled target origins.</span>
-              </div>
-            </label>
-            <label class="settings-radio-option">
-              <input type="radio" name="sp-monitoring-mode" value="all-sites" id="sp-mode-all-sites">
-              <div class="settings-radio-meta">
-                <span class="settings-radio-title">All sites</span>
-                <span class="settings-field-desc">Automatically monitor headers, cookies, and attack surface on all origins.</span>
-              </div>
-            </label>
-            <label class="settings-radio-option">
-              <input type="radio" name="sp-monitoring-mode" value="off" id="sp-mode-off">
-              <div class="settings-radio-meta">
-                <span class="settings-radio-title">Off</span>
-                <span class="settings-field-desc">Sensors disabled; no background request monitoring or lead detection.</span>
-              </div>
-            </label>
-          </div>
-        </section>
 
-        <!-- Detection & Investigation Features -->
-        <section class="settings-panel-section">
-          <h3 class="settings-section-title">Investigation Features</h3>
-          <div class="settings-field-group">
-            <div class="settings-field-row">
-              <div>
-                <label for="sp-setting-leads" class="settings-field-label">Lead Detection Engine</label>
-                <p class="settings-field-desc">Identify actionable security leads across 8 vulnerability families.</p>
+      <!-- Compact Category Navigation -->
+      <nav class="sp-settings-nav" role="tablist" aria-label="Settings categories">
+        <button type="button" class="sp-cat-btn active" role="tab" aria-selected="true" data-sp-cat="mode">Overview &amp; Mode</button>
+        <button type="button" class="sp-cat-btn" role="tab" aria-selected="false" data-sp-cat="monitoring">Monitoring</button>
+        <button type="button" class="sp-cat-btn" role="tab" aria-selected="false" data-sp-cat="findings">Findings</button>
+        <button type="button" class="sp-cat-btn" role="tab" aria-selected="false" data-sp-cat="cookies">Cookies</button>
+        <button type="button" class="sp-cat-btn" role="tab" aria-selected="false" data-sp-cat="history">History</button>
+        <button type="button" class="sp-cat-btn" role="tab" aria-selected="false" data-sp-cat="scope">Scope</button>
+        <button type="button" class="sp-cat-btn" role="tab" aria-selected="false" data-sp-cat="leads">Leads &amp; Hunter</button>
+        <button type="button" class="sp-cat-btn" role="tab" aria-selected="false" data-sp-cat="appearance">Appearance</button>
+        <button type="button" class="sp-cat-btn" role="tab" aria-selected="false" data-sp-cat="advanced">Advanced</button>
+        <button type="button" class="sp-cat-btn" role="tab" aria-selected="false" data-sp-cat="about">About</button>
+      </nav>
+
+      <div class="settings-panel-body" id="sp-settings-body">
+        <!-- 1. Overview & Unified Mode -->
+        <details class="settings-panel-section settings-details" id="sp-sec-mode" open>
+          <summary class="settings-section-title">
+            <span>Operating Mode &amp; Overview</span>
+            <span data-glossary-slot="operating-mode"></span>
+          </summary>
+          <div class="sp-settings-group-body">
+            <div class="sp-mode-banner">
+              <div class="sp-mode-banner-text">
+                <strong>Unified Normal &amp; Hunter Installation</strong>
+                <p class="settings-field-desc">Fresh installs start in Normal mode. Switching to Hunter requests site access for your active scope targets while keeping per-probe confirmation enforced.</p>
               </div>
-              <input type="checkbox" id="sp-setting-leads">
+              <button type="button" class="btn-primary sp-mode-switch-btn" id="sp-settings-switch-mode-btn">Switch to Hunter Mode</button>
             </div>
-            <div class="settings-field-row">
-              <div>
-                <label for="sp-setting-deep" class="settings-field-label">Deep Parameter Analysis</label>
-                <p class="settings-field-desc">Inspect request parameters, JSON bodies, and hydration state for secrets.</p>
-              </div>
-              <input type="checkbox" id="sp-setting-deep">
+            <div class="sp-notice-box" id="sp-hunter-revoke-notice" hidden role="status">
+              <p class="settings-field-desc">Returned to Normal mode. Active Hunter requests are disabled immediately. Previously granted optional browser host permissions may still remain active until revoked.</p>
+              <button type="button" class="lead-btn lead-btn-danger" id="sp-revoke-optional-perms-btn">Revoke Optional Site Permissions</button>
             </div>
-            <div class="settings-field-row">
-              <div>
-                <label for="sp-setting-cred" class="settings-field-label">Credential Liveness Check</label>
-                <p class="settings-field-desc">Permit gated active authorization checks on exposed API keys.</p>
-              </div>
-              <input type="checkbox" id="sp-setting-cred">
-            </div>
-            <div class="settings-field-row">
-              <div>
-                <label for="sp-setting-hunter" class="settings-field-label">Active Hunter Probing</label>
-                <p class="settings-field-desc">Enable synthetic confirmation probes (requires explicit per-probe gate).</p>
-              </div>
-              <input type="checkbox" id="sp-setting-hunter">
+            <div class="sp-ov-grid">
+              <div class="sp-ov-card"><span class="sp-ov-lbl">Monitoring</span><span class="sp-ov-val" id="sp-ov-mode">—</span></div>
+              <div class="sp-ov-card"><span class="sp-ov-lbl">Host Grants</span><span class="sp-ov-val" id="sp-ov-perms">—</span></div>
+              <div class="sp-ov-card"><span class="sp-ov-lbl">Lead Radar</span><span class="sp-ov-val" id="sp-ov-leads">—</span></div>
+              <div class="sp-ov-card"><span class="sp-ov-lbl">Deep Mode</span><span class="sp-ov-val" id="sp-ov-deep">—</span></div>
+              <div class="sp-ov-card"><span class="sp-ov-lbl">Hunter Engine</span><span class="sp-ov-val" id="sp-ov-hunter">—</span></div>
+              <div class="sp-ov-card"><span class="sp-ov-lbl">Cred Liveness</span><span class="sp-ov-val" id="sp-ov-creds">—</span></div>
             </div>
           </div>
-        </section>
+        </details>
 
-        <!-- Appearance Section -->
-        <section class="settings-panel-section">
-          <h3 class="settings-section-title">Appearance</h3>
-          <div class="settings-field-group">
+        <!-- 2. Monitoring & Permissions -->
+        <details class="settings-panel-section settings-details" id="sp-sec-monitoring" open>
+          <summary class="settings-section-title">Monitoring &amp; Permissions</summary>
+          <div class="sp-settings-group-body">
+            <div class="settings-radio-group">
+              <div class="settings-field-block">
+                <label class="settings-radio-option">
+                  <input type="radio" name="sp-monitoring-mode" value="per-site" id="sp-mode-per-site">
+                  <div class="settings-radio-meta">
+                    <span class="settings-label-with-info">
+                      <span class="settings-radio-title">Per-site (Default)</span>
+                      <span data-glossary-slot="per-site-opt-in"></span>
+                    </span>
+                    <span class="settings-field-desc">Observe only sites you approve. Access covers the selected scheme and host across all ports.</span>
+                  </div>
+                </label>
+              </div>
+              <div class="settings-field-block">
+                <label class="settings-radio-option">
+                  <input type="radio" name="sp-monitoring-mode" value="all-sites" id="sp-mode-all-sites">
+                  <div class="settings-radio-meta">
+                    <span class="settings-label-with-info">
+                      <span class="settings-radio-title">All sites</span>
+                      <span data-glossary-slot="all-sites"></span>
+                    </span>
+                    <span class="settings-field-desc">Observe supported sites after you grant broad access. Monitoring pauses if that access is incomplete.</span>
+                  </div>
+                </label>
+              </div>
+              <div class="settings-field-block">
+                <label class="settings-radio-option">
+                  <input type="radio" name="sp-monitoring-mode" value="off" id="sp-mode-off">
+                  <div class="settings-radio-meta">
+                    <span class="settings-radio-title">Off</span>
+                    <span class="settings-field-desc">Stop new observations. Review saved data separately under History.</span>
+                  </div>
+                </label>
+              </div>
+            </div>
+
+            <div class="sp-notice-box sp-notice-warn" id="sp-mode-conflict-banner" hidden role="alert">
+              <p class="settings-field-desc"><strong>Broad access conflict:</strong> Per-site mode is selected while broad site access is granted. Capture is paused until resolved.</p>
+              <div class="sp-inline-actions">
+                <button type="button" class="lead-btn" id="sp-btn-remove-broad-access">Remove broad access</button>
+                <button type="button" class="lead-btn" id="sp-btn-switch-to-all-sites">Switch to All sites</button>
+              </div>
+            </div>
+            <button type="button" class="lead-btn" id="sp-btn-grant-all-sites" hidden>Grant All-Sites Permission</button>
+
+            <div class="settings-field-block" id="sp-section-allowlist">
+              <div class="settings-label-with-info">
+                <h4 class="sp-subsection-title">Per-site allowlist</h4>
+                <span data-glossary-slot="host-permission"></span>
+                <span data-glossary-slot="origin"></span>
+              </div>
+              <ul class="sp-allowlist" id="sp-allowlist" aria-label="Allowed origins"></ul>
+              <p class="settings-field-desc" id="sp-allowlist-empty" hidden>No origins granted yet. Use <strong>Capture this site</strong> in Overview or popup.</p>
+            </div>
+          </div>
+        </details>
+
+        <!-- 3. Findings & Analysis -->
+        <details class="settings-panel-section settings-details" id="sp-sec-findings" open>
+          <summary class="settings-section-title">
+            <span>Findings &amp; Analysis</span>
+            <span data-glossary-slot="severity-filter"></span>
+          </summary>
+          <div class="sp-settings-group-body">
+            <p class="settings-field-desc">Filter severities displayed in lists (all security rules still run).</p>
+            <div class="sp-sev-grid">
+              <label class="sp-sev-check"><input type="checkbox" name="sp-severity" value="critical" id="sp-sev-critical"> Critical</label>
+              <label class="sp-sev-check"><input type="checkbox" name="sp-severity" value="high" id="sp-sev-high"> High</label>
+              <label class="sp-sev-check"><input type="checkbox" name="sp-severity" value="medium" id="sp-sev-medium"> Medium</label>
+              <label class="sp-sev-check"><input type="checkbox" name="sp-severity" value="low" id="sp-sev-low"> Low</label>
+              <label class="sp-sev-check"><input type="checkbox" name="sp-severity" value="info" id="sp-sev-info"> Info</label>
+              <label class="sp-sev-check"><input type="checkbox" name="sp-severity" value="pass" id="sp-sev-pass"> Pass</label>
+            </div>
+            <div class="settings-field-block">
+              <span class="settings-label-with-info">
+                <span class="settings-field-label">Grade scale</span>
+                <span data-glossary-slot="site-grade"></span>
+              </span>
+              <div class="sp-grade-scale">
+                <span class="sp-grade-item"><strong>A</strong> 90–100</span>
+                <span class="sp-grade-item"><strong>B</strong> 70–89</span>
+                <span class="sp-grade-item"><strong>C</strong> 50–69</span>
+                <span class="sp-grade-item"><strong>D</strong> 30–49</span>
+                <span class="sp-grade-item"><strong>F</strong> 0–29</span>
+              </div>
+            </div>
+            <div class="settings-field-block">
+              <div class="settings-field-row">
+                <span class="settings-label-with-info">
+                  <span class="settings-field-label" id="sp-triage-count-badge">0 triaged findings</span>
+                  <span data-glossary-slot="researcher-triage"></span>
+                </span>
+                <button type="button" class="lead-btn" id="sp-btn-clear-triage">Reset Triage Data</button>
+              </div>
+            </div>
+          </div>
+        </details>
+
+        <!-- 4. Cookie Rules -->
+        <details class="settings-panel-section settings-details" id="sp-sec-cookies" open>
+          <summary class="settings-section-title">
+            <span>Cookie Rules</span>
+            <span data-glossary-slot="cookie-sensitivity-rules"></span>
+          </summary>
+          <div class="sp-settings-group-body">
+            <div class="settings-field-block">
+              <label for="sp-always-sensitive" class="settings-field-label">Always treat as sensitive (names only, comma-separated)</label>
+              <textarea id="sp-always-sensitive" class="panel-textarea" rows="2" placeholder="session_id, auth_token, jwt"></textarea>
+            </div>
+            <div class="settings-field-block">
+              <label for="sp-always-ignore" class="settings-field-label">Always ignore (exempt from sensitivity checks)</label>
+              <textarea id="sp-always-ignore" class="panel-textarea" rows="2" placeholder="_ga, theme, lang_pref"></textarea>
+            </div>
+            <p class="settings-field-desc">Overlap rule: if a name appears in both lists, the ignored list wins.</p>
+          </div>
+        </details>
+
+        <!-- 5. History & Data Management -->
+        <details class="settings-panel-section settings-details" id="sp-sec-history" open>
+          <summary class="settings-section-title">History &amp; Data Management</summary>
+          <div class="sp-settings-group-body">
+            <section class="settings-field-block" id="session-history" aria-labelledby="session-history-title">
+              <h4 id="session-history-title">Earlier pages in this session</h4>
+              <p class="settings-field-desc">Counts for this site only. Open pages and saved audit snapshots are separate.</p>
+              <strong id="session-history-site"></strong>
+              <p id="session-history-status" role="status" aria-atomic="true"></p>
+              <dl id="session-history-metrics"></dl>
+              <div class="sp-inline-actions">
+                <button type="button" class="lead-btn" id="session-history-load">Show site history</button>
+                <button type="button" class="lead-btn lead-btn-danger" id="session-history-clear" hidden>Clear earlier records</button>
+              </div>
+            </section>
+            <div class="settings-field-block">
+              <div class="settings-field-row">
+                <label for="sp-retain-history-days" class="settings-label-with-info">
+                  <span class="settings-field-label">Retain history (days)</span>
+                  <span data-glossary-slot="data-retention"></span>
+                </label>
+                <input type="number" id="sp-retain-history-days" class="panel-input sp-num-input" min="1" max="365" step="1" aria-describedby="sp-retain-history-hint">
+              </div>
+              <label class="settings-label-with-info" style="margin-top: 6px;">
+                <input type="checkbox" id="sp-retain-no-limit">
+                <span class="settings-field-desc">No age limit (count cap still applies)</span>
+              </label>
+              <p class="settings-field-desc" id="sp-retain-history-hint">Enter 1–365 days, or check No age limit.</p>
+            </div>
+            <div class="settings-field-block">
+              <div class="settings-field-row">
+                <label for="sp-max-history-per-origin" class="settings-field-label">Max snapshots per origin (1–50)</label>
+                <input type="number" id="sp-max-history-per-origin" class="panel-input sp-num-input" min="1" max="50" step="1">
+              </div>
+            </div>
+            <div class="settings-field-block">
+              <label for="sp-delete-origin-input" class="settings-label-with-info">
+                <span class="settings-field-label">Delete data for one origin</span>
+                <span data-glossary-slot="origin"></span>
+              </label>
+              <div class="sp-inline-actions">
+                <input type="text" id="sp-delete-origin-input" class="panel-input" placeholder="https://example.com" autocomplete="off" spellcheck="false">
+                <button type="button" class="lead-btn lead-btn-danger" id="sp-btn-delete-origin">Delete site</button>
+              </div>
+            </div>
+            <div class="sp-danger-actions">
+              <button type="button" class="lead-btn lead-btn-danger" id="sp-btn-clear-history">Clear audit history</button>
+              <span class="settings-label-with-info">
+                <button type="button" class="lead-btn lead-btn-danger" id="sp-btn-clear-private">Clear private records</button>
+                <span data-glossary-slot="incognito-isolation"></span>
+              </span>
+              <button type="button" class="lead-btn lead-btn-danger" id="sp-btn-clear-all">Reset ALL local data</button>
+            </div>
+            <div id="sp-data-mgmt-status" class="status-message" role="status" aria-live="polite"></div>
+          </div>
+        </details>
+
+        <!-- 6. Scope & Bug-Bounty Programs -->
+        <details class="settings-panel-section settings-details" id="sp-sec-scope" open>
+          <summary class="settings-section-title">
+            <span>Scope &amp; Bug-Bounty Programs</span>
+            <span data-glossary-slot="scope-profile"></span>
+          </summary>
+          <div class="sp-settings-group-body">
+            <div class="settings-field-block">
+              <label for="sp-active-scope-profile-select" class="settings-field-label">Active Scope Profile</label>
+              <select id="sp-active-scope-profile-select" class="panel-select">
+                <option value="">(None — Global Unscoped Monitoring)</option>
+              </select>
+            </div>
+            <div class="settings-field-row">
+              <span class="settings-field-desc">Exclusions override broad includes.</span>
+              <button type="button" class="lead-btn" id="sp-btn-add-scope-profile">+ New Profile</button>
+            </div>
+            <div id="sp-scope-profiles-container"></div>
+          </div>
+        </details>
+
+        <!-- 7. Leads, Recon & Hunter -->
+        <details class="settings-panel-section settings-details" id="sp-sec-leads" open>
+          <summary class="settings-section-title">Lead Radar, Recon &amp; Hunter</summary>
+          <div class="sp-settings-group-body">
+            <div class="settings-field-block">
+              <div class="settings-field-row">
+                <div>
+                  <span class="settings-label-with-info">
+                    <label for="sp-setting-leads" class="settings-field-label">Lead Detection Engine</label>
+                    <span data-glossary-slot="lead-radar"></span>
+                  </span>
+                  <p class="settings-field-desc">Identify actionable security leads across 8 vulnerability families.</p>
+                </div>
+                <input type="checkbox" id="sp-setting-leads">
+              </div>
+            </div>
+            <div class="settings-field-block">
+              <div class="settings-field-row">
+                <div>
+                  <span class="settings-label-with-info">
+                    <label for="sp-setting-deep" class="settings-field-label">Deep Parameter Analysis</label>
+                    <span data-glossary-slot="deep-parameter-analysis"></span>
+                  </span>
+                  <p class="settings-field-desc">Inspect DOM sinks, postMessage routing, and token shapes in memory (never persists raw secrets).</p>
+                </div>
+                <input type="checkbox" id="sp-setting-deep">
+              </div>
+            </div>
+            <div class="settings-field-block">
+              <div class="settings-field-row">
+                <div>
+                  <span class="settings-label-with-info">
+                    <label for="sp-setting-cred" class="settings-field-label">Credential Liveness Check</label>
+                    <span data-glossary-slot="credential-liveness"></span>
+                  </span>
+                  <p class="settings-field-desc">Permit gated single-request provider checks on exposed API keys.</p>
+                </div>
+                <input type="checkbox" id="sp-setting-cred">
+              </div>
+            </div>
+            <div class="settings-field-block">
+              <div class="settings-field-row">
+                <div>
+                  <span class="settings-label-with-info">
+                    <label for="sp-setting-hunter" class="settings-field-label">Active Hunter Probing</label>
+                    <span data-glossary-slot="active-hunter-probe"></span>
+                  </span>
+                  <p class="settings-field-desc">Enable active verification (requires Hunter Mode permission &amp; per-probe gate).</p>
+                </div>
+                <input type="checkbox" id="sp-setting-hunter">
+              </div>
+            </div>
+
+            <div class="settings-field-block">
+              <div class="settings-field-row">
+                <label for="sp-hunter-max-rps" class="settings-label-with-info">
+                  <span class="settings-field-label">Hunter Max RPS</span>
+                  <span data-glossary-slot="rate-limit"></span>
+                </label>
+                <input type="number" id="sp-hunter-max-rps" class="panel-input sp-num-input" min="0.1" max="5" step="0.5" value="1">
+              </div>
+            </div>
+            <div class="settings-field-block">
+              <label for="sp-hunter-user-agent" class="settings-label-with-info">
+                <span class="settings-field-label">Hunter User-Agent &amp; Program Headers</span>
+                <span data-glossary-slot="program-headers"></span>
+              </label>
+              <input type="text" id="sp-hunter-user-agent" class="panel-input" placeholder="ACULYX Security Probe / 1.0">
+              <textarea id="sp-hunter-custom-headers" class="panel-textarea" rows="2" placeholder="X-Bug-Bounty: handle"></textarea>
+            </div>
+
+            <div class="settings-field-block">
+              <div class="settings-field-row">
+                <span class="settings-label-with-info">
+                  <span class="settings-field-label">Reconnaissance Memory</span>
+                  <span data-glossary-slot="reconnaissance-memory"></span>
+                </span>
+                <button type="button" class="lead-btn lead-btn-danger" id="sp-btn-reset-recon-memory">Reset Recon</button>
+              </div>
+              <p class="settings-field-desc">
+                Remembered: <strong id="sp-recon-hosts-count">0</strong> hosts ·
+                <strong id="sp-recon-endpoints-count">0</strong> endpoints ·
+                <strong id="sp-recon-params-count">0</strong> params
+                <span id="sp-recon-reset-status"></span>
+              </p>
+            </div>
+
+            <div class="settings-field-block">
+              <div class="settings-field-row">
+                <span class="settings-label-with-info">
+                  <label for="sp-setting-media" class="settings-field-label">Media &amp; Documents Inventory</label>
+                  <span data-glossary-slot="media-passive-inventory"></span>
+                </span>
+                <input type="checkbox" id="sp-setting-media">
+              </div>
+            </div>
+            <div class="settings-field-block">
+              <div class="settings-field-row">
+                <span class="settings-label-with-info">
+                  <label for="sp-setting-ml-shadow" class="settings-field-label">Experimental review order (local, optional)</label>
+                  <span data-glossary-slot="ml-shadow-scoring"></span>
+                </span>
+                <input type="checkbox" id="sp-setting-ml-shadow" aria-describedby="sp-model-limit">
+              </div>
+              <div class="settings-field-desc" id="sp-model-limit">
+                Tested on synthetic examples only. Real-world accuracy is unknown. Scores do not measure probability. In experimental sorting, uncertain items follow scored items in standard order.
+              </div>
+            </div>
+            <div class="settings-field-row">
+              <button type="button" class="lead-btn" id="sp-btn-clear-media-dismissals">Clear Media Dismissals (7d)</button>
+              <span class="settings-field-desc" id="sp-media-dismissals-status"></span>
+            </div>
+
+            <div class="settings-field-block">
+              <div class="settings-field-row">
+                <span class="settings-label-with-info">
+                  <label for="sp-review-data-enable" class="settings-field-label">Local Explicit Review Dataset</label>
+                  <span data-glossary-slot="review-dataset"></span>
+                </span>
+                <input type="checkbox" id="sp-review-data-enable">
+              </div>
+              <div class="settings-field-row">
+                <span class="settings-label-with-info">
+                  <label for="sp-review-feature-enable" class="settings-field-label">Opt-in: Pre-review v3 feature snapshots</label>
+                </span>
+                <input type="checkbox" id="sp-review-feature-enable">
+              </div>
+              <p class="settings-field-desc">Only explicit reviews are saved. Optional numeric snapshots stay in memory until review or tab close. Reviews expire after 180 days. Turning off snapshots removes saved vectors and keeps labels. Turning off the dataset deletes both.</p>
+              <div class="sp-inline-actions">
+                <button type="button" class="lead-btn" id="sp-review-data-export">Preview export</button>
+                <button type="button" class="lead-btn lead-btn-danger" id="sp-review-data-clear">Delete reviews</button>
+                <span class="settings-field-desc" id="sp-review-data-status" role="status"></span>
+              </div>
+              <p class="settings-field-desc" id="sp-review-data-progress" hidden></p>
+            </div>
+          </div>
+        </details>
+
+        <!-- 8. Appearance & Accessibility -->
+        <details class="settings-panel-section settings-details" id="sp-sec-appearance" open>
+          <summary class="settings-section-title">Appearance &amp; Accessibility</summary>
+          <div class="sp-settings-group-body">
             <div class="settings-field-row">
               <label for="sp-setting-theme" class="settings-field-label">Color Theme</label>
               <select id="sp-setting-theme" class="panel-select">
@@ -626,22 +1000,62 @@
               </select>
             </div>
           </div>
-        </section>
+        </details>
 
-        <!-- Link to Full Options Page -->
+        <!-- 9. Advanced / Developer -->
+        <details class="settings-panel-section settings-details" id="sp-sec-advanced" open>
+          <summary class="settings-section-title">Advanced / Developer</summary>
+          <div class="sp-settings-group-body">
+            <div class="settings-field-block">
+              <div class="settings-field-row">
+                <div>
+                  <span class="settings-label-with-info">
+                    <label for="sp-setting-eval-mode" class="settings-field-label">Evaluation Mode (Surface Graph)</label>
+                    <span data-glossary-slot="evaluation-mode"></span>
+                  </span>
+                  <p class="settings-field-desc">Enables cross-host Attack Surface Graph accumulation; no effect on security rules.</p>
+                </div>
+                <input type="checkbox" id="sp-setting-eval-mode">
+              </div>
+            </div>
+          </div>
+        </details>
+
+        <!-- 10. About, Privacy & Copyright -->
+        <details class="settings-panel-section settings-details" id="sp-sec-about" open>
+          <summary class="settings-section-title">About, Privacy &amp; Copyright</summary>
+          <div class="sp-settings-group-body">
+            <p class="settings-field-desc"><strong>ACULYX</strong> v<span id="sp-about-version">2.0.6</span> · Apache License 2.0 · Author: Dhyan Patel (2024–2026).</p>
+            <p class="settings-field-desc">Unified single build: Normal mode runs locally with zero active target probes. Enabling Hunter mode requires browser permission, scope validation, and per-probe confirmation. No telemetry.</p>
+            <p class="settings-field-desc"><a href="https://github.com/Gone27/ACULYX" target="_blank" rel="noopener noreferrer">github.com/Gone27/ACULYX</a></p>
+          </div>
+        </details>
+
+        <!-- In-panel Scope quick link (stays strictly inside sidepanel) -->
         <button type="button" class="settings-open-options-link" id="sp-open-full-options-btn">
-          Open Full Settings &amp; Scope Profiles →
+          Jump to Scope &amp; Bug-Bounty Profiles ↑
         </button>
       </div>
 
       <!-- Action Footer -->
       <div class="settings-panel-footer">
-        <span class="settings-status-text" id="sp-settings-status" hidden>Saved</span>
+        <span class="settings-status-text" id="sp-settings-status" role="status" aria-live="polite" hidden>Saved</span>
         <div class="settings-footer-actions">
-          <button type="button" class="btn-secondary" id="sp-settings-discard-btn">Discard</button>
+          <button type="button" class="btn-secondary" id="sp-settings-discard-btn" hidden>Discard</button>
           <button type="button" class="btn-primary" id="sp-settings-save-btn">Save Changes</button>
         </div>
       </div>
+    </div>
+  </div>
+
+  <!-- Decorative Ninja Mode Activation Overlay (pointer-events: none; skipped under reduced motion) -->
+  <div id="sp-ninja-transition" class="sp-ninja-transition" hidden aria-hidden="true">
+    <div class="ninja-ink-wipe"></div>
+    <div class="ninja-shuriken-streak">
+      <svg class="ninja-shuriken-svg" viewBox="0 0 24 24" width="44" height="44" aria-hidden="true">
+        <path d="M12 1.5L14.9 9.1L22.5 12L14.9 14.9L12 22.5L9.1 14.9L1.5 12L9.1 9.1Z" fill="currentColor"/>
+        <circle cx="12" cy="12" r="2.4" fill="var(--bg, #070611)"/>
+      </svg>
     </div>
   </div>
 
@@ -653,9 +1067,10 @@
         <button class="cmd-palette-close-btn" id="cmd-palette-close-btn" aria-label="Close Command Palette">✕</button>
       </div>
       <div class="cmd-palette-search">
-        <input type="text" id="cmd-palette-input" class="cmd-palette-input" placeholder="Type a command or view (e.g. overview, findings, surface, graph, chains, recon, activity, export)..." autofocus>
+        <input type="text" id="cmd-palette-input" class="cmd-palette-input" role="combobox" aria-label="Search commands" aria-autocomplete="list" aria-controls="cmd-palette-results" aria-expanded="true" autocomplete="off" placeholder="Type a command or view" autofocus>
       </div>
-      <ul class="cmd-palette-results" id="cmd-palette-results" role="listbox">
+      <div role="status" id="cmd-palette-status"></div>
+      <ul class="cmd-palette-results" id="cmd-palette-results" role="listbox" aria-label="Matching commands">
         <!-- populated dynamically -->
       </ul>
     </div>
@@ -689,6 +1104,30 @@
       <div class="security-dialog-actions">
         <button type="button" class="btn-secondary" id="hunter-cancel-btn">Cancel</button>
         <button type="button" class="btn-primary" id="hunter-submit-btn" disabled>Proceed with Verification</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog class="security-dialog" id="auth-compare-dialog" aria-labelledby="auth-compare-title">
+    <div class="security-dialog-box">
+      <div class="security-dialog-header">
+        <h3 id="auth-compare-title" class="security-dialog-title">Account A / B read-only comparison</h3>
+        <button type="button" class="security-dialog-close-btn" id="auth-compare-close" aria-label="Close comparison">✕</button>
+      </div>
+      <div class="security-dialog-body">
+        <p>Two sequential GET requests will be sent to this exact target. Only the Authorization values below are sent; browser cookies and redirects are disabled. Inputs are temporary and cleared on close. This does not prove session isolation or establish an authorization flaw.</p>
+        <label for="auth-compare-url">Exact target URL (must be in scope)</label>
+        <input id="auth-compare-url" type="url" autocomplete="off" spellcheck="false">
+        <label for="auth-compare-a">Account A Authorization value (for example, Bearer …)</label>
+        <input id="auth-compare-a" type="password" autocomplete="new-password" spellcheck="false">
+        <label for="auth-compare-b">Account B Authorization value (different from A)</label>
+        <input id="auth-compare-b" type="password" autocomplete="new-password" spellcheck="false">
+        <label class="check-label auth-check-label"><input id="auth-compare-confirm" type="checkbox"> I am authorized to make both read-only requests to this exact in-scope target.</label>
+        <pre id="auth-compare-result" aria-live="polite" hidden></pre>
+      </div>
+      <div class="security-dialog-actions">
+        <button type="button" class="btn-secondary" id="auth-compare-cancel">Cancel</button>
+        <button type="button" class="btn-primary" id="auth-compare-run" disabled>Send two GET requests</button>
       </div>
     </div>
   </dialog>
@@ -806,11 +1245,104 @@
       </div>
       <div class="security-dialog-actions">
         <button type="button" class="btn-secondary" id="confirm-modal-cancel-btn">Cancel</button>
+        <button type="button" class="btn-primary" id="confirm-modal-save-btn" hidden>Save</button>
         <button type="button" class="btn-danger" id="confirm-modal-confirm-btn">Confirm</button>
       </div>
     </div>
   </dialog>
 
+  <!-- Hunter Mode Activation & Permission Confirmation Dialog -->
+  <dialog class="security-dialog" id="hunter-activate-dialog" aria-labelledby="hunter-activate-title">
+    <div class="security-dialog-box">
+      <div class="security-dialog-header">
+        <h3 id="hunter-activate-title" class="security-dialog-title">Switch to Hunter Mode</h3>
+        <button type="button" class="security-dialog-close-btn" id="hunter-activate-close-btn" aria-label="Close dialog">✕</button>
+      </div>
+      <div class="security-dialog-body">
+        <div class="dialog-alert-banner">
+          <strong>Active Verification Mode:</strong> Hunter mode unlocks active network requests (such as CORS reflection, GraphQL introspection, and Account A/B comparison).
+        </div>
+        <ul class="safety-list">
+          <li>✓ Every probe still requires its own explicit per-probe confirmation.</li>
+          <li>✓ Target scope is strictly rechecked before sending any request.</li>
+          <li>✓ Switching mode requests site access. It runs no checks.</li>
+        </ul>
+        <p class="step-desc" id="hunter-activate-scope-desc"></p>
+        <div class="hunter-dialog-plan-box">
+          <div class="hunter-plan-item">
+            <span class="hunter-plan-lbl">Browser Permissions Requested:</span>
+            <span id="hunter-activate-patterns" class="hunter-plan-val mono-val">—</span>
+          </div>
+        </div>
+        <div class="hunter-broad-consent-box" id="hunter-activate-broad-box" hidden>
+          <label class="check-label auth-check-label">
+            <input type="checkbox" id="hunter-activate-broad-consent">
+            <span>Or explicitly allow broad access across all websites (<code>&lt;all_urls&gt;</code>) instead of configuring a scope profile. Target scope and per-probe confirmation remain strictly enforced.</span>
+          </label>
+        </div>
+        <div id="hunter-activate-error" class="dialog-alert-banner" hidden role="alert"></div>
+      </div>
+      <div class="security-dialog-actions">
+        <button type="button" class="btn-secondary" id="hunter-activate-cancel-btn">Stay in Normal Mode</button>
+        <button type="button" class="btn-primary" id="hunter-activate-confirm-btn">Request Permission &amp; Enable Hunter</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="sp-review-data-preview" aria-label="Local review dataset"><pre id="sp-review-export-text"></pre>
+    <form method="dialog"><button>Close</button> <button value="download">Save JSON</button></form>
+  </dialog>
+
   <script type="module" src="sidepanel.ts"></script>
+  <dialog id="triage-reason" aria-labelledby="triage-reason-title">
+    <h2 id="triage-reason-title">Why is this a false positive?</h2>
+    <p>This reason stays with your local review. Recording a dataset review is a separate action.</p>
+    <form method="dialog">
+      <label for="triage-reason-select">Reason</label>
+      <select id="triage-reason-select" class="panel-select" required>
+        <option value="">Choose a reason</option>
+      </select>
+      <div>
+        <button value="cancel" formnovalidate>Cancel</button>
+        <button value="resolved" id="triage-resolve" formnovalidate>Mark resolved instead</button>
+        <button value="save">Save reason</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="finding-preview" aria-labelledby="finding-preview-title">
+    <h2 id="finding-preview-title">Finding report preview</h2>
+    <p id="finding-privacy" role="status">Minimized cases can still identify people and services. Check every field before sharing.</p>
+    <div style="margin-bottom:8px;">
+      <label for="finding-preview-mode">Format: </label>
+      <select id="finding-preview-mode" class="panel-select">
+        <option value="envelope-md">Minimized case (Markdown)</option>
+        <option value="envelope-json">Minimized case (JSON)</option>
+        <option value="detailed-md">Detailed Markdown — contains site and evidence data</option>
+      </select>
+    </div>
+    <pre id="finding-preview-text" tabindex="0"></pre>
+    <form method="dialog">
+      <button>Close</button>
+      <button type="button" id="finding-copy">Copy report</button>
+      <button type="button" id="finding-save">Save Markdown</button>
+    </form>
+    <p role="status" id="finding-copy-status"></p>
+  </dialog>
+  <dialog id="output-review" aria-labelledby="output-title" aria-describedby="output-warning">
+    <h2 id="output-title">Review before sharing</h2>
+    <p id="output-warning"></p>
+    <pre id="output-content" tabindex="0" aria-label="Exact output"></pre>
+    <form method="dialog">
+      <button autofocus>Cancel</button>
+      <button type="button" id="output-confirm">Save file</button>
+    </form>
+    <p role="status" id="output-status"></p>
+  </dialog>
+  <dialog id="har-preview" aria-labelledby="har-title">
+    <h2 id="har-title">Navigation HAR preview</h2>
+    <p>Site names and paths are replaced. The preview includes request methods, timestamps, status codes and selected response headers. Older records without a method are omitted.</p>
+    <pre id="har-preview-text" tabindex="0"></pre>
+    <form method="dialog"><button>Close</button> <button id="save-har" value="save">Save HAR</button></form>
+  </dialog>
 </body>
 </html>

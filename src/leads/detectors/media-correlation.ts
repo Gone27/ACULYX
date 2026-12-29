@@ -7,11 +7,13 @@
 
 import { sha256Hex, maskLocation, maskSecret } from '../sieve/mask';
 import type { Lead } from '../types';
-import type {
-  MediaObservationMetadata,
-  MediaResponseMetadataHint,
-  MediaRelationType,
-  MediaRelationStrength,
+import {
+  MEDIA_LIMITS,
+  MEDIA_REPRESENTATION_FLAGS,
+  type MediaObservationMetadata,
+  type MediaResponseMetadataHint,
+  type MediaRelationType,
+  type MediaRelationStrength,
 } from '../media-contracts';
 
 const CONTENT_DISPOSITION_FILENAME_STAR_RE = /(?:^|;)\s*filename\*\s*=\s*(?:utf-8''|iso-8859-1'')?([^;\s]+)/i;
@@ -127,16 +129,66 @@ export function parseEtagHint(rawEtag: string | undefined): {
   };
 }
 
+function splitLinkHeaderMembers(rawLink: string, maxMembers = 16): string[] {
+  const members: string[] = [];
+  let start = 0;
+  let inAngles = false;
+  let inQuotes = false;
+  let escaped = false;
+
+  for (let i = 0; i < rawLink.length; i += 1) {
+    const ch = rawLink[i];
+    if (inQuotes) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inQuotes = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inQuotes = true;
+      continue;
+    }
+    if (ch === '<') {
+      inAngles = true;
+      continue;
+    }
+    if (ch === '>') {
+      inAngles = false;
+      continue;
+    }
+    if (ch === ',' && !inAngles) {
+      members.push(rawLink.slice(start, i));
+      start = i + 1;
+      if (members.length >= maxMembers) {
+        return members;
+      }
+    }
+  }
+
+  if (members.length < maxMembers && start <= rawLink.length) {
+    members.push(rawLink.slice(start));
+  }
+  return members;
+}
+
 /** Parse bounded Link entries with rel attributes from an observed Link header (§16.11). */
 export function parseLinkEntries(rawLink: string | undefined): ParsedLinkEntry[] {
   if (typeof rawLink !== 'string' || rawLink.length === 0 || rawLink.length > 2048) return [];
   const entries: ParsedLinkEntry[] = [];
-  const parts = rawLink.split(',').slice(0, 16);
+  const parts = splitLinkHeaderMembers(rawLink, 16);
   for (const part of parts) {
-    const match = /<([^>\s]{1,1024})>(.*)$/.exec(part.trim());
+    const trimmed = part.trim();
+    const match = /^<([^>\s]{1,1024})>(.*)$/.exec(trimmed);
     if (match?.[1] === undefined || match[1].length === 0) continue;
-    const relMatch = /(?:^|;)\s*rel\s*=\s*(?:"([^"]{1,128})"|([^\s;]{1,64}))/i.exec(match[2] ?? '');
-    const relRaw = relMatch?.[1] ?? relMatch?.[2] ?? '';
+    const params = match[2] ?? '';
+    const relMatch = /(?:^|;)\s*rel\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^\s;]{1,64}))/i.exec(params);
+    const rawQuoted = relMatch?.[1]?.replace(/\\(.)/g, '$1');
+    const relRaw = rawQuoted ?? relMatch?.[2] ?? '';
     const rel = relRaw.toLowerCase().split(/\s+/).filter(Boolean);
     entries.push({ target: match[1], rel });
   }
@@ -144,12 +196,79 @@ export function parseLinkEntries(rawLink: string | undefined): ParsedLinkEntry[]
 }
 
 const ALLOWED_LINK_RELS = new Set(['preload', 'prefetch', 'canonical', 'alternate', 'enclosure']);
+const MAX_LINK_TARGETS_PER_RESPONSE = 16;
 
-/** Parse relevant media/manifest targets from a bounded Link header (§16.11). */
-export function parseLinkTargets(rawLink: string | undefined): string[] {
-  return parseLinkEntries(rawLink)
-    .filter((entry) => entry.rel.length === 0 || entry.rel.some((r) => ALLOWED_LINK_RELS.has(r)))
-    .map((entry) => entry.target);
+/**
+ * Resolves a Link header target against the observed response URL, enforces http/https only,
+ * strips credentials/fragments, and redacts non-flag query values before IPC or storage.
+ */
+export function sanitizeLinkCandidateUrl(rawTarget: string, baseUrl: string): string | null {
+  if (typeof rawTarget !== 'string' || typeof baseUrl !== 'string') return null;
+  const trimmed = rawTarget.trim();
+  if (trimmed.length === 0 || trimmed.length > MEDIA_LIMITS.maxUrlCodeUnits) return null;
+  if (/^(?:javascript|data|file|chrome|chrome-extension|moz-extension|about|blob|mailto):/i.test(trimmed)) {
+    return null;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed, baseUrl);
+  } catch {
+    return null;
+  }
+
+  const proto = parsed.protocol.toLowerCase();
+  if (proto !== 'http:' && proto !== 'https:') return null;
+
+  parsed.username = '';
+  parsed.password = '';
+  parsed.hash = '';
+
+  const safeParams = new URLSearchParams();
+  let paramCount = 0;
+  for (const [k, v] of parsed.searchParams.entries()) {
+    paramCount += 1;
+    if (paramCount > 48) break;
+    const kl = k.toLowerCase();
+    const vl = v.trim().toLowerCase();
+    const kv = `${kl}=${vl}`;
+    if (MEDIA_REPRESENTATION_FLAGS.has(kv)) {
+      safeParams.append(k, vl);
+    } else if (
+      kl === 'format' &&
+      (vl === 'pdf' || vl === 'docx' || vl === 'zip' || vl === 'mp4' || vl === 'm3u8' || vl === 'mpd' || vl === 'xlsx' || vl === 'csv')
+    ) {
+      safeParams.append(k, vl);
+    } else if ((kl === 'w' || kl === 'h' || kl === 'width' || kl === 'height') && /^\d{1,5}$/.test(v.trim())) {
+      safeParams.append(k, v.trim());
+    } else if ((kl === 'q' || kl === 'quality') && /^\d{1,3}$/.test(v.trim())) {
+      safeParams.append(k, v.trim());
+    } else {
+      safeParams.append(k, '***');
+    }
+  }
+
+  const queryStr = safeParams.toString();
+  const sanitized = `${parsed.origin}${parsed.pathname}${queryStr.length > 0 ? `?${queryStr}` : ''}`;
+  return sanitized.length <= MEDIA_LIMITS.maxUrlCodeUnits ? sanitized : null;
+}
+
+/** Parse relevant bounded, sanitized HTTP(S) media/manifest targets from a Link header (§16.11). */
+export function parseLinkTargets(rawLink: string | undefined, baseUrl?: string): string[] {
+  const seen = new Set<string>();
+  const resolvedBase = typeof baseUrl === 'string' && baseUrl.length > 0 ? baseUrl : undefined;
+  for (const entry of parseLinkEntries(rawLink)) {
+    if (!(entry.rel.length === 0 || entry.rel.some((r) => ALLOWED_LINK_RELS.has(r)))) continue;
+    const target = resolvedBase !== undefined
+      ? sanitizeLinkCandidateUrl(entry.target, resolvedBase)
+      : (/^https?:\/\//i.test(entry.target.trim()) ? sanitizeLinkCandidateUrl(entry.target, entry.target) : null);
+    if (target === null) continue;
+    if (!seen.has(target)) {
+      seen.add(target);
+      if (seen.size >= MAX_LINK_TARGETS_PER_RESPONSE) break;
+    }
+  }
+  return Array.from(seen);
 }
 
 /** Build a sanitized MediaResponseMetadataHint directly from an already-observed WebRequest header map. */
@@ -168,7 +287,7 @@ export function extractMediaResponseHint(
   else if (!ccRaw) cacheControlSummary = undefined;
 
   const infraHeaderPresent = INFRA_HEADER_KEYS.some((k) => typeof headers[k] === 'string' && headers[k].trim().length > 0);
-  const linkTargets = parseLinkTargets(headers.link);
+  const linkTargets = parseLinkTargets(headers.link, url);
 
   return {
     url,
@@ -415,8 +534,11 @@ function attachRelation(
   if (!obs.evidenceStates.includes('relationship-inferred')) {
     obs.evidenceStates = [...obs.evidenceStates, 'relationship-inferred'];
   }
-  if (!lead.tags.includes('sidecar-correlated')) {
-    lead.tags = [...lead.tags, 'sidecar-correlated'].slice(0, 20);
+  const withoutMissingOrig = lead.tags.filter((t) => t !== 'original-not-observed');
+  if (!withoutMissingOrig.includes('sidecar-correlated')) {
+    lead.tags = [...withoutMissingOrig, 'sidecar-correlated'].slice(0, 20);
+  } else {
+    lead.tags = withoutMissingOrig;
   }
   lead.evidence = {
     ...lead.evidence,

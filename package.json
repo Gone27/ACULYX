@@ -13,12 +13,18 @@
     "dev": "vite",
     "build": "vite build",
     "build:firefox": "vite build && node scripts/build-firefox.js",
-    "build:hunter": "vite build && node scripts/build-hunter.js",
-    "build:all": "vite build && node scripts/build-firefox.js && node scripts/build-hunter.js",
+    "build:all": "vite build && node scripts/build-firefox.js",
     "pack": "node scripts/pack-release.mjs --target all",
     "verify:pack": "node scripts/verify-release-zip.mjs --target all",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "dataset:init": "node --import tsx scripts/ml/prepare-reviews.ts --new-group",
+    "dataset:prepare": "node --import tsx scripts/ml/prepare-reviews.ts",
+    "dataset:audit": "node --import tsx scripts/ml/prepare-reviews.ts --audit-fixtures",
+    "model:review": "node --import tsx scripts/ml/review-workflow.ts",
+    "audit:model": "node --import tsx scripts/ml/audit-review-model.ts",
+    "benchmark:media": "node --import tsx scripts/benchmark-media.mjs",
+    "benchmark:replay": "node --import tsx scripts/replay-benchmark.mjs",
     "test:artifacts": "node scripts/test-artifacts.mjs",
     "test:watch": "vitest",
     "test:e2e": "npm run build:all && playwright test",
@@ -30,7 +36,8 @@
   },
   "dependencies": {
     "csp_evaluator": "^1.1.8",
-    "d3-force": "^3.0.0"
+    "d3-force": "^3.0.0",
+    "tldts": "7.6.10"
   },
   "devDependencies": {
     "@crxjs/vite-plugin": "^2.0.0-beta.26",
@@ -55,6 +62,10 @@
     "source-map-js": "^1.2.2",
     "body-parser": "1.20.9",
     "qs": "^6.16.1",
+    "css-what": "^8.1.0",
+    "multimatch": {
+      "minimatch": "^11.0.8"
+    },
     "@typescript-eslint/typescript-estree": {
       "minimatch": "^11.0.8"
     }

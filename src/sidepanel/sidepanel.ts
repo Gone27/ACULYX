@@ -37,6 +37,7 @@ import type {
   MediaCoverageSummary,
   MediaDismissalRecord,
 } from '../leads/types';
+import { createPrivacyView } from '../shared/privacy-notice-view';
 import { sendToBackground } from '../shared/messaging';
 import type {
   LeadStateUpdateMessage,
@@ -45,6 +46,10 @@ import type {
 } from '../shared/messaging';
 import { SIDEPANEL_PORT_NAME, DEFAULT_SETTINGS } from '../shared/constants';
 import { SettingsService } from '../shared/settings';
+import { dispositionReasons, falsePositiveReasons, isFalsePositiveReason, isReason, type FalsePositiveReason } from '../shared/reporting/disposition';
+import type { ReviewUsefulnessRating } from '../shared/reporting/feature-snapshot';
+import { TriageStore } from '../shared/reporting/triage-store';
+import type { ResearcherReviewState } from '../shared/reporting/types';
 import { PermissionsService, patternFromOrigin } from '../background/permissions';
 import { isModeCaptureAllowed, isRestrictedUrl } from '../shared/gating';
 import { formatScoreBreakdownSummary } from '../shared/filters';
@@ -59,15 +64,36 @@ import {
   leadsSignature,
   setGradeClass,
   shouldTriggerGradeReveal,
-  findingsSignature,
 } from '../shared/motion';
 import {
-  generateNameOnlyWordlist,
+  generateObservedPathWordlist,
+  generateObservedParameterWordlist,
   formatLeadsReportMarkdown,
   formatLeadsReportJson,
+  formatSanitizedCaseMarkdown,
+  formatSanitizedCaseJson,
+  formatLeadsReportCsv,
+  mediaCoverageReport,
+  mediaCoverageText,
   formatLeadsReportSarif,
 } from '../leads/export/export';
-import { CHAINS } from '../leads/chains/chains';
+import { getExplanationForRule } from '../leads/explanation';
+import { generateCorsProofHarness, generateGraphqlIntrospectionCurl, generateObservedPostmanCollection } from '../leads/export/handoff';
+import { exportNavigationHar } from '../leads/export/har';
+import { isCleanClipboardLocation } from '../shared/reporting/clipboard';
+import { CHAINS, buildChainLinkSummary, MAX_CHAIN_NEIGHBORS } from '../leads/chains/chains';
+import { explainLeadPriority } from '../leads/ranking/ranking';
+import {
+  buildNoveltyCheckpointPayload,
+  classifyLeadNovelty,
+  filterAndSortLeads,
+  parseNoveltyCheckpointPayload,
+  resolveFocusedLeadId,
+  stepFocusedLeadId,
+  summarizeLeadStatuses,
+  type LeadSortMode,
+  type LeadStatusFilter,
+} from '../leads/ranking/queue-view';
 import { activeCapabilityOf, planActiveProbe } from '../leads/verify/active';
 import {
   buildEvidenceDetailsContainerId,
@@ -88,6 +114,13 @@ import {
   formatZoomPercent,
   applyRootZoomStyles,
 } from '../shared/zoom';
+import { initFullSidepanelSettings, type FullSettingsController } from './settings-full';
+import { isHunterModeActive } from '../shared/hunter-mode';
+
+import { sanitizeUrlForStorage } from '../rules/utils';
+import { safeSessionIssue, sessionMessages, supportPreview, type RefreshIssue, type SessionIssue } from '../shared/local-status';
+import { dashboardSnapshot, type DashboardAccess, type PreviewRow } from './dashboard';
+import { mountGlossaryButtons } from '../shared/glossary-ui';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const WIDTH = 600;
@@ -157,7 +190,6 @@ document.addEventListener('DOMContentLoaded', () => {
   const viewActivity = getEl<HTMLDivElement>('view-activity');
 
   // Header controls
-  const tierBadge = getEl<HTMLSpanElement>('tier-badge');
   const zoomOutBtn = getEl<HTMLButtonElement>('zoom-out-btn');
   const zoomResetBtn = getEl<HTMLButtonElement>('zoom-reset-btn');
   const zoomInBtn = getEl<HTMLButtonElement>('zoom-in-btn');
@@ -318,7 +350,12 @@ document.addEventListener('DOMContentLoaded', () => {
   const spCaptureBtn = getEl<HTMLButtonElement>('sp-capture-btn');
   const spReloadCaptureBtn = getEl<HTMLButtonElement>('sp-reload-capture-btn');
 
-  const overviewActionIcon = getEl<HTMLSpanElement>('overview-action-icon');
+  mountGlossaryButtons(viewOverview);
+  const overviewWhy = getEl<HTMLParagraphElement>('overview-action-why');
+  const overviewUpdated = getEl<HTMLTimeElement>('overview-updated');
+  const gradeReason = getEl<HTMLParagraphElement>('overview-grade-reason');
+  const viewAll = getEl<HTMLButtonElement>('overview-view-all');
+  const coverageDetails = getEl<HTMLDetailsElement>('coverage-details');
   const overviewActionText = getEl<HTMLParagraphElement>('overview-action-text');
   const overviewActionCta = getEl<HTMLButtonElement>('overview-action-cta');
 
@@ -332,7 +369,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   const overviewHygieneCount = getEl<HTMLSpanElement>('overview-hygiene-count');
   const overviewHygieneList = getEl<HTMLDivElement>('overview-hygiene-list');
-  const overviewHygieneEmpty = getEl<HTMLDivElement>('overview-hygiene-empty');
+  const siteIssues = getEl<HTMLElement>('site-issues');
 
   const radarSeverityFilter = getEl<HTMLSelectElement>('radar-severity-filter');
   const spRadarRings = getSvgEl<SVGGElement>('sp-radar-rings');
@@ -383,13 +420,23 @@ document.addEventListener('DOMContentLoaded', () => {
   const leadsFilterFamily = getEl<HTMLSelectElement>('leads-filter-family');
   const leadsFilterTier = getEl<HTMLSelectElement>('leads-filter-tier');
   const leadsFilterScope = getEl<HTMLSelectElement>('leads-filter-scope');
+  const leadsFilterStatus = getEl<HTMLSelectElement>('leads-filter-status');
+  const leadsSortMode = getEl<HTMLSelectElement>('leads-sort-mode');
+  const leadsStatusCounts = getEl<HTMLSpanElement>('leads-status-counts');
   const leadsFilterNewOnly = getEl<HTMLInputElement>('leads-filter-new-only');
   const leadsFilterChainOnly = getEl<HTMLInputElement>('leads-filter-chain-only');
+  const leadsA11yStatus = getEl<HTMLSpanElement>('leads-a11y-status');
+  const noveltyCheckpointBtn = getEl<HTMLButtonElement>('leads-set-checkpoint');
+  const noveltyCheckpointStatus = getEl<HTMLSpanElement>('leads-checkpoint-status');
   const exportLeadsMdBtn = getEl<HTMLButtonElement>('export-leads-md-btn');
   const exportLeadsJsonBtn = getEl<HTMLButtonElement>('export-leads-json-btn');
   const exportLeadsSarifBtn = getEl<HTMLButtonElement>('export-leads-sarif-btn');
+  const exportLeadsCsvBtn = getEl<HTMLButtonElement>('export-leads-csv-btn');
+  const exportPostmanBtn = getEl<HTMLButtonElement>('export-postman-btn');
   const spLeadsEmpty = getEl<HTMLDivElement>('sp-leads-empty');
   const spLeadsList = getEl<HTMLDivElement>('sp-leads-list');
+  const reviewSummaryCounts = getEl<HTMLSpanElement>('review-summary-counts');
+  const reviewSummaryFamilies = getEl<HTMLSpanElement>('review-summary-families');
   const mediaSection = getEl<HTMLElement>('sp-media-section');
   const mediaCountBadge = getEl<HTMLSpanElement>('media-count-badge');
   const mediaFilterClass = getEl<HTMLSelectElement>('media-filter-class');
@@ -404,7 +451,8 @@ document.addEventListener('DOMContentLoaded', () => {
   const chainsListContainer = getEl<HTMLDivElement>('chains-list-container');
 
   // Recon elements
-  const downloadWordlistBtn = getEl<HTMLButtonElement>('download-wordlist-btn');
+  const downloadPathWordlistBtn = getEl<HTMLButtonElement>('download-path-wordlist-btn');
+  const downloadParamWordlistBtn = getEl<HTMLButtonElement>('download-param-wordlist-btn');
   const resetReconBtn = getEl<HTMLButtonElement>('reset-recon-btn');
   const reconHostsCount = getEl<HTMLSpanElement>('recon-hosts-count');
   const reconEndpointsCount = getEl<HTMLSpanElement>('recon-endpoints-count');
@@ -449,42 +497,8 @@ document.addEventListener('DOMContentLoaded', () => {
   const cmdPaletteInput = getEl<HTMLInputElement>('cmd-palette-input');
   const cmdPaletteResults = getEl<HTMLUListElement>('cmd-palette-results');
 
-  // In-Panel Settings elements
+  // In-Panel Full Settings overlay container & navigation memory
   const viewSettings = getEl<HTMLDivElement>('view-settings');
-  const settingsCloseBtn = getEl<HTMLButtonElement>('settings-close-btn');
-  const spSettingsSaveBtn = getEl<HTMLButtonElement>('sp-settings-save-btn');
-  const spSettingsDiscardBtn = getEl<HTMLButtonElement>('sp-settings-discard-btn');
-  const spSettingsStatus = getEl<HTMLSpanElement>('sp-settings-status');
-  const spOpenFullOptionsBtn = getEl<HTMLButtonElement>('sp-open-full-options-btn');
-  const spModePerSite = getEl<HTMLInputElement>('sp-mode-per-site');
-  const spModeAllSites = getEl<HTMLInputElement>('sp-mode-all-sites');
-  const spModeOff = getEl<HTMLInputElement>('sp-mode-off');
-  const spSettingLeads = getEl<HTMLInputElement>('sp-setting-leads');
-  const spSettingDeep = getEl<HTMLInputElement>('sp-setting-deep');
-  const spSettingCred = getEl<HTMLInputElement>('sp-setting-cred');
-  const spSettingHunter = getEl<HTMLInputElement>('sp-setting-hunter');
-  const spSettingTheme = getEl<HTMLSelectElement>('sp-setting-theme');
-  const spSettingDensity = getEl<HTMLSelectElement>('sp-setting-density');
-  const spSettingMotion = getEl<HTMLSelectElement>('sp-setting-motion');
-
-  // In-Panel Settings state
-  interface InPanelSettingsSnapshot {
-    monitoringMode: 'per-site' | 'all-sites' | 'off';
-    leadsEnabled: boolean;
-    deepMode: boolean;
-    credentialLivenessEnabled: boolean;
-    hunterEnabled: boolean;
-    theme: 'system' | 'dark' | 'light';
-    density: 'comfortable' | 'compact';
-    reducedMotion: 'system' | 'always' | 'never';
-  }
-
-  let inPanelSettingsSnapshot: InPanelSettingsSnapshot | null = null;
-  let initialAppearanceSnapshot = {
-    theme: 'system' as 'system' | 'dark' | 'light',
-    density: 'comfortable' as 'comfortable' | 'compact',
-    reducedMotion: 'system' as 'system' | 'always' | 'never',
-  };
   let lastActiveTabBeforeSettings: string = 'tab-overview';
   let lastFocusedElementBeforeSettings: HTMLElement | null = null;
 
@@ -497,13 +511,60 @@ document.addEventListener('DOMContentLoaded', () => {
   let currentTabState: TabState | null = null;
   let tabStateResolved = false;
   let captureControlsSeq = 0;
-  const grantedReloadOrigins = new Set<string>();
+  let access: DashboardAccess = 'checking';
+  let settingsReady = false;
+  let lastSuccess = 0;
+  let refreshIssue: RefreshIssue | null = null;
+  let accessIssue: RefreshIssue | null = null;
+  let sessionIssue: SessionIssue | null = null;
+  let listIssue: RefreshIssue | null = null;
+  const cleanupNote = getEl<HTMLElement>('private-cleanup-status');
+  let cleanupRevision = 0;
+  function showCleanupStatus(pending: boolean): void {
+    cleanupNote.hidden = !pending;
+    cleanupNote.textContent = pending
+      ? 'Private tab cleanup could not be confirmed. Temporary records may remain. Close private windows and check browser storage access. ACULYX retries on startup and during maintenance.'
+      : '';
+  }
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== 'session' || !('privateCleanupPending' in changes)) return;
+    cleanupRevision++;
+    showCleanupStatus(changes['privateCleanupPending']?.newValue === true);
+  });
+  void chrome.storage.session?.get('privateCleanupPending').then(result => {
+    if (cleanupRevision === 0) showCleanupStatus(result['privateCleanupPending'] === true);
+  }).catch(() => { if (cleanupRevision === 0) showCleanupStatus(true); });
+  const supportDetails = getEl<HTMLDetailsElement>('support-details');
+  const diagnosticPreview = getEl<HTMLElement>('local-diagnostics');
+  getEl('save-diagnostics').addEventListener('click', () => {
+    if (supportDetails.hidden || !supportDetails.open || !canExportPage()) return;
+    const json = supportPreview(access === 'error' ? accessIssue : refreshIssue ?? listIssue, sessionIssue);
+    if (json !== diagnosticPreview.textContent) return;
+    const url = URL.createObjectURL(new Blob([json], { type: 'application/json' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'aculyx-status.json';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+  let pageEpoch = 0;
+  let requestId = 0;
+  let leadRequest = 0;
+  let privateTab = false;
+
+  function canExportPage(): boolean {
+    return !privateTab && chrome.extension?.inIncognitoContext !== true && currentTabState?.isIncognito !== true;
+  }
+
+  function canExportItem(item: Lead | null): boolean {
+    return canExportPage() && item !== null && (currentLeads.includes(item) || currentMediaLeads.includes(item));
+  }
+  let waitingForLeads = true;
+  let retentionNote = '';
+
+  let radarLeads: Lead[] = [];
   const deniedCaptureOrigins = new Set<string>();
   const seenLeadCardIds = new Set<string>();
-  const seenHygieneKeys = new Set<string>();
-  const seenRecentKeys = new Set<string>();
-  let seenHygieneOrigin = '';
-  let seenRecentOrigin = '';
   let lastHygieneSig = '';
   let lastRecentSig = '';
   const INITIAL_FINDINGS_SMOKE_CAP = 5;
@@ -522,23 +583,75 @@ document.addEventListener('DOMContentLoaded', () => {
     lastRecentSig = '';
     lastLeadsSig = '';
     initialFindingsRevealDone = false;
-    seenHygieneKeys.clear();
-    seenRecentKeys.clear();
     seenLeadCardIds.clear();
     seenRadarLeadIds.clear();
     expandedEvidenceLeadIds.clear();
   }
 
   let currentLeads: Lead[] = [];
+  let noveltyCheckpointMap: Map<string, string> | null = null;
+  let noveltyCheckpointScope = '';
   let currentMediaLeads: Lead[] = [];
   let currentMediaCoverage: MediaCoverageSummary | null = null;
   let currentMediaDismissals: MediaDismissalRecord[] = [];
   let activeChains: Array<{ chain: ChainRule; matchedLeads: Lead[] }> = [];
   let currentRecon: ReconMemory = { hosts: [], params: [], endpoints: [], buckets: [] };
-  let selectedLeadIndex = -1;
+  let focusedLeadId: string | null = null;
+  let lastReturnFocusEl: HTMLElement | null = null;
   const expandedEvidenceLeadIds = new Set<string>();
+  const reviewAnnotationById = new Map<string, ResearcherReviewState>();
+  let reviewSummaryRequest = 0;
+
+  function currentNoveltyScope(): string {
+    return `${activeTabId ?? 'no-tab'}|${activeOrigin || 'no-origin'}`;
+  }
+
+  function loadNoveltyCheckpoint(): Map<string, string> | null {
+    const scope = currentNoveltyScope();
+    if (scope !== noveltyCheckpointScope) {
+      noveltyCheckpointScope = scope;
+      noveltyCheckpointMap = null;
+      try {
+        const raw = sessionStorage.getItem(`aculyx-novelty-checkpoint:${scope}`);
+        const parsed: unknown = raw === null ? null : JSON.parse(raw);
+        noveltyCheckpointMap = parseNoveltyCheckpointPayload(parsed);
+      } catch {
+        noveltyCheckpointMap = null;
+      }
+    }
+    return noveltyCheckpointMap;
+  }
+
+  function renderNoveltyCheckpointStatus(): void {
+    const checkpoint = loadNoveltyCheckpoint();
+    noveltyCheckpointStatus.textContent = checkpoint === null
+      ? 'No checkpoint set in this session.'
+      : `Checkpoint set (${checkpoint.size} findings); later IDs or material changes are highlighted.`;
+    noveltyCheckpointBtn.disabled = activeTabId === null || currentLeads.length === 0;
+  }
+
+  noveltyCheckpointBtn.addEventListener('click', () => {
+    const scope = currentNoveltyScope();
+    const { map, serialized } = buildNoveltyCheckpointPayload(currentLeads);
+    noveltyCheckpointScope = scope;
+    noveltyCheckpointMap = map;
+    try {
+      sessionStorage.setItem(`aculyx-novelty-checkpoint:${scope}`, JSON.stringify(serialized));
+    } catch {
+      // Keep the checkpoint in this sidepanel session if storage is unavailable.
+    }
+    renderNoveltyCheckpointStatus();
+    renderLeadsList();
+  });
 
   // ── Navigation Tab Switching ─────────────────────────────────
+  const primaryTabs = [
+    { id: 'tab-overview', btn: tabOverview, view: viewOverview, bodyClass: 'view-overview' },
+    { id: 'tab-findings', btn: tabFindings, view: viewFindings, bodyClass: 'view-findings' },
+    { id: 'tab-surface', btn: tabSurface, view: viewSurface, bodyClass: 'view-surface' },
+    { id: 'tab-activity', btn: tabActivity, view: viewActivity, bodyClass: 'view-activity' },
+  ];
+
   function switchTab(tabId: string): void {
     let resolvedId = tabId;
     if (tabId === 'tab-leads') resolvedId = 'tab-findings';
@@ -557,17 +670,11 @@ document.addEventListener('DOMContentLoaded', () => {
       switchActivitySubtab('activity-subtab-timeline');
     }
 
-    const primaryTabs = [
-      { id: 'tab-overview', btn: tabOverview, view: viewOverview, bodyClass: 'view-overview' },
-      { id: 'tab-findings', btn: tabFindings, view: viewFindings, bodyClass: 'view-findings' },
-      { id: 'tab-surface', btn: tabSurface, view: viewSurface, bodyClass: 'view-surface' },
-      { id: 'tab-activity', btn: tabActivity, view: viewActivity, bodyClass: 'view-activity' },
-    ];
-
     for (const t of primaryTabs) {
       const isSelected = t.id === resolvedId;
       t.btn.classList.toggle('active', isSelected);
       t.btn.setAttribute('aria-selected', isSelected ? 'true' : 'false');
+      t.btn.tabIndex = isSelected ? 0 : -1;
       t.view.hidden = !isSelected;
       t.view.classList.toggle('active', isSelected);
       document.body.classList.toggle(t.bodyClass, isSelected);
@@ -591,12 +698,64 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
-  tabOverview.addEventListener('click', () => switchTab('tab-overview'));
-  tabFindings.addEventListener('click', () => switchTab('tab-findings'));
-  tabSurface.addEventListener('click', () => switchTab('tab-surface'));
-  tabActivity.addEventListener('click', () => switchTab('tab-activity'));
+  let pendingTabFocus: number | undefined;
+  primaryTabs.forEach(({ btn, id }, index) => {
+    btn.tabIndex = btn.getAttribute('aria-selected') === 'true' ? 0 : -1;
+    btn.addEventListener('click', () => {
+      if (viewSettings.hidden) switchTab(id);
+      else void fullSettings.closeIfCleanOrPrompt().then(() => {
+        if (viewSettings.hidden) { switchTab(id); btn.focus(); }
+      });
+    });
+    btn.addEventListener('keydown', event => {
+      if (event.altKey || event.metaKey || event.ctrlKey) return;
+      const count = primaryTabs.length;
+      const selected = primaryTabs.findIndex(tab => tab.btn.getAttribute('aria-selected') === 'true');
+      const from = selected < 0 ? index : selected;
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? count - 1 :
+        event.key === 'ArrowRight' ? (from + 1) % count :
+        event.key === 'ArrowLeft' ? (from + count - 1) % count : -1;
+      const target = primaryTabs[next];
+      if (!target) return;
+      event.preventDefault();
+      if (!viewSettings.hidden) {
+        target.btn.click();
+        return;
+      }
+      switchTab(target.id);
+      // NVDA can announce the same tab twice when selection and focus change
+      // together. Coalesce rapid arrows and never pull focus back into the bar.
+      window.clearTimeout(pendingTabFocus);
+      pendingTabFocus = window.setTimeout(() => {
+        if (document.activeElement === btn && target.btn.getAttribute('aria-selected') === 'true') {
+          target.btn.focus({ preventScroll: true });
+        }
+      }, 50);
+    });
+  });
 
   // ── Surface Subtabs ──────────────────────────────────────────
+  function bindSubtabs(buttons: HTMLButtonElement[], select: (id: string) => void): void {
+    buttons.forEach((button, index) => {
+      button.tabIndex = button.getAttribute('aria-selected') === 'true' ? 0 : -1;
+      const target = button.dataset.target;
+      if (target !== undefined) button.setAttribute('aria-controls', target);
+      button.addEventListener('click', () => select(button.id));
+      button.addEventListener('keydown', event => {
+        if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+        const count = buttons.length;
+        const next = event.key === 'Home' ? 0 : event.key === 'End' ? count - 1 :
+          event.key === 'ArrowRight' ? (index + 1) % count :
+          event.key === 'ArrowLeft' ? (index + count - 1) % count : -1;
+        const destination = buttons[next];
+        if (!destination) return;
+        event.preventDefault();
+        select(destination.id);
+        destination.focus();
+      });
+    });
+  }
+
   function switchSurfaceSubtab(subtabId: string): void {
     const subtabs = [
       { id: 'surface-subtab-graph', btn: surfaceSubtabGraph, panel: viewGraph },
@@ -608,6 +767,7 @@ document.addEventListener('DOMContentLoaded', () => {
     for (const st of subtabs) {
       const isActive = st.id === subtabId;
       st.btn.classList.toggle('active', isActive);
+      st.btn.tabIndex = isActive ? 0 : -1;
       st.btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
       st.panel.hidden = !isActive;
       st.panel.classList.toggle('active', isActive);
@@ -626,14 +786,13 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
-  surfaceSubtabGraph.addEventListener('click', () => switchSurfaceSubtab('surface-subtab-graph'));
-  surfaceSubtabChains.addEventListener('click', () => switchSurfaceSubtab('surface-subtab-chains'));
-  surfaceSubtabRecon.addEventListener('click', () => switchSurfaceSubtab('surface-subtab-recon'));
-  surfaceSubtabSubdomains.addEventListener('click', () => switchSurfaceSubtab('surface-subtab-subdomains'));
+  bindSubtabs([surfaceSubtabGraph, surfaceSubtabChains, surfaceSubtabRecon, surfaceSubtabSubdomains], switchSurfaceSubtab);
 
   // ── Activity Subtabs ─────────────────────────────────────────
   function switchActivitySubtab(subtabId: string): void {
     const isTimeline = subtabId === 'activity-subtab-timeline';
+    activitySubtabTimeline.tabIndex = isTimeline ? 0 : -1;
+    activitySubtabLedger.tabIndex = isTimeline ? -1 : 0;
     activitySubtabTimeline.classList.toggle('active', isTimeline);
     activitySubtabTimeline.setAttribute('aria-selected', isTimeline ? 'true' : 'false');
     viewTimeline.hidden = !isTimeline;
@@ -651,8 +810,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
-  activitySubtabTimeline.addEventListener('click', () => switchActivitySubtab('activity-subtab-timeline'));
-  activitySubtabLedger.addEventListener('click', () => switchActivitySubtab('activity-subtab-ledger'));
+  bindSubtabs([activitySubtabTimeline, activitySubtabLedger], switchActivitySubtab);
 
   // ── View Toggle (Graph vs List for graph view) ───────────────
   toggleNodeTableBtn.addEventListener('click', () => {
@@ -663,206 +821,145 @@ document.addEventListener('DOMContentLoaded', () => {
     toggleNodeTableBtn.setAttribute('aria-pressed', isListView ? 'true' : 'false');
   });
 
-  function getInPanelFormState(): InPanelSettingsSnapshot {
-    let mode: 'per-site' | 'all-sites' | 'off' = 'per-site';
-    if (spModeAllSites.checked) mode = 'all-sites';
-    else if (spModeOff.checked) mode = 'off';
+  const fullSettings: FullSettingsController = initFullSidepanelSettings({
+    getCurrentSettings: () => currentSettings,
+    setCurrentSettings: (s) => {
+      const prevReduced = currentSettings.reducedMotion;
+      currentSettings = s;
+      if (s.reducedMotion !== 'always' && prevReduced !== s.reducedMotion) {
+        resetOneShotMotionReplay();
+      }
+    },
+    getActiveTabOrigin: () => (activeOrigin.length > 0 ? activeOrigin : null),
+    onSettingsSaved: (s) => {
+      currentSettings = s;
+      updateRadarSweepState();
+      renderOverviewView();
+      renderLeadsList();
+      void updateSidepanelCaptureControls();
+    },
+    onCaptureControlsRefresh: () => {
+      void updateSidepanelCaptureControls();
+    },
+    onClosed: () => {
+      resetHistoryView();
+      optionsLink.classList.remove('active');
+      switchTab(lastActiveTabBeforeSettings);
+      updateRadarSweepState();
+      if (lastFocusedElementBeforeSettings && typeof lastFocusedElementBeforeSettings.focus === 'function') {
+        lastFocusedElementBeforeSettings.focus();
+      }
+    },
+    promptUnsaved: () => promptUnsavedSettings(),
+    promptConfirm: (title, msg) => promptGeneralConfirm(title, msg),
+  });
 
-    return {
-      monitoringMode: mode,
-      leadsEnabled: spSettingLeads.checked,
-      deepMode: spSettingDeep.checked,
-      credentialLivenessEnabled: spSettingCred.checked,
-      hunterEnabled: spSettingHunter.checked,
-      theme: (spSettingTheme.value as 'system' | 'dark' | 'light') || 'system',
-      density: (spSettingDensity.value as 'comfortable' | 'compact') || 'comfortable',
-      reducedMotion: (spSettingMotion.value as 'system' | 'always' | 'never') || 'system',
+  const historyStatus = getEl('session-history-status');
+  const historySite = getEl('session-history-site');
+  const historyMetrics = getEl('session-history-metrics');
+  const historyLoad = getEl<HTMLButtonElement>('session-history-load');
+  const historyClear = getEl<HTMLButtonElement>('session-history-clear');
+  let historyRequest = 0;
+  let historyConfirmation: AbortController | undefined;
+
+  function resetHistoryView(): void {
+    historyRequest++;
+    historyConfirmation?.abort();
+    historyConfirmation = undefined;
+    historyStatus.textContent = historySite.textContent = '';
+    historyMetrics.replaceChildren();
+    historyClear.hidden = true;
+    historyClear.onclick = null;
+    historyLoad.disabled = false;
+    historyLoad.textContent = 'Show site history';
+  }
+
+  async function loadSessionHistory(revision?: string): Promise<void> {
+    resetHistoryView();
+    const request = historyRequest;
+    const tabId = activeTabId;
+    const origin = activeOrigin;
+    if (tabId === null || privateTab || !/^https?:\/\//i.test(origin) || isRestrictedUrl(activeTabUrl)) {
+      historyStatus.textContent = 'Open a regular website to view its session history.';
+      return;
+    }
+    const current = () => request === historyRequest && !viewSettings.hidden &&
+      activeTabId === tabId && activeOrigin === origin && !privateTab;
+    historySite.textContent = origin;
+    historyStatus.textContent = revision === undefined ? 'Reading local records…' : 'Clearing earlier records…';
+    historyLoad.disabled = true;
+    const reply = await sendToBackground(revision === undefined ?
+      { type: 'SESSION_HISTORY', action: 'summary', tabId, origin } :
+      { type: 'SESSION_HISTORY', action: 'clear', tabId, origin, revision }).catch(() => undefined);
+    if (!current()) return;
+    historyLoad.disabled = false;
+    historyLoad.textContent = 'Refresh history';
+    if (reply?.type !== 'SESSION_HISTORY_RESULT' || !reply.ok) {
+      historyStatus.textContent = 'Could not confirm the current history. Refresh to check the records again.';
+      return;
+    }
+    const summary = reply.summary;
+    const count = summary.count;
+    const label = count === 1 ? '1 record' : count + ' records';
+    historyStatus.textContent = [revision === undefined ? '' : 'Earlier records cleared.',
+      count ? label + ' from earlier pages.' : 'No earlier page records for this site.',
+      summary.notice].filter(Boolean).join(' ');
+    const metric = (name: string, value: string) => {
+      const row = document.createElement('div');
+      const term = document.createElement('dt');
+      const description = document.createElement('dd');
+      term.textContent = name;
+      description.textContent = value;
+      row.append(term, description);
+      historyMetrics.append(row);
+    };
+    if (summary.evicted) metric('Removed at site limit', summary.evicted + ' (' + summary.evictedPinned + ' pinned)');
+    if (!count) return;
+    if (summary.firstSeen !== null) metric('First seen', new Date(summary.firstSeen).toLocaleString());
+    if (summary.lastSeen !== null) metric('Last seen', new Date(summary.lastSeen).toLocaleString());
+    metric('Pinned records', String(summary.pinned));
+    const sources = { S1: 'Browser requests', S2: 'Page content', S3: 'Page events', S4: 'Developer tools', S5: 'Worker and cache' };
+    for (const sensor of Object.keys(sources) as Array<keyof typeof sources>) {
+      const total = summary.observations[sensor];
+      if (total !== undefined) metric(sources[sensor] + ' observations', String(total));
+    }
+    if (summary.capped) historyStatus.textContent += ' Counts have reached the recording limit.';
+    historyClear.hidden = false;
+    historyClear.onclick = () => {
+      if (!current() || historyConfirmation) return;
+      const controller = new AbortController();
+      historyConfirmation = controller;
+      void promptGeneralConfirm('Clear earlier records?', 'Remove ' + label + ' for ' + origin +
+        ', including ' + summary.pinned + ' pinned. This cannot be undone. Open pages, saved audits and separate review data stay unchanged.',
+      'Clear earlier records', controller.signal).then(confirmed => {
+        if (historyConfirmation === controller) historyConfirmation = undefined;
+        if (confirmed && current()) void loadSessionHistory(summary.revision);
+      });
     };
   }
 
-  function setInPanelFormState(state: InPanelSettingsSnapshot): void {
-    if (state.monitoringMode === 'all-sites') spModeAllSites.checked = true;
-    else if (state.monitoringMode === 'off') spModeOff.checked = true;
-    else spModePerSite.checked = true;
+  historyLoad.addEventListener('click', () => void loadSessionHistory());
 
-    spSettingLeads.checked = state.leadsEnabled;
-    spSettingDeep.checked = state.deepMode;
-    spSettingCred.checked = state.credentialLivenessEnabled;
-    spSettingHunter.checked = state.hunterEnabled;
-    spSettingTheme.value = state.theme;
-    spSettingDensity.value = state.density;
-    spSettingMotion.value = state.reducedMotion;
-  }
-
-  function isInPanelSettingsDirty(): boolean {
-    if (!inPanelSettingsSnapshot) return false;
-    const current = getInPanelFormState();
-    return JSON.stringify(current) !== JSON.stringify(inPanelSettingsSnapshot);
-  }
-
-  async function openInPanelSettings(): Promise<void> {
+  async function openFullSettings(targetSection?: string): Promise<void> {
     lastFocusedElementBeforeSettings = document.activeElement as HTMLElement | null;
     const currentActiveTabEl = document.querySelector('.nav-tab.active');
     lastActiveTabBeforeSettings = currentActiveTabEl?.id ?? 'tab-overview';
-
-    try {
-      currentSettings = await SettingsService.getSettings();
-    } catch {
-      // fallback to in-memory currentSettings
-    }
-
-    const snapshot: InPanelSettingsSnapshot = {
-      monitoringMode: currentSettings.monitoringMode ?? 'per-site',
-      leadsEnabled: currentSettings.leadsEnabled ?? true,
-      deepMode: currentSettings.deepModeEnabled ?? false,
-      credentialLivenessEnabled: currentSettings.credentialLivenessEnabled ?? false,
-      hunterEnabled: currentSettings.hunterConfig?.enabled ?? false,
-      theme: currentSettings.theme ?? 'system',
-      density: currentSettings.density ?? 'comfortable',
-      reducedMotion: currentSettings.reducedMotion ?? 'system',
-    };
-
-    inPanelSettingsSnapshot = snapshot;
-    initialAppearanceSnapshot = {
-      theme: snapshot.theme,
-      density: snapshot.density,
-      reducedMotion: snapshot.reducedMotion,
-    };
-
-    setInPanelFormState(snapshot);
-    spSettingsStatus.hidden = true;
 
     viewOverview.hidden = true;
     viewFindings.hidden = true;
     viewSurface.hidden = true;
     viewActivity.hidden = true;
-    viewSettings.hidden = false;
     optionsLink.classList.add('active');
-    settingsCloseBtn.focus();
+    await fullSettings.open(targetSection);
+    document.getElementById('settings-close-btn')?.focus();
   }
-
-  function closeInPanelSettingsView(): void {
-    viewSettings.hidden = true;
-    optionsLink.classList.remove('active');
-    switchTab(lastActiveTabBeforeSettings);
-    updateRadarSweepState();
-    if (lastFocusedElementBeforeSettings && typeof lastFocusedElementBeforeSettings.focus === 'function') {
-      lastFocusedElementBeforeSettings.focus();
-    }
-  }
-
-  function discardInPanelSettings(): void {
-    if (inPanelSettingsSnapshot) {
-      setInPanelFormState(inPanelSettingsSnapshot);
-    }
-    applyAppearance(
-      initialAppearanceSnapshot.theme,
-      initialAppearanceSnapshot.density,
-      initialAppearanceSnapshot.reducedMotion,
-    );
-    closeInPanelSettingsView();
-  }
-
-  async function saveInPanelSettings(): Promise<void> {
-    const form = getInPanelFormState();
-    const prevReduced = inPanelSettingsSnapshot?.reducedMotion ?? 'system';
-    const updated: SettingsV2 = {
-      ...currentSettings,
-      monitoringMode: form.monitoringMode,
-      leadsEnabled: form.leadsEnabled,
-      deepModeEnabled: form.deepMode,
-      credentialLivenessEnabled: form.credentialLivenessEnabled,
-      hunterConfig: {
-        ...(currentSettings.hunterConfig ?? { maxRequestsPerSecond: 1 }),
-        enabled: form.hunterEnabled,
-      },
-      theme: form.theme,
-      density: form.density,
-      reducedMotion: form.reducedMotion,
-    };
-
-    try {
-      await SettingsService.updateSettings(updated);
-      await sendToBackground({ type: 'SETTINGS_CHANGED', settings: updated });
-      currentSettings = { ...currentSettings, ...updated };
-      applyAppearance(form.theme, form.density, form.reducedMotion);
-      if (form.reducedMotion !== 'always' && prevReduced !== form.reducedMotion) {
-        resetOneShotMotionReplay();
-      }
-      inPanelSettingsSnapshot = form;
-      initialAppearanceSnapshot = {
-        theme: form.theme,
-        density: form.density,
-        reducedMotion: form.reducedMotion,
-      };
-      updateRadarSweepState();
-      void updateSidepanelCaptureControls();
-
-      spSettingsStatus.textContent = 'Saved';
-      spSettingsStatus.hidden = false;
-      setTimeout(() => {
-        spSettingsStatus.hidden = true;
-        closeInPanelSettingsView();
-      }, 350);
-    } catch {
-      spSettingsStatus.textContent = 'Save failed';
-      spSettingsStatus.hidden = false;
-    }
-  }
-
-  async function handleCloseSettings(): Promise<void> {
-    if (isInPanelSettingsDirty()) {
-      const confirmDiscard = await promptGeneralConfirm(
-        'Discard Unsaved Settings?',
-        'You have unsaved changes in Settings. Do you want to discard them?'
-      );
-      if (confirmDiscard) {
-        discardInPanelSettings();
-      }
-    } else {
-      closeInPanelSettingsView();
-    }
-  }
-
-  // Appearance live preview on change
-  const previewAppearance = () => {
-    const themeVal =
-      spSettingTheme.value === 'dark' || spSettingTheme.value === 'light'
-        ? spSettingTheme.value
-        : 'system';
-    const densityVal =
-      spSettingDensity.value === 'compact' ? 'compact' : 'comfortable';
-    const motionVal =
-      spSettingMotion.value === 'always' || spSettingMotion.value === 'never'
-        ? spSettingMotion.value
-        : 'system';
-    applyAppearance(themeVal, densityVal, motionVal);
-  };
-  spSettingTheme.addEventListener('change', previewAppearance);
-  spSettingDensity.addEventListener('change', previewAppearance);
-  spSettingMotion.addEventListener('change', previewAppearance);
-
-  settingsCloseBtn.addEventListener('click', () => {
-    void handleCloseSettings();
-  });
-  spSettingsDiscardBtn.addEventListener('click', () => {
-    discardInPanelSettings();
-  });
-  spSettingsSaveBtn.addEventListener('click', () => {
-    void saveInPanelSettings();
-  });
-  spOpenFullOptionsBtn.addEventListener('click', () => {
-    if (chrome.runtime.openOptionsPage !== undefined) {
-      void chrome.runtime.openOptionsPage();
-    }
-  });
 
   optionsLink.addEventListener('click', (e) => {
     e.preventDefault();
     if (viewSettings.hidden) {
-      void openInPanelSettings();
+      void openFullSettings();
     } else {
-      void handleCloseSettings();
+      void fullSettings.closeIfCleanOrPrompt();
     }
   });
 
@@ -872,22 +969,17 @@ document.addEventListener('DOMContentLoaded', () => {
     if (refreshSpinTimer !== null) clearTimeout(refreshSpinTimer);
     refreshSpinTimer = setTimeout(() => {
       refreshSpinTimer = null;
-      void updateSidepanelCaptureControls();
+      renderOverviewView();
     }, 1120);
+    if (activeTabId === null || !settingsReady) {
+      void initialiseDashboard();
+      return;
+    }
+    if (privateTab) return;
+    void requestSnapshot(true);
     void updateSidepanelCaptureControls();
-    if (activeApexDomain.length > 0) {
-      void fetchAndRenderGraph(activeApexDomain, activeTabId);
-    }
-    void fetchLeads();
+    if (activeApexDomain.length > 0) void fetchAndRenderGraph(activeApexDomain, activeTabId);
     void fetchAndRenderRecon();
-    if (activeTabId !== null) {
-      port.postMessage({ type: 'REQUEST_STATE', tabId: activeTabId });
-    }
-    renderOverviewView();
-    const activeTabEl = document.querySelector('.nav-tab.active');
-    if (activeTabEl?.id === 'tab-findings') {
-      renderLeadsList();
-    }
   });
 
   closeDetailsBtn.addEventListener('click', () => {
@@ -896,13 +988,28 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // ── Port Connection for Live Updates ────────────────────────
   const port = chrome.runtime.connect({ name: SIDEPANEL_PORT_NAME });
+  const subscribedTabs = new Set<number>();
+  port.onDisconnect?.addListener(() => {
+    void chrome.runtime.lastError;
+    subscribedTabs.clear();
+    if (privateTab || !activeOrigin) return;
+    ++requestId;
+    ++leadRequest;
+    refreshIssue = 'background_unavailable';
+    renderOverviewView();
+  });
   port.onMessage.addListener((msg: unknown) => {
     if (typeof msg === 'object' && msg !== null && (msg as { type?: string }).type === 'SETTINGS_CHANGED') {
       const newSettings = (msg as { settings?: SettingsV2 }).settings;
       if (newSettings !== undefined) {
+        settingsReady = true;
+        access = 'checking';
         const prevReduced = currentSettings.reducedMotion;
         currentSettings = newSettings;
-        applyAppearance(newSettings.theme, newSettings.density, newSettings.reducedMotion);
+        if (viewSettings.hidden || !fullSettings.isDirty()) {
+          applyAppearance(newSettings.theme, newSettings.density, newSettings.reducedMotion);
+        }
+        fullSettings.syncModeVisuals(newSettings);
         if (newSettings.reducedMotion !== 'always' && prevReduced !== newSettings.reducedMotion) {
           resetOneShotMotionReplay();
         }
@@ -933,198 +1040,442 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
-  void SettingsService.getSettings()
-    .then((s) => {
+  async function initialiseDashboard(): Promise<void> {
+    refreshIssue = null;
+    access = 'checking';
+    renderOverviewView();
+    accessIssue = 'settings_read';
+    try {
+      const s = await SettingsService.getSettings();
+      accessIssue = 'tab_unavailable';
       currentSettings = s;
+      settingsReady = true;
       applyAppearance(s.theme, s.density, s.reducedMotion);
-      renderOverviewView();
-      renderLeadsList();
+      fullSettings.syncModeVisuals(s);
       updateRadarSweepState();
-      void updateSidepanelCaptureControls();
-    })
-    .catch(() => {
-      // fallback to DEFAULT_SETTINGS
+      await resolveInitialTab();
+    } catch {
+      settingsReady = false;
+      access = 'error';
+      renderOverviewView();
+    }
+  }
+
+  function shortcutFailure(): void {
+    const notice = getEl<HTMLElement>('settings-shortcut-notice');
+    notice.textContent = 'The settings shortcut could not finish. Use the Settings button in this panel.';
+    notice.hidden = false;
+  }
+
+  async function listenForSettings(): Promise<void> {
+    if (new URLSearchParams(location.search).get('settings') === '1') {
+      document.body.classList.add('popup-settings');
+      await openFullSettings();
+      return;
+    }
+    if (chrome.storage.session === undefined || typeof chrome.windows?.getCurrent !== 'function') return;
+    const win = await chrome.windows.getCurrent();
+    const key = 'aculyx.openSettings.' + win.id;
+    let consumed = 0;
+    const consume = (stamp: unknown) => {
+      if (typeof stamp !== 'number' || stamp <= consumed) return;
+      consumed = stamp;
+      void chrome.storage.session.remove(key).catch(shortcutFailure);
+      if (Date.now() - stamp < 10000 && viewSettings.hidden) void openFullSettings().catch(shortcutFailure);
+    };
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area === 'session') consume(changes[key]?.newValue);
     });
+    consume((await chrome.storage.session.get(key))[key]);
+  }
 
   void bootstrapAppearance();
 
   async function updateSidepanelCaptureControls(): Promise<void> {
     const seq = ++captureControlsSeq;
-    const setShuriken = (scanning: boolean): void => {
-      spScanShuriken.toggleAttribute('hidden', !scanning);
-      spScanShuriken.setAttribute('data-scanning', scanning ? 'true' : 'false');
-    };
-
-    const targetUrl = activeTabUrl.length > 0 ? activeTabUrl : (currentTabState?.url ?? '');
-    const targetOrigin = activeOrigin;
-
-    if (targetUrl.length === 0 || isRestrictedUrl(targetUrl) || targetOrigin.length === 0) {
-      spCaptureBar.dataset['captureState'] = 'restricted';
-      setShuriken(false);
-      spCaptureStatus.textContent = 'This page cannot be inspected. Navigate to an HTTP/HTTPS website to capture headers.';
-      spCaptureBtn.hidden = true;
-      spCaptureBtn.disabled = true;
-      spReloadCaptureBtn.hidden = true;
-      return;
-    }
-
-    if (currentSettings.monitoringMode === 'off') {
-      spCaptureBar.dataset['captureState'] = 'warning';
-      setShuriken(false);
-      spCaptureStatus.textContent = 'Monitoring is Off — enable Per-site or All-sites in Settings to capture.';
-      spCaptureBtn.hidden = true;
-      spReloadCaptureBtn.hidden = true;
-      return;
-    }
-
-    let broadActive = false;
-    let completeBroad = false;
-    let exactOriginPermitted = false;
-    try {
-      broadActive = await PermissionsService.isBroadGrantPresent();
-      completeBroad = await PermissionsService.hasCompleteBroadGrant();
-      exactOriginPermitted = await PermissionsService.hasPermissionForOrigin(targetOrigin);
-    } catch {
-      // Fallback safely when permissions API unavailable
-    }
-
-    if (seq !== captureControlsSeq) return;
-
-    const gate = isModeCaptureAllowed(targetUrl, currentSettings, broadActive, undefined, completeBroad);
-    if (!gate.allowed) {
-      if (gate.reason === 'broad-access-conflict') {
-        spCaptureBar.dataset['captureState'] = 'warning';
-        setShuriken(false);
-        spCaptureStatus.textContent = 'Capture paused — broad and per-site permissions conflict.';
-        spCaptureBtn.hidden = true;
-        spReloadCaptureBtn.hidden = true;
-        return;
-      }
-      if (gate.reason === 'all-sites-missing-grant') {
-        spCaptureBar.dataset['captureState'] = 'warning';
-        setShuriken(false);
-        spCaptureStatus.textContent = 'All-sites permission missing — grant host access in Settings.';
-        spCaptureBtn.hidden = true;
-        spReloadCaptureBtn.hidden = true;
-        return;
-      }
-      if (gate.reason === 'restricted-url') {
-        spCaptureBar.dataset['captureState'] = 'restricted';
-        setShuriken(false);
-        spCaptureStatus.textContent = 'This URL cannot be inspected by browser extensions.';
-        spCaptureBtn.hidden = true;
-        spReloadCaptureBtn.hidden = true;
-        return;
+    if (!settingsReady) return;
+    const url = activeTabUrl;
+    const origin = activeOrigin;
+    const settings = currentSettings;
+    if (!origin || privateTab || isRestrictedUrl(url) || !/^https?:\/\//i.test(url)) {
+      access = 'unsupported';
+    } else if (settings.monitoringMode === 'off') {
+      access = 'off';
+    } else {
+      try {
+        const [broad, complete, permitted] = await Promise.all([
+          PermissionsService.isBroadGrantPresent(), PermissionsService.hasCompleteBroadGrant(),
+          PermissionsService.hasPermissionForOrigin(origin, true),
+        ]);
+        if (seq !== captureControlsSeq || origin !== activeOrigin || settings !== currentSettings) return;
+        const gate = isModeCaptureAllowed(url, settings, broad, undefined, complete);
+        if (!gate.allowed) access = gate.reason === 'broad-access-conflict' ? 'conflict'
+          : gate.reason === 'all-sites-missing-grant' ? 'broad-missing' : 'unsupported';
+        else if (settings.monitoringMode === 'per-site' && !permitted) {
+          access = deniedCaptureOrigins.has(origin) ? 'denied' : 'permission';
+        } else {
+          access = 'allowed';
+          deniedCaptureOrigins.delete(origin);
+        }
+      } catch {
+        if (seq !== captureControlsSeq) return;
+        accessIssue = 'permission_error';
+        access = 'error';
       }
     }
-
-    if (currentSettings.monitoringMode === 'per-site' && !exactOriginPermitted) {
-      spCaptureBar.dataset['captureState'] = deniedCaptureOrigins.has(targetOrigin) ? 'denied' : 'permission-needed';
-      setShuriken(false);
-      spCaptureStatus.textContent = deniedCaptureOrigins.has(targetOrigin)
-        ? 'Permission was denied — click "Capture this site" to grant access for this scheme and host (all ports).'
-        : 'Read response headers and cookie metadata for this scheme and host (all ports).';
-      spCaptureBtn.disabled = false;
-      spCaptureBtn.hidden = false;
-      spReloadCaptureBtn.hidden = true;
-      return;
-    }
-
-    const hopsCaptured = currentTabState?.coverage?.hopsCaptured ?? 0;
-    if (Date.now() < refreshSpinUntil) {
-      spCaptureBar.dataset['captureState'] = 'scanning';
-      setShuriken(true);
-      spCaptureStatus.textContent = 'Refreshing telemetry…';
-      spCaptureBtn.hidden = true;
-      spReloadCaptureBtn.hidden = true;
-      return;
-    }
-
-    if (hopsCaptured > 0) {
-      grantedReloadOrigins.delete(targetOrigin);
-      deniedCaptureOrigins.delete(targetOrigin);
-      spCaptureBar.dataset['captureState'] = 'capturing';
-      setShuriken(false);
-      spCaptureStatus.textContent = 'Capturing';
-      spCaptureBtn.hidden = true;
-      spReloadCaptureBtn.hidden = true;
-      return;
-    }
-
-    if (grantedReloadOrigins.has(targetOrigin) || (tabStateResolved && hopsCaptured === 0)) {
-      spCaptureBar.dataset['captureState'] = 'access-granted-reload';
-      setShuriken(false);
-      spCaptureStatus.textContent = 'Access granted — reload to capture initial response headers.';
-      spCaptureBtn.hidden = true;
-      spReloadCaptureBtn.hidden = activeTabId === null;
-      return;
-    }
-
-    spCaptureBar.dataset['captureState'] = 'scanning';
-    setShuriken(true);
-    spCaptureStatus.textContent = 'Capturing response headers & telemetry…';
-    spCaptureBtn.hidden = true;
-    spReloadCaptureBtn.hidden = true;
+    renderOverviewView();
   }
 
+  function recheckPermissions(): void {
+    access = 'checking';
+    renderOverviewView();
+    void updateSidepanelCaptureControls();
+  }
+  chrome.permissions.onAdded.addListener(recheckPermissions);
+  chrome.permissions.onRemoved.addListener(recheckPermissions);
+
   spCaptureBtn.addEventListener('click', () => {
-    const reqTabId = activeTabId;
-    const reqOrigin = activeOrigin;
-    const reqUrl = activeTabUrl;
-    if (reqOrigin.length === 0 || isRestrictedUrl(reqUrl)) return;
-
-    const pattern = patternFromOrigin(reqOrigin);
-    if (pattern.length === 0) return;
-
-    spCaptureBtn.disabled = true;
-    chrome.permissions.request({ origins: [pattern] }, (granted) => {
-      const apiError = chrome.runtime.lastError;
-      if (activeTabId !== reqTabId || activeOrigin !== reqOrigin) {
-        // Stale tab/navigation race guard: do not mutate new tab's UI
-        void updateSidepanelCaptureControls();
-        return;
-      }
-      if (apiError != null || granted !== true) {
-        deniedCaptureOrigins.add(reqOrigin);
-        grantedReloadOrigins.delete(reqOrigin);
+    const origin = activeOrigin;
+    const pattern = patternFromOrigin(origin);
+    const epoch = pageEpoch;
+    if (!pattern || (access !== 'permission' && access !== 'denied')) return;
+    void promptGeneralConfirm('Grant access to this site?',
+      'Allow ACULYX to read response headers and cookie details for ' + pattern +
+      ' across all ports. This does not change mode. Your browser may ask you to approve access.').then(ok => {
+      if (!ok || epoch !== pageEpoch || origin !== activeOrigin || currentSettings.monitoringMode !== 'per-site' ||
+          (access !== 'permission' && access !== 'denied')) return;
+      spCaptureBtn.disabled = true;
+      chrome.permissions.request({ origins: [pattern] }, (granted) => {
+        const error = chrome.runtime.lastError;
         spCaptureBtn.disabled = false;
+        if (epoch !== pageEpoch || activeOrigin !== origin) return;
+        if (error != null || !granted) deniedCaptureOrigins.add(origin);
+        else {
+          deniedCaptureOrigins.delete(origin);
+          void sendToBackground({ type: 'PERMISSIONS_CHANGED', granted: true, origins: [pattern] }).catch(() => undefined);
+          void requestSnapshot(false);
+        }
         void updateSidepanelCaptureControls();
-        return;
-      }
-
-      deniedCaptureOrigins.delete(reqOrigin);
-      grantedReloadOrigins.add(reqOrigin);
-      void sendToBackground({
-        type: 'PERMISSIONS_CHANGED',
-        granted: true,
-        origins: [pattern],
-      }).catch(() => undefined);
-      if (reqTabId !== null) {
-        port.postMessage({ type: 'REQUEST_STATE', tabId: reqTabId });
-      }
-      void updateSidepanelCaptureControls();
-    });
+      });
+    }).catch(() => { spCaptureBtn.disabled = false; accessIssue = 'permission_error'; access = 'error'; renderOverviewView(); });
   });
 
   spReloadCaptureBtn.addEventListener('click', () => {
-    if (activeTabId === null) return;
-    const targetOrigin = activeOrigin;
+    if (activeTabId === null || access !== 'allowed') return;
+    const epoch = pageEpoch;
     chrome.tabs.reload(activeTabId, {}, () => {
-      if (chrome.runtime.lastError == null) {
-        grantedReloadOrigins.delete(targetOrigin);
+      if (chrome.runtime.lastError != null && epoch === pageEpoch) {
+        refreshIssue = 'reload_failed';
+        renderOverviewView();
       }
-      void updateSidepanelCaptureControls();
     });
   });
 
-  function syncActiveBrowserTab(tab: chrome.tabs.Tab | undefined): void {
-    const targetId = tab?.id ?? null;
-    if (targetId !== activeTabId) {
-      currentTabState = null;
-    }
-    tabStateResolved = false;
+  const findingDialog = getEl<HTMLDialogElement>('finding-preview');
+  const findingText = getEl<HTMLElement>('finding-preview-text');
+  const findingPreviewMode = getEl<HTMLSelectElement>('finding-preview-mode');
+  const copyStatus = getEl<HTMLElement>('finding-copy-status');
+  const splitChainLeadIds = new Set<string>();
+  let previewedLead: Lead | null = null;
 
-    if (tab !== undefined && tab.id !== undefined && tab.url !== undefined && tab.url.length > 0 &&
+  function renderPreviewContent(): void {
+    if (!previewedLead) return;
+    const mode = findingPreviewMode.value;
+    copyStatus.textContent = '';
+    getEl('finding-save').textContent = mode === 'envelope-json' ? 'Save JSON' : 'Save Markdown';
+    getEl('finding-privacy').textContent = mode === 'detailed-md'
+      ? 'Contains site and evidence data. Check names, locations, excerpts and dates before sharing.'
+      : 'Minimized cases can still identify people and services. Check every field before sharing.';
+    if (mode === 'envelope-json') {
+      findingText.textContent = formatSanitizedCaseJson(previewedLead);
+    } else if (mode === 'envelope-md') {
+      findingText.textContent = formatSanitizedCaseMarkdown(previewedLead);
+    } else {
+      findingText.textContent = formatLeadsReportMarkdown([previewedLead], previewedLead.mediaObservation ? currentMediaCoverage : null);
+    }
+    findingText.scrollTop = 0;
+  }
+
+  findingPreviewMode.addEventListener('change', () => {
+    renderPreviewContent();
+  });
+
+  function closeFindingReport(): void {
+    if (findingDialog.open) findingDialog.close();
+    previewedLead = null;
+    findingText.textContent = '';
+    copyStatus.textContent = '';
+    const restore = lastReturnFocusEl;
+    lastReturnFocusEl = null;
+    if (restore && restore.isConnected) {
+      restore.focus();
+    } else if (focusedLeadId !== null && focusedLeadId.length > 0) {
+      document.getElementById(`sp-lead-card-${focusedLeadId}`)?.focus();
+    }
+  }
+
+  function openFindingReportPreview(lead: Lead, returnFocusTo: HTMLElement | null = null): void {
+    if (!canExportItem(lead)) return;
+    lastReturnFocusEl = returnFocusTo;
+    previewedLead = lead;
+    findingPreviewMode.value = 'envelope-md';
+    copyStatus.textContent = '';
+    renderPreviewContent();
+    findingDialog.showModal();
+  }
+
+  findingDialog.addEventListener('close', () => {
+    if (!findingDialog.open) closeFindingReport();
+  });
+  getEl<HTMLButtonElement>('finding-copy').addEventListener('click', () => {
+    const text = findingText.textContent;
+    if (!findingDialog.open || !text || !canExportItem(previewedLead)) return;
+    void navigator.clipboard.writeText(text).then(() => {
+      if (findingText.textContent === text) copyStatus.textContent = 'Previewed report copied.';
+    }).catch(() => {
+      if (findingText.textContent === text) copyStatus.textContent = 'Clipboard unavailable. Select the report text to copy it.';
+    });
+  });
+  getEl<HTMLButtonElement>('finding-save').addEventListener('click', () => {
+    if (!findingDialog.open || !findingText.textContent || !canExportItem(previewedLead)) return;
+    const isJson = findingPreviewMode.value === 'envelope-json';
+    savePreviewedFile(
+      findingText.textContent,
+      isJson ? 'aculyx-finding.json' : 'aculyx-finding.md',
+      isJson ? 'application/json' : 'text/markdown',
+    );
+    closeFindingReport();
+  });
+
+  function datasetReviewSelect(lead: Lead): HTMLElement {
+    const container = document.createElement('div');
+    container.className = 'lead-dataset-review';
+    container.dataset.leadId = lead.id;
+
+    const row = document.createElement('div');
+    row.className = 'lead-dataset-row';
+
+    const adjudicate = document.createElement('select');
+    adjudicate.className = 'lead-btn';
+    adjudicate.setAttribute('aria-label', 'Record a review for the optional local dataset');
+    const promptOption = new Option('Record dataset review…', '');
+    adjudicate.add(promptOption);
+    for (const [code, label] of Object.entries(dispositionReasons)) adjudicate.add(new Option(label, code));
+    adjudicate.add(new Option('Delete saved review', 'remove'));
+
+    const saveBtn = document.createElement('button');
+    saveBtn.type = 'button';
+    saveBtn.className = 'lead-btn lead-save-review-btn';
+    saveBtn.textContent = 'Save review';
+
+    row.append(adjudicate, saveBtn);
+
+    const fieldset = document.createElement('fieldset');
+    fieldset.className = 'lead-usefulness-group';
+    fieldset.setAttribute('role', 'radiogroup');
+    const legend = document.createElement('legend');
+    legend.textContent = 'Did this explanation help you complete the task?';
+    fieldset.appendChild(legend);
+
+    const radioName = `usefulness-${lead.id}-${Math.random().toString(36).slice(2, 8)}`;
+    const ratings: ReadonlyArray<readonly [ReviewUsefulnessRating, string]> = [
+      ['useful', 'Useful'],
+      ['not-useful', 'Not useful'],
+      ['unrated', 'Not rated'],
+    ];
+
+    let selectedRating: ReviewUsefulnessRating = 'unrated';
+    let ratingDirty = false;
+    let priorSaved = false;
+    let saving = false;
+    const radioInputs: HTMLInputElement[] = [];
+
+    for (const [val, labelText] of ratings) {
+      const optLabel = document.createElement('label');
+      optLabel.className = 'lead-usefulness-option';
+      const radio = document.createElement('input');
+      radio.type = 'radio';
+      radio.name = radioName;
+      radio.value = val;
+      radio.checked = val === 'unrated';
+      radio.addEventListener('change', () => {
+        if (radio.checked) {
+          selectedRating = val;
+          ratingDirty = true;
+        }
+      });
+      const textSpan = document.createElement('span');
+      textSpan.textContent = labelText;
+      optLabel.append(radio, textSpan);
+      fieldset.appendChild(optLabel);
+      radioInputs.push(radio);
+    }
+
+    const reviewStatus = document.createElement('span');
+    reviewStatus.className = 'lead-review-status';
+    reviewStatus.setAttribute('role', 'status');
+    reviewStatus.setAttribute('aria-live', 'polite');
+
+    const resetForm = () => {
+      adjudicate.value = '';
+      selectedRating = 'unrated';
+      ratingDirty = false;
+      for (const radio of radioInputs) radio.checked = radio.value === 'unrated';
+      reviewStatus.textContent = '';
+    };
+    container.addEventListener('aculyx-reset-review-form', resetForm);
+
+    const reviewTab = activeTabId;
+    const reviewOrigin = activeOrigin;
+    const reviewGen = currentTabState?.navigationGeneration;
+
+    container.addEventListener('click', event => event.stopPropagation());
+    adjudicate.addEventListener('change', () => {
+      // Single "Save review" action requirement: selecting a reason must NOT save prematurely.
+      if (reviewStatus.textContent.startsWith('Could not save') || reviewStatus.textContent.startsWith('Conflict')) {
+        reviewStatus.textContent = '';
+      }
+    });
+
+    saveBtn.addEventListener('click', () => {
+      if (saving) return;
+      const reason = adjudicate.value;
+      if (reviewTab === null || reviewTab !== activeTabId || reviewOrigin !== activeOrigin ||
+          reviewGen !== currentTabState?.navigationGeneration) {
+        reviewStatus.textContent = 'Item context changed. Reload item before saving.';
+        return;
+      }
+      if (reason !== 'remove' && !isReason(reason)) {
+        reviewStatus.textContent = 'Select a review reason or Delete saved review first.';
+        return;
+      }
+
+      saving = true;
+      adjudicate.disabled = true;
+      saveBtn.disabled = true;
+      for (const radio of radioInputs) radio.disabled = true;
+
+      const target = { type: 'REVIEW_DATA', tabId: reviewTab, leadId: lead.id } as const;
+      // Preserve prior rating on correction unless the user explicitly changed it (including explicit 'unrated' clear).
+      const payloadUsefulness: ReviewUsefulnessRating | undefined =
+        ratingDirty ? selectedRating : (priorSaved ? undefined : selectedRating);
+
+      const message = reason === 'remove'
+        ? { ...target, action: 'remove' as const }
+        : { ...target, action: 'record' as const, reason, usefulness: payloadUsefulness };
+
+      void sendToBackground(message)
+        .then(reply => {
+          if (reviewTab !== activeTabId || reviewOrigin !== activeOrigin ||
+              reviewGen !== currentTabState?.navigationGeneration) return;
+          if (reply.type === 'REVIEW_DATA_RESULT' && reply.ok) {
+            priorSaved = reason !== 'remove';
+            ratingDirty = false;
+            reviewStatus.textContent = reason === 'remove' ? 'Review deleted' : 'Local review saved';
+            promptOption.text = reviewStatus.textContent;
+          } else {
+            // Retain unsaved choices in the form on error so the user can retry.
+            reviewStatus.textContent =
+              reply.type === 'REVIEW_DATA_RESULT' && reply.error === 'conflict'
+                ? 'Conflict: newer review exists. Retry after refreshing.'
+                : 'Unavailable · check dataset in Options and retry';
+          }
+        })
+        .catch(() => {
+          // Retain unsaved choices on failed storage/IPC write.
+          if (reviewTab === activeTabId) {
+            reviewStatus.textContent = 'Could not save review. Choices retained; retry when ready.';
+          }
+        })
+        .finally(() => {
+          saving = false;
+          adjudicate.disabled = false;
+          saveBtn.disabled = false;
+          for (const radio of radioInputs) radio.disabled = false;
+        });
+    });
+
+    container.append(row, fieldset, reviewStatus);
+    return container;
+  }
+
+  const reasonDialog = getEl<HTMLDialogElement>('triage-reason');
+  const reasonSelect = getEl<HTMLSelectElement>('triage-reason-select');
+  for (const code of falsePositiveReasons) reasonSelect.add(new Option(dispositionReasons[code], code));
+
+  async function chooseReviewReason(allowResolved: boolean): Promise<FalsePositiveReason | 'resolved' | null> {
+    if (reasonDialog.open) return null;
+    const tab = activeTabId;
+    const origin = activeOrigin;
+    const generation = currentTabState?.navigationGeneration;
+    getEl<HTMLButtonElement>('triage-resolve').hidden = !allowResolved;
+    reasonDialog.returnValue = '';
+    reasonSelect.value = '';
+    reasonDialog.showModal();
+    await new Promise<void>(resolve => reasonDialog.addEventListener('close', () => resolve(), { once: true }));
+    if (tab !== activeTabId || origin !== activeOrigin || generation !== currentTabState?.navigationGeneration) return null;
+    if (allowResolved && reasonDialog.returnValue === 'resolved') return 'resolved';
+    return reasonDialog.returnValue === 'save' && isFalsePositiveReason(reasonSelect.value) ? reasonSelect.value : null;
+  }
+
+  function reportPreviewButton(lead: Lead): HTMLButtonElement {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'lead-btn';
+    button.textContent = 'Preview report';
+    button.addEventListener('click', event => {
+      event.stopPropagation();
+      openFindingReportPreview(lead, button);
+    });
+    return button;
+  }
+
+  function clearPageExports(): void {
+    cancelOutput();
+    closeFindingReport();
+    harSource = null;
+    saveHar.disabled = true;
+    harPreview.textContent = '';
+    if (harDialog.open) harDialog.close('');
+    currentRecon = { hosts: [], params: [], endpoints: [], buckets: [] };
+    currentLeads = [];
+    currentMediaLeads = [];
+    currentMediaCoverage = null;
+    lastLeadsSig = '';
+    spLeadsList.replaceChildren();
+    mediaList.replaceChildren();
+  }
+
+  const showPrivacy = createPrivacyView();
+  function syncActiveBrowserTab(tab: chrome.tabs.Tab | undefined): void {
+    showPrivacy(chrome.extension?.inIncognitoContext === true ? undefined : tab);
+    resetHistoryView();
+    const targetId = tab?.id ?? null;
+    ++pageEpoch;
+    ++requestId;
+    ++leadRequest;
+    privateTab = chrome.extension?.inIncognitoContext === true || tab?.incognito === true;
+    if (privateTab || targetId !== activeTabId || tab?.url !== activeTabUrl || tab?.status === 'loading') {
+      clearPageExports();
+      currentTabState = null;
+      activeChains = [];
+      lastSuccess = 0;
+      retentionNote = '';
+      supportDetails.open = false;
+      sessionIssue = null;
+      lastLeadsFetchGen = -1;
+      lastLeadsFetchOrigin = '';
+      tabLeadsBadge.hidden = tabActivityBadge.hidden = tabChainsBadge.hidden = true;
+      spCaptureBtn.disabled = false;
+      coverageDetails.open = false;
+    }
+    refreshIssue = null;
+    listIssue = null;
+    waitingForLeads = true;
+    tabStateResolved = false;
+    access = 'checking';
+
+    if (!privateTab && tab !== undefined && tab.id !== undefined && tab.url !== undefined && tab.url.length > 0 &&
         !tab.url.startsWith('chrome-extension://') && !tab.url.startsWith('moz-extension://')) {
       const switchedTabId = tab.id;
       activeTabId = switchedTabId;
@@ -1138,39 +1489,34 @@ document.addEventListener('DOMContentLoaded', () => {
         activeOrigin = '';
         activeApexDomain = '';
       }
-      port.postMessage({ type: 'REQUEST_STATE', tabId: switchedTabId });
-      void sendToBackground({ type: 'REQUEST_STATE', tabId: switchedTabId })
-        .then((res) => {
-          if (activeTabId !== switchedTabId) return;
-          tabStateResolved = true;
-          if (res.type === 'STATE_RESPONSE') {
-            if (res.state) {
-              handleTabState(res.state);
-            } else {
-              currentTabState = null;
-              void updateSidepanelCaptureControls();
-            }
-          }
-        })
-        .catch(() => {
-          if (activeTabId === switchedTabId) {
-            tabStateResolved = true;
-            void updateSidepanelCaptureControls();
-          }
-        });
+      // A one-shot refresh does not subscribe this panel to later page updates.
+      if (activeOrigin && !privateTab && !isRestrictedUrl(tab.url) && !subscribedTabs.has(switchedTabId)) {
+        try {
+          port.postMessage({ type: 'REQUEST_STATE', tabId: switchedTabId });
+          subscribedTabs.add(switchedTabId);
+        } catch { /* A one-shot refresh can still retrieve the current snapshot. */ }
+      }
+      void requestSnapshot(false);
       if (activeApexDomain.length > 0) {
         void fetchAndRenderGraph(activeApexDomain, switchedTabId);
       }
-      void fetchLeads();
       void fetchAndRenderRecon();
       renderOverviewView();
       void updateSidepanelCaptureControls();
     } else {
       activeTabId = targetId;
-      activeTabUrl = tab?.url ?? '';
+      activeTabUrl = privateTab ? '' : tab?.url ?? '';
       activeOrigin = '';
       activeApexDomain = '';
       tabStateResolved = true;
+      if (privateTab) {
+        apexDomainVal.textContent = '';
+        currentRecon = { hosts: [], params: [], endpoints: [], buckets: [] };
+        renderReconView();
+        overviewUpdated.removeAttribute('datetime');
+        overviewUpdated.textContent = '';
+        overviewUpdated.title = '';
+      }
       graphLoading.hidden = true;
       graphEmpty.textContent = 'No inspectable tab active. Open a website to view its attack surface graph.';
       graphEmpty.hidden = false;
@@ -1180,90 +1526,127 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   if (typeof chrome.tabs?.onActivated?.addListener === 'function') {
+    let activation = 0;
     chrome.tabs.onActivated.addListener((activeInfo) => {
+      const attempt = ++activation;
       chrome.tabs.get(activeInfo.tabId, (tab) => {
-        if (chrome.runtime.lastError != null) return;
+        if (chrome.runtime.lastError != null || attempt !== activation) return;
         syncActiveBrowserTab(tab);
       });
     });
   }
 
+  // A separately opened panel can outlive its source tab without an activation event.
+  chrome.tabs?.onRemoved?.addListener((tabId) => {
+    subscribedTabs.delete(tabId);
+    if (tabId === activeTabId) syncActiveBrowserTab(undefined);
+  });
+
   if (typeof chrome.tabs?.onUpdated?.addListener === 'function') {
     chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+      if (tabId === activeTabId && changeInfo.status === 'loading') {
+        showPrivacy();
+        resetHistoryView();
+        // Invalidate a previous success immediately, including a reload of the same URL.
+        clearPageExports();
+        ++pageEpoch;
+        ++requestId;
+        ++leadRequest;
+        refreshIssue = listIssue = sessionIssue = null;
+        retentionNote = '';
+        currentTabState = null;
+        tabStateResolved = false;
+        waitingForLeads = true;
+        lastSuccess = 0;
+        renderOverviewView();
+      }
       if (tabId === activeTabId && (changeInfo.url !== undefined || changeInfo.status === 'complete')) {
         syncActiveBrowserTab(tab);
       }
     });
   }
 
-  // ── Query Active Tab Initially ──────────────────────────────
-  void (async () => {
-    try {
-      const urlParams = new URLSearchParams(window.location.search);
-      const paramApex = urlParams.get('apex');
-      const paramTabId = urlParams.get('tabId');
-
-      if (paramApex !== null && paramApex.length > 0) {
-        const cleanApex = registrableDomain(paramApex) ?? paramApex;
-        activeApexDomain = cleanApex;
-        const tabIdNum = paramTabId !== null && paramTabId.length > 0 ? parseInt(paramTabId, 10) : null;
-        activeTabId = Number.isNaN(tabIdNum) ? null : tabIdNum;
-        if (activeTabId !== null) {
-          port.postMessage({ type: 'REQUEST_STATE', tabId: activeTabId });
-          try {
-            const paramTab = await chrome.tabs.get(activeTabId);
-            activeTabUrl = paramTab.url ?? '';
-            if (activeTabUrl.length > 0) {
-              activeOrigin = new URL(activeTabUrl).origin;
-            }
-          } catch {
-            // Ignore tab lookup fallback
-          }
-        }
-        void fetchAndRenderGraph(cleanApex, activeTabId);
-        void fetchLeads();
-        void fetchAndRenderRecon();
-        renderOverviewView();
-        void updateSidepanelCaptureControls();
+  async function resolveInitialTab(): Promise<void> {
+    const epoch = pageEpoch;
+    const params = new URLSearchParams(location.search);
+    const requested = params.get('tabId');
+    if (requested !== null && /^\d+$/.test(requested)) {
+      try {
+        const tab = await chrome.tabs.get(Number(requested));
+        if (epoch === pageEpoch) syncActiveBrowserTab(tab);
         return;
-      }
-
-      if (paramTabId !== null && paramTabId.length > 0) {
-        const tabIdNum = parseInt(paramTabId, 10);
-        if (!Number.isNaN(tabIdNum)) {
-          try {
-            const explicitTab = await chrome.tabs.get(tabIdNum);
-            syncActiveBrowserTab(explicitTab);
-            return;
-          } catch {
-            // Fall through to active tab query
-          }
-        }
-      }
-
-      const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-      syncActiveBrowserTab(tabs[0]);
-    } catch {
-      graphLoading.hidden = true;
-      graphEmpty.textContent = 'Unable to query active tab.';
-      graphEmpty.hidden = false;
-      renderOverviewView();
-      void updateSidepanelCaptureControls();
+      } catch { /* Target closed. Resolve the active tab instead. */ }
     }
-  })();
+    const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (epoch === pageEpoch) syncActiveBrowserTab(tabs[0]);
+  }
+
+  function isCurrentPage(state: TabState): boolean {
+    return state.tabId === activeTabId && state.origin === activeOrigin &&
+      sanitizeUrlForStorage(state.url) === sanitizeUrlForStorage(activeTabUrl);
+  }
+
+  async function requestSnapshot(manual: boolean): Promise<void> {
+    const tabId = activeTabId;
+    if (tabId === null || !activeOrigin || privateTab || isRestrictedUrl(activeTabUrl)) return;
+    const sequence = ++requestId;
+    const epoch = pageEpoch;
+    const before = currentTabState;
+    waitingForLeads = true;
+    listIssue = null;
+    refreshIssue = null;
+    tabStateResolved = false;
+    renderOverviewView();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let failure: RefreshIssue = 'background_unavailable';
+    try {
+      const [reply] = await Promise.race([
+        Promise.all([sendToBackground({ type: 'REQUEST_STATE', protocol: 1, tabId }), fetchLeads()]),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => { failure = 'timeout'; reject(new Error('Timeout')); }, 8000);
+        }),
+      ]);
+      if (epoch !== pageEpoch || sequence !== requestId) return;
+      if (reply == null) { refreshIssue = 'missing_response'; return; }
+      if (reply.type !== 'STATE_RESPONSE' || (reply.protocol !== undefined && reply.protocol !== 1) ||
+          reply.state === undefined) { refreshIssue = 'invalid_response'; return; }
+      if (reply.unavailable) { refreshIssue = 'background_unavailable'; return; }
+      failure = 'invalid_response';
+      if (reply.state && !isCurrentPage(reply.state)) { refreshIssue = 'stale_state'; return; }
+      tabStateResolved = true;
+      if (reply.state) {
+        if (before && before === currentTabState && reply.state.updatedAt < before.updatedAt) {
+          refreshIssue = 'stale_state';
+          return;
+        }
+        handleTabState(reply.state);
+      } else if (before === currentTabState) {
+        currentTabState = null;
+      }
+      if (!waitingForLeads && listIssue === null && manual) lastSuccess = Date.now();
+    } catch {
+      if (epoch !== pageEpoch || sequence !== requestId) return;
+      ++leadRequest;
+      refreshIssue = failure;
+    } finally {
+      clearTimeout(timer);
+      if (epoch === pageEpoch && sequence === requestId) renderOverviewView();
+    }
+  }
 
   let lastLeadsFetchOrigin = '';
   let lastLeadsFetchGen = -1;
 
   function handleTabState(state: TabState): void {
     try {
+      if (!isCurrentPage(state) ||
+          (currentTabState && state.updatedAt < currentTabState.updatedAt)) return;
       const prevOrigin = lastLeadsFetchOrigin;
       const prevGen = lastLeadsFetchGen;
       tabStateResolved = true;
       currentTabState = state;
-      activeTabId = state.tabId;
-      activeTabUrl = state.url;
-      activeOrigin = state.origin;
+      refreshIssue = null;
+      if (!waitingForLeads && !listIssue && state.updatedAt > lastSuccess && Number.isFinite(new Date(state.updatedAt).getTime())) lastSuccess = state.updatedAt;
       const host = new URL(state.origin).hostname;
       const apex = registrableDomain(host) ?? host;
       if (apex !== activeApexDomain) {
@@ -1273,9 +1656,18 @@ document.addEventListener('DOMContentLoaded', () => {
       }
       const nextGen = state.navigationGeneration ?? -1;
       if (state.origin !== prevOrigin || nextGen !== prevGen) {
+        closeFindingReport();
         lastLeadsFetchOrigin = state.origin;
         lastLeadsFetchGen = nextGen;
-        void fetchLeads();
+        if (prevGen !== -1 && prevGen !== nextGen) {
+          currentLeads = [];
+          currentMediaLeads = [];
+          currentMediaCoverage = null;
+          waitingForLeads = true;
+          void fetchLeads();
+        }
+        // Rows can arrive before the first state carrying a navigation generation.
+        if (tabFindings.classList.contains('active')) renderLeadsList();
       }
       renderOverviewView();
       renderSubdomainTrustAndApis();
@@ -1287,19 +1679,21 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function handleLeadStateUpdate(msg: LeadStateUpdateMessage): void {
+    if (privateTab) return;
+    if ((msg.tabId !== undefined && msg.tabId !== activeTabId) ||
+        (activeOrigin && (msg.tabId !== activeTabId || msg.origin !== activeOrigin))) return;
+    waitingForLeads = false;
+    listIssue = null;
+    const retention = msg.retention;
+    sessionIssue = safeSessionIssue(retention?.issue);
+    retentionNote = retention ? [sessionIssue ? sessionMessages[sessionIssue] : '', retention.total > 0 ?
+      retention.total + ' older records removed at the site limit, including ' + retention.pinned + ' pinned.' : ''].filter(Boolean).join(' ') : '';
     currentLeads = msg.leads ?? [];
     currentMediaLeads = msg.mediaLeads ?? [];
     currentMediaCoverage = msg.mediaCoverage ?? null;
     currentMediaDismissals = msg.mediaDismissals ?? [];
     activeChains = msg.activeChains ?? [];
 
-    const totalFindingCount = currentLeads.length + (currentMediaCoverage?.actionableCount ?? currentMediaLeads.length);
-    if (totalFindingCount > 0) {
-      tabLeadsBadge.textContent = totalFindingCount.toString();
-      tabLeadsBadge.hidden = false;
-    } else {
-      tabLeadsBadge.hidden = true;
-    }
     if (currentLeads.length > 0) {
       tabActivityBadge.textContent = currentLeads.length.toString();
       tabActivityBadge.hidden = false;
@@ -1335,33 +1729,118 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   async function fetchLeads(): Promise<void> {
+    if (privateTab) return;
+    const seq = ++leadRequest;
+    let failure: RefreshIssue = 'background_unavailable';
     try {
-      const res = await sendToBackground({
-        type: 'GET_LEADS_STATE',
-        tabId: activeTabId ?? undefined,
-        origin: typeof activeOrigin === 'string' && activeOrigin.length > 0 ? activeOrigin : undefined,
-      });
-      if (typeof res === 'object' && res !== null && res.type === 'LEAD_STATE_UPDATE') {
+      const res = await sendToBackground({ type: 'GET_LEADS_STATE', protocol: 1, tabId: activeTabId ?? undefined,
+        origin: activeOrigin || undefined });
+      if (seq !== leadRequest) return;
+      if (res == null) failure = 'missing_response';
+      else if (res.type !== 'LEAD_STATE_UPDATE' || !Array.isArray(res.leads) ||
+          (res.protocol !== undefined && res.protocol !== 1)) failure = 'invalid_response';
+      else if (res.unavailable) failure = 'background_unavailable';
+      else if (activeOrigin && (res.tabId !== activeTabId || res.origin !== activeOrigin)) failure = 'stale_state';
+      else {
+        failure = 'invalid_response';
         handleLeadStateUpdate(res);
+        return;
       }
     } catch {
-      // SW might be warming up
+      if (seq !== leadRequest) return;
+    }
+    listIssue = failure;
+    renderOverviewView();
+  }
+
+  function showFindings(row?: PreviewRow): void {
+    leadsSearchInput.value = '';
+    leadsFilterFamily.value = leadsFilterTier.value = leadsFilterScope.value = mediaFilterClass.value = 'all';
+    leadsFilterNewOnly.checked = leadsFilterChainOnly.checked = false;
+    switchTab('tab-findings');
+    viewFindings.scrollTop = 0;
+    viewFindings.querySelector('.sidepanel-leads-container')?.scrollTo(0, 0);
+    const target = !row ? tabFindings : document.getElementById(
+      (row.source === 'site' ? 'site-issue-' : row.source === 'media' ? 'media-issue-' : 'sp-lead-card-') + row.id);
+    if (target) {
+      target.tabIndex = row ? -1 : 0;
+      target.focus({ preventScroll: true });
+      target.scrollIntoView({ block: 'nearest' });
     }
   }
 
-  // ── Overview View Rendering ──────────────────────────────────
-  function renderOverviewView(): void {
-    // 1. Monitored origin, apex, mode
-    overviewOriginVal.textContent = activeOrigin.length > 0 ? activeOrigin : '—';
-    overviewApexVal.textContent = activeApexDomain.length > 0 ? `Apex: ${activeApexDomain}` : 'Apex: —';
+  getEl('start-monitoring-settings').addEventListener('click', () => void openFullSettings('monitoring'));
+  getEl('start-history-settings').addEventListener('click', () => void openFullSettings('history'));
+  getEl('sp-overview-mode-btn').addEventListener('click', () => void openFullSettings('mode'));
+  viewAll.addEventListener('click', () => showFindings());
 
-    const mode = currentSettings.monitoringMode ?? 'per-site';
-    overviewModePill.textContent = mode === 'all-sites' ? 'All-sites' : mode === 'off' ? 'Off' : 'Per-site';
-    overviewModePill.className = `posture-mode-pill mode-${mode}`;
+  function renderOverviewView(): void {
+    const hostname = activeApexDomain && activeOrigin !== 'null' ? new URL(activeOrigin).hostname : '';
+    const model = dashboardSnapshot({
+      access, resolved: tabStateResolved && !waitingForLeads, failed: Boolean(refreshIssue || listIssue),
+      issue: access === 'error' ? accessIssue : refreshIssue ?? listIssue,
+      page: currentTabState, hostname, leads: currentLeads,
+      media: currentMediaCoverage?.enabled === false ? [] : currentMediaLeads.filter(lead => !isMediaLeadDismissed(lead)),
+      mediaIncomplete: currentMediaCoverage?.overflow?.incomplete === true,
+    });
+    const { kind, coverage } = model;
+    tabLeadsBadge.hidden = !model.rows.length;
+    tabLeadsBadge.textContent = String(model.rows.length);
+    viewOverview.dataset.state = kind;
+    overviewOriginVal.textContent = hostname || (kind === 'loading' ? 'Checking…' : 'Browser page');
+    overviewOriginVal.closest('.posture-top-row')?.classList.toggle('long-host', hostname.length > 30);
+    overviewApexVal.textContent = activeApexDomain || 'Unavailable';
+    overviewModePill.textContent = currentSettings.monitoringMode === 'off' ? 'Off' :
+      currentSettings.monitoringMode === 'per-site' ? 'Selected sites' : 'All sites';
+    if (spCaptureStatus.textContent !== model.status) spCaptureStatus.textContent = model.status;
+    const spinning = kind === 'loading' || (access === 'allowed' && kind !== 'stale' && Date.now() < refreshSpinUntil);
+    spScanShuriken.toggleAttribute('hidden', !spinning);
+    spScanShuriken.setAttribute('data-scanning', String(spinning));
+    spCaptureBar.dataset.captureState = spinning ? 'scanning' : kind === 'permission' ? (access === 'denied' ? 'denied' : 'permission-needed') :
+      kind === 'unsupported' ? 'restricted' : kind === 'collecting' ? 'access-granted-reload' :
+      kind === 'paused' || kind === 'stale' ? 'warning' : 'capturing';
+    overviewUpdated.hidden = !lastSuccess || !['stale', 'findings', 'partial', 'reviewed', 'collecting'].includes(kind);
+    if (lastSuccess) {
+      const time = new Date(lastSuccess);
+      const today = time.toDateString() === new Date().toDateString();
+      overviewUpdated.dateTime = time.toISOString();
+      overviewUpdated.textContent = 'Last updated ' + (today ? time.toLocaleTimeString() : time.toLocaleString());
+      overviewUpdated.title = time.toLocaleString();
+    }
+    const diagnostic = kind === 'stale' ? (access === 'error' ? accessIssue : refreshIssue ?? listIssue) : null;
+    const showSupport = !privateTab && (diagnostic !== null || (access === 'allowed' && sessionIssue !== null));
+    const focused = document.activeElement;
+    supportDetails.hidden = !showSupport;
+    if (!showSupport) supportDetails.open = false;
+    diagnosticPreview.textContent = showSupport ? supportPreview(diagnostic, sessionIssue) : '';
+    if (overviewActionText.textContent !== model.message) overviewActionText.textContent = model.message;
+    const reason = [model.why, access === 'allowed' && !waitingForLeads ? retentionNote : ''].filter(Boolean).join(' ');
+    if (overviewWhy.textContent !== reason) overviewWhy.textContent = reason;
+    overviewWhy.hidden = !reason;
+    spCaptureBtn.hidden = model.action !== 'permission';
+    spReloadCaptureBtn.hidden = model.action !== 'reload';
+    overviewActionCta.hidden = !['retry', 'findings', 'coverage', 'settings'].includes(model.action);
+    if ((focused === overviewActionCta && overviewActionCta.hidden) ||
+        (focused === spCaptureBtn && spCaptureBtn.hidden) ||
+        (focused === spReloadCaptureBtn && spReloadCaptureBtn.hidden) ||
+        (supportDetails.hidden && supportDetails.contains(focused))) {
+      refreshBtn.focus({ preventScroll: true });
+    }
+    if (overviewActionCta.textContent !== model.label) overviewActionCta.textContent = model.label;
+    overviewActionCta.onclick = () => {
+      if (model.action === 'settings') void openFullSettings('monitoring');
+      if (model.action === 'retry') refreshBtn.click();
+      if (model.action === 'findings') showFindings(model.rows[0]);
+      if (model.action === 'coverage') {
+        coverageDetails.open = true;
+        coverageDetails.querySelector('summary')?.focus();
+        coverageDetails.scrollIntoView({ block: 'nearest' });
+      }
+    };
 
     // 2. Grade and Scores
     const overviewVisibleNow = !viewOverview.hidden && viewSettings.hidden;
-    const grade = currentTabState?.grade ?? '?';
+    const grade = model.assessed ? currentTabState?.grade ?? '?' : '?';
     overviewGradeBadge.textContent = grade;
     // Swap only the grade-* class: assigning className wiped the running reveal animation on every render.
     setGradeClass(overviewGradeBadge, grade === '?' ? 'unknown' : grade.toLowerCase(), 'grade-badge-circle');
@@ -1381,313 +1860,113 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     }
 
-    const hasCachedResp = currentTabState?.coverage?.hasCache === true;
-    overviewScoreVal.textContent = currentTabState?.score !== undefined
-      ? `${currentTabState.score}/100${hasCachedResp ? ' (cached)' : ''}`
-      : '—/100';
-    overviewScoreVal.title = currentTabState
-      ? formatScoreBreakdownSummary(currentTabState.scoreBreakdown, hasCachedResp)
-      : '';
-    overviewQualityVal.textContent =
-      currentTabState?.qualityScore !== undefined
-        ? `Quality: ${currentTabState.qualityScore}/100`
-        : 'Quality: —';
+    const assessed = model.assessed ? currentTabState : null;
+    overviewScoreVal.textContent = assessed ? assessed.score + '/100' :
+      kind === 'loading' || kind === 'collecting' ? 'Pending' : 'Unavailable';
+    overviewScoreVal.title = assessed ? formatScoreBreakdownSummary(assessed.scoreBreakdown ?? [], coverage?.hasCache === true) : '';
+    overviewQualityVal.textContent = assessed?.qualityScore !== undefined ? assessed.qualityScore + '/100' : 'Unavailable';
+    gradeReason.hidden = !assessed;
+    gradeReason.textContent = !assessed ? '' : (model.complete ? '' : 'Partial grade. ') +
+      (model.high ? model.high + ' high-priority ' + (model.high === 1 ? 'finding' : 'findings') + ' to review.' :
+        model.site.length ? model.site.length + ' site ' + (model.site.length === 1 ? 'issue' : 'issues') + ' to review.' :
+          'Grade based on observed page protections.');
 
-    // 3. Coverage status
-    if (currentTabState?.coverage) {
-      const cov = currentTabState.coverage;
-      overviewHopsVal.textContent = `${cov.hopsCaptured} / ${cov.hopsExpected}`;
-      overviewCacheVal.textContent = cov.hasCache ? 'Active (Cached — 50% discount)' : 'None';
-      overviewSwVal.textContent = cov.hasServiceWorker
-        ? cov.serviceWorkerStatus === 'controlled'
-          ? 'Controlled'
-          : 'Active'
-        : 'None';
-      overviewScopeVal.textContent = currentTabState.scopeStatus ?? 'Unknown';
+    overviewCoverageStatus.textContent = model.complete ? 'Reviewed' : model.captured ? 'Partial' :
+      kind === 'loading' ? 'Checking' : kind === 'collecting' ? 'Waiting' : 'Unavailable';
+    overviewHopsVal.textContent = coverage && model.captured && coverage.hopsExpected >= coverage.hopsCaptured
+      ? coverage.hopsCaptured + ' of ' + coverage.hopsExpected + ' navigation ' +
+        (coverage.hopsExpected === 1 ? 'step' : 'steps') + ' observed.'
+      : 'Navigation data unavailable.';
+    const observed = (value?: boolean) => !model.captured || value === undefined ? 'Unknown' : value ? 'Observed' : 'Not observed';
+    overviewCacheVal.textContent = observed(coverage?.hasCache);
+    overviewSwVal.textContent = observed(coverage?.hasServiceWorker);
+    overviewScopeVal.textContent = assessed?.scopeStatus?.replaceAll('-', ' ') ?? 'Unknown';
+    const notes = [...(coverage?.blindSpots ?? [])];
+    if (coverage?.hasCache === true) notes.push('A saved copy can hide changes to the live response.');
+    if (coverage?.hasServiceWorker === true) notes.push('A service worker may have supplied part of the response.');
+    if (coverage && currentMediaCoverage?.overflow?.incomplete === true) notes.push('Some file observations could not be recorded.');
+    if (model.captured && !model.complete && !notes.length) notes.push('Some page responses or checks are incomplete.');
+    overviewBlindspotsContainer.hidden = !notes.length;
+    overviewBlindspotsList.replaceChildren(...notes.map(note => {
+      const li = document.createElement('li');
+      li.textContent = note;
+      return li;
+    }));
 
-      overviewCoverageStatus.textContent = cov.isRestricted
-        ? 'Restricted URL'
-        : cov.hopsCaptured < cov.hopsExpected
-          ? 'Partial Capture'
-          : 'Full Capture';
-      overviewCoverageStatus.className = `status-indicator-pill ${
-        cov.isRestricted || cov.hopsCaptured < cov.hopsExpected ? 'pill-warning' : 'pill-success'
-      }`;
-
-      // Blind spots list
-      while (overviewBlindspotsList.firstChild) {
-        overviewBlindspotsList.removeChild(overviewBlindspotsList.firstChild);
-      }
-      if (cov.blindSpots && cov.blindSpots.length > 0) {
-        overviewBlindspotsContainer.hidden = false;
-        for (const spot of cov.blindSpots) {
-          const li = document.createElement('li');
-          li.textContent = spot;
-          overviewBlindspotsList.appendChild(li);
-        }
-      } else {
-        overviewBlindspotsContainer.hidden = true;
-      }
-    } else {
-      overviewHopsVal.textContent = '0 / 0';
-      overviewCacheVal.textContent = 'None';
-      overviewSwVal.textContent = 'None';
-      overviewScopeVal.textContent = 'Unknown';
-      overviewCoverageStatus.textContent = 'Awaiting Capture';
-      overviewCoverageStatus.className = 'status-indicator-pill pill-neutral';
-      overviewBlindspotsContainer.hidden = true;
+    siteIssues.hidden = !model.site.length;
+    overviewHygieneCount.textContent = String(model.site.length);
+    const signature = JSON.stringify(model.site);
+    if (signature !== lastHygieneSig) {
+      lastHygieneSig = signature;
+      overviewHygieneList.replaceChildren(...model.site.map((finding, index) => {
+        const item = document.createElement('article');
+        item.id = 'site-issue-' + index;
+        item.className = 'hygiene-item';
+        const head = document.createElement('div');
+        head.className = 'hygiene-item-head';
+        head.append(dashboardText('hygiene-sev-pill sev-' + finding.severity, finding.severity),
+          dashboardText('hygiene-rule-id', finding.ruleId));
+        item.append(head, dashboardText('hygiene-item-title', finding.title),
+          dashboardText('hygiene-item-rec', finding.impact ?? ''), dashboardText('hygiene-item-rec', finding.recommendation || ''));
+        return item;
+      }));
     }
 
-    // 4. Key Hygiene Findings (CSP, HSTS, Cookie security)
-    const findings = currentTabState?.findings ?? [];
-    const hygieneRules = findings.filter(
-      (f) =>
-        (f.category === 'header' || f.category === 'cookie' || f.category === 'transport') &&
-        f.severity !== 'info' &&
-        f.severity !== 'pass' &&
-        f.outcome !== 'pass'
-    );
-    const infoHardeningNotes = findings.filter(
-      (f) =>
-        (f.category === 'header' || f.category === 'cookie' || f.category === 'transport') &&
-        f.severity === 'info'
-    );
+    renderRecentFindings(model.rows, kind === 'reviewed' ? 'No matches in the reviewed data.' :
+      kind === 'collecting' ? 'Waiting for the first page response.' :
+      kind === 'partial' ? 'Review incomplete. See coverage below.' :
+      kind === 'loading' ? 'Waiting for results…' : 'Findings unavailable. ' + model.status + '.');
 
-    overviewHygieneCount.textContent = hygieneRules.length.toString();
-
-    if (activeOrigin !== seenHygieneOrigin) {
-      seenHygieneOrigin = activeOrigin;
-      seenHygieneKeys.clear();
-    }
-
-    // Rebuilding an identical list cancels in-flight entrance animations, so only rebuild on change.
-    const hygieneSig = `${activeOrigin}|${findingsSignature(hygieneRules.slice(0, 4))}#${infoHardeningNotes.length}`;
-    const rebuildHygiene = !overviewVisibleNow || hygieneSig !== lastHygieneSig || overviewHygieneList.childElementCount === 0;
-    if (rebuildHygiene) {
-      lastHygieneSig = overviewVisibleNow ? hygieneSig : '';
-      while (overviewHygieneList.firstChild) {
-        overviewHygieneList.removeChild(overviewHygieneList.firstChild);
-      }
-      let hygieneAnimated = 0;
-
-      if (hygieneRules.length === 0) {
-        overviewHygieneEmpty.textContent = infoHardeningNotes.length > 0
-          ? `No actionable header/cookie issues (${infoHardeningNotes.length} optional hardening suggestion(s) recorded).`
-          : 'No critical hygiene violations detected.';
-        overviewHygieneEmpty.hidden = false;
-        overviewHygieneList.appendChild(overviewHygieneEmpty);
-      } else {
-        overviewHygieneEmpty.hidden = true;
-        const topHygiene = hygieneRules.slice(0, 4);
-        for (const h of topHygiene) {
-          const item = document.createElement('div');
-          item.className = 'hygiene-item';
-          if (overviewVisibleNow && recordBoundedSeenId(seenHygieneKeys, `${h.ruleId}:${h.severity}`) && hygieneAnimated < MAX_SMOKE_ENTRANCES) {
-            item.style.setProperty('--smoke-delay', `${hygieneAnimated * 75}ms`);
-            hygieneAnimated++;
-            attachOneShotMotionClass(item, 'motion-smoke-enter', 'smokeCardReveal', hygieneAnimated * 75 + 900);
-          }
-
-          const head = document.createElement('div');
-          head.className = 'hygiene-item-head';
-
-          const sev = document.createElement('span');
-          sev.className = `hygiene-sev-pill sev-${h.severity}`;
-          sev.textContent = h.severity.toUpperCase();
-          head.appendChild(sev);
-
-          const ruleSpan = document.createElement('span');
-          ruleSpan.className = 'hygiene-rule-id';
-          ruleSpan.textContent = h.ruleId;
-          head.appendChild(ruleSpan);
-
-          item.appendChild(head);
-
-          const title = document.createElement('div');
-          title.className = 'hygiene-item-title';
-          title.textContent = h.title;
-          item.appendChild(title);
-
-          if (h.recommendation && h.recommendation.length > 0) {
-            const rec = document.createElement('div');
-            rec.className = 'hygiene-item-rec';
-            rec.textContent = h.recommendation;
-            item.appendChild(rec);
-          }
-
-          overviewHygieneList.appendChild(item);
-        }
-      }
-    }
-
-    // 5. Radar statistics & Polar SVG
-    let crit = 0;
-    let high = 0;
-    let med = 0;
-    let low = 0;
-    let info = 0;
-
-    for (const lead of currentLeads) {
-      if (lead.potential === 'critical') crit++;
-      else if (lead.potential === 'high') high++;
-      else if (lead.potential === 'medium') med++;
-      else if (lead.potential === 'low') low++;
-      else if (lead.potential === 'info') info++;
-    }
-
-    statCountCritical.textContent = crit.toString();
-    statCountHigh.textContent = high.toString();
-    statCountMedium.textContent = med.toString();
-    statCountLow.textContent = low.toString();
-    statCountInfo.textContent = info.toString();
-
-    const overviewRadarTotal = document.getElementById('overview-radar-total');
-    if (overviewRadarTotal) {
-      overviewRadarTotal.textContent = `${currentLeads.length} lead${currentLeads.length === 1 ? '' : 's'}`;
-    }
-
+    const ids = new Set(model.rows.filter(row => row.source === 'lead').map(row => row.id));
+    radarLeads = currentLeads.filter(lead => ids.has(lead.id));
+    getEl('radar-stats-grid').hidden = !radarLeads.length;
+    const count = (level: string) => String(radarLeads.filter(lead => lead.potential === level).length);
+    statCountCritical.textContent = count('critical');
+    statCountHigh.textContent = count('high');
+    statCountMedium.textContent = count('medium');
+    statCountLow.textContent = count('low');
+    statCountInfo.textContent = count('info');
     renderSidepanelRadar();
-
-    // 6. Dynamic Next Recommended Action Callout
-    const criticalInScopeLeads = currentLeads.filter(
-      (l) => l.potential === 'critical' && l.scopeStatus === 'in-scope'
-    );
-    const hasActiveChains = activeChains.length > 0;
-    const isBlindSpot =
-      currentTabState?.coverage?.hasCache === true ||
-      currentTabState?.coverage?.hasServiceWorker === true ||
-      (currentTabState?.coverage?.blindSpots !== undefined && currentTabState.coverage.blindSpots.length > 0);
-
-    if (criticalInScopeLeads.length > 0) {
-      overviewActionIcon.textContent = '🚨';
-      overviewActionText.textContent = `${criticalInScopeLeads.length} critical in-scope lead(s) identified. Immediate verification recommended.`;
-      overviewActionCta.textContent = 'Review In Findings →';
-      overviewActionCta.hidden = false;
-      overviewActionCta.onclick = () => {
-        switchTab('tab-findings');
-      };
-    } else if (hasActiveChains) {
-      overviewActionIcon.textContent = '⛓';
-      overviewActionText.textContent = `${activeChains.length} attack vector chain(s) active with correlated leads. Explore multi-stage exploit paths.`;
-      overviewActionCta.textContent = 'Inspect Chains in Surface →';
-      overviewActionCta.hidden = false;
-      overviewActionCta.onclick = () => {
-        switchTab('tab-surface');
-        switchSurfaceSubtab('surface-subtab-chains');
-      };
-    } else if (isBlindSpot) {
-      overviewActionIcon.textContent = '⚠️';
-      overviewActionText.textContent =
-        'Page response was served from cache or service worker. Perform a hard refresh to capture wire response headers.';
-      overviewActionCta.textContent = 'Reload Monitored Tab 🔄';
-      overviewActionCta.hidden = false;
-      overviewActionCta.onclick = () => {
-        if (activeTabId !== null) {
-          void chrome.tabs.reload(activeTabId, { bypassCache: true });
-        }
-      };
-    } else if (hygieneRules.length > 0) {
-      overviewActionIcon.textContent = '🛡';
-      overviewActionText.textContent = `${hygieneRules.length} security hygiene violation(s) observed on headers and cookies.`;
-      overviewActionCta.textContent = 'Explore Hygiene Findings →';
-      overviewActionCta.hidden = false;
-      overviewActionCta.onclick = () => {
-        switchTab('tab-findings');
-      };
-    } else {
-      overviewActionIcon.textContent = '💡';
-      overviewActionText.textContent =
-        'Security posture baseline captured. Continue browsing the target application to accumulate attack surface intelligence.';
-      overviewActionCta.hidden = true;
-      overviewActionCta.onclick = null;
-    }
-
-    renderRecentFindings(currentLeads);
   }
 
-  function renderRecentFindings(leads: Lead[]): void {
-    const container = document.getElementById('overview-recent-list');
-    const countBadge = document.getElementById('overview-recent-count');
-    if (container === null || countBadge === null) return;
+  function dashboardText(className: string, value: string): HTMLSpanElement {
+    const span = document.createElement('span');
+    span.className = className;
+    span.textContent = value;
+    return span;
+  }
 
-    countBadge.textContent = leads.length.toString();
-
-    if (activeOrigin !== seenRecentOrigin) {
-      seenRecentOrigin = activeOrigin;
-      seenRecentKeys.clear();
-    }
-
-    const overviewVisibleNow = !viewOverview.hidden && viewSettings.hidden;
-    const recent = [...leads].slice(-3).reverse();
-    const recentSig = `${activeOrigin}|${leadsSignature(recent)}#${leads.length}`;
-    if (overviewVisibleNow && recentSig === lastRecentSig && container.childElementCount > 0) {
-      return;
-    }
-    lastRecentSig = overviewVisibleNow ? recentSig : '';
-
-    while (container.firstChild) container.removeChild(container.firstChild);
-
-    if (leads.length === 0) {
-      const empty = document.createElement('div');
-      empty.className = 'empty-hint';
+  function renderRecentFindings(rows: PreviewRow[], emptyMessage: string): void {
+    const container = getEl('overview-recent-list');
+    const badge = getEl('overview-recent-count');
+    badge.hidden = viewAll.hidden = !rows.length;
+    badge.textContent = String(rows.length);
+    const top = rows.slice(0, 3);
+    const signature = JSON.stringify([top, emptyMessage]);
+    if (signature === lastRecentSig) return;
+    lastRecentSig = signature;
+    if (!top.length) {
+      const empty = dashboardText('empty-hint', emptyMessage);
       empty.id = 'overview-recent-empty';
-      empty.textContent = 'No findings yet';
-      container.appendChild(empty);
+      container.replaceChildren(empty);
       return;
     }
-
-    const list = document.createElement('div');
-    list.className = 'recent-findings-list';
-    let recentAnimated = 0;
-
-    for (const lead of recent) {
-      const item = document.createElement('div');
-      item.className = 'recent-finding-item';
-      item.setAttribute('tabindex', '0');
-      item.setAttribute('role', 'button');
-      item.setAttribute('aria-label', `View finding: ${lead.title}`);
-      if (overviewVisibleNow && recordBoundedSeenId(seenRecentKeys, lead.id) && recentAnimated < MAX_SMOKE_ENTRANCES) {
-        item.style.setProperty('--smoke-delay', `${recentAnimated * 75}ms`);
-        recentAnimated++;
-        attachOneShotMotionClass(item, 'motion-smoke-enter', 'smokeCardReveal', recentAnimated * 75 + 900);
-      }
-
-      const sevPill = document.createElement('span');
-      sevPill.className = `hygiene-sev-pill sev-${lead.potential}`;
-      sevPill.textContent = lead.potential.toUpperCase();
-
-      const famBadge = document.createElement('span');
-      famBadge.className = 'lead-family-icon';
-      famBadge.textContent = lead.family;
-
-      const titleSpan = document.createElement('span');
-      titleSpan.className = 'recent-finding-title';
-      titleSpan.textContent = lead.title;
-
-      item.appendChild(sevPill);
-      item.appendChild(famBadge);
-      item.appendChild(titleSpan);
-
-      const onSelect = () => {
-        switchTab('tab-findings');
-        focusLeadCardInSidepanel(lead.id);
-      };
-      item.addEventListener('click', onSelect);
-      item.addEventListener('keydown', (e: KeyboardEvent) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          onSelect();
-        }
-      });
-
-      list.appendChild(item);
-    }
-
-    container.appendChild(list);
+    container.replaceChildren(...top.map(row => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'recent-finding-item';
+      button.append(dashboardText('hygiene-sev-pill sev-' + row.severity, row.severity),
+        dashboardText('finding-host', row.host), dashboardText('recent-finding-title', row.title),
+        dashboardText('finding-reason', row.reason));
+      button.addEventListener('click', () => showFindings(row));
+      return button;
+    }));
   }
 
   // ── Attack Surface Graph Implementation ──────────────────────
   async function fetchAndRenderGraph(apexDomain: string, tabId: number | null): Promise<void> {
+    if (privateTab) return;
+    const epoch = pageEpoch;
     graphLoading.hidden = false;
     graphEmpty.hidden = true;
     apexDomainVal.textContent = apexDomain;
@@ -1699,15 +1978,17 @@ document.addEventListener('DOMContentLoaded', () => {
           : { type: 'REQUEST_GRAPH', apexDomain };
       const response = await sendToBackground(msg);
 
+      if (privateTab || epoch !== pageEpoch) return;
       if (response.type === 'GRAPH_RESPONSE' && response.graph !== undefined) {
         renderGraph(response.graph);
       } else {
         graphLoading.hidden = true;
         graphEmpty.hidden = false;
       }
-    } catch (err: unknown) {
+    } catch {
+      if (privateTab || epoch !== pageEpoch) return;
       graphLoading.hidden = true;
-      graphEmpty.textContent = `Failed to load graph: ${err instanceof Error ? err.message : String(err)}`;
+      graphEmpty.textContent = 'This view is unavailable. Reopen the panel and retry.';
       graphEmpty.hidden = false;
     }
   }
@@ -1716,15 +1997,8 @@ document.addEventListener('DOMContentLoaded', () => {
     graphLoading.hidden = true;
 
     const isEvaluation = Boolean(graph.isEvaluation ?? graph.isPro);
-    if (isEvaluation) {
-      tierBadge.textContent = 'Evaluation';
-      tierBadge.className = 'tier-badge evaluation';
-      evalBanner.hidden = true;
-    } else {
-      tierBadge.textContent = 'Standard';
-      tierBadge.className = 'tier-badge standard';
-      evalBanner.hidden = false;
-    }
+    evalBanner.hidden = isEvaluation;
+    fullSettings.syncModeVisuals(currentSettings);
 
     nodesCountVal.textContent = graph.nodes.length.toString();
     edgesCountVal.textContent = graph.edges.length.toString();
@@ -2037,10 +2311,19 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     const sevFilter = radarSeverityFilter.value;
-    const leadsToPlot = currentLeads.filter((l) => {
+    const leadsToPlot = radarLeads.filter((l) => {
       if (sevFilter === 'all') return true;
       return l.potential === sevFilter;
     });
+
+    radarSvgEl?.toggleAttribute('hidden', !leadsToPlot.length);
+    viewOverview.querySelector('.radar-legend')?.toggleAttribute('hidden', !leadsToPlot.length);
+    radarSeverityFilter.closest('.radar-filter-controls')?.toggleAttribute('hidden', !radarLeads.length);
+    const summary = getEl('radar-summary');
+    summary.hidden = !radarLeads.length;
+    summary.textContent = 'Showing ' + leadsToPlot.length + ' of ' + radarLeads.length +
+      (sevFilter === 'all' ? ' leads across all severities.' : ' leads filtered by ' + sevFilter + ' severity.');
+    updateRadarSweepState();
 
     const angleMap: Record<string, number> = {
       F1: 0,
@@ -2146,9 +2429,9 @@ document.addEventListener('DOMContentLoaded', () => {
         const textEl = emptyEl.querySelector<HTMLElement>('.radar-empty-text');
         if (textEl !== null) {
           textEl.textContent =
-            sevFilter !== 'all'
+            radarLeads.length > 0 && sevFilter !== 'all'
               ? `No ${sevFilter} leads to display. Try adjusting the severity filter.`
-              : 'No leads detected yet. Browse the target application to accumulate attack surface intelligence.';
+              : 'No leads to plot for this site.';
         }
         emptyEl.hidden = false;
       } else if (emptyEl !== null) {
@@ -2179,7 +2462,7 @@ document.addEventListener('DOMContentLoaded', () => {
       !viewOverview.hidden &&
       viewSettings.hidden &&
       document.visibilityState === 'visible';
-    const shouldRun = overviewVisible && radarInView && !isReducedMotionActive();
+    const shouldRun = overviewVisible && radarSvgEl?.hasAttribute('hidden') === false && radarInView && !isReducedMotionActive();
     radarSweepEl.style.animationPlayState = shouldRun ? 'running' : 'paused';
     radarSweepEl.classList.toggle('sweep-active', shouldRun);
   }
@@ -2204,44 +2487,88 @@ document.addEventListener('DOMContentLoaded', () => {
   updateRadarSweepState();
 
   // ── Leads View Filtering & Rendering ─────────────────────────
-  function getFilteredLeads(): Lead[] {
-    const q = leadsSearchInput.value.toLowerCase().trim();
-    const fam = leadsFilterFamily.value;
-    const tier = leadsFilterTier.value;
-    const scope = leadsFilterScope.value;
-    const newOnly = leadsFilterNewOnly.checked;
-    const chainOnly = leadsFilterChainOnly.checked;
+  function renderLeadStatusCounts(): void {
+    const counts = summarizeLeadStatuses(currentLeads);
+    leadsStatusCounts.textContent = `Active: ${counts.active} · Resolved: ${counts.resolved} · FP: ${counts.falsePositive}`;
+  }
 
-    return currentLeads
-      .filter((lead) => {
-        if (q.length > 0) {
-          const matchTitle = lead.title.toLowerCase().includes(q);
-          const matchRule = lead.ruleId.toLowerCase().includes(q);
-          const matchTag = lead.tags.some((t) => t.toLowerCase().includes(q));
-          if (!matchTitle && !matchRule && !matchTag) return false;
-        }
-        if (fam !== 'all' && lead.family !== fam) return false;
-        if (tier !== 'all' && lead.tier !== tier) return false;
-        if (scope !== 'all' && lead.scopeStatus !== scope) return false;
-        if (newOnly && lead.pinned === true) return false;
-        if (chainOnly && (!lead.chainIds || lead.chainIds.length === 0)) return false;
-        return true;
-      })
-      .sort((a, b) => {
-        if (a.pinned === true && b.pinned !== true) return -1;
-        if (b.pinned === true && a.pinned !== true) return 1;
-        const pOrder: Record<string, number> = { critical: 4, high: 3, medium: 2, low: 1, info: 0 };
-        const pa = pOrder[a.potential] ?? 0;
-        const pb = pOrder[b.potential] ?? 0;
-        if (pb !== pa) return pb - pa;
-        return b.timestamp - a.timestamp;
-      });
+  function getFilteredLeads(): Lead[] {
+    const requestedSortMode = (leadsSortMode.value || 'worker_priority') as LeadSortMode;
+    const sortMode = requestedSortMode === 'ml_advisory' && currentSettings.mlShadowEnabled !== true
+      ? 'worker_priority'
+      : requestedSortMode;
+    const statusFilter = (leadsFilterStatus.value || 'all') as LeadStatusFilter;
+    return filterAndSortLeads(currentLeads, {
+      query: leadsSearchInput.value,
+      family: leadsFilterFamily.value,
+      tier: leadsFilterTier.value,
+      scope: leadsFilterScope.value,
+      status: statusFilter,
+      newOnly: leadsFilterNewOnly.checked,
+      checkpoint: loadNoveltyCheckpoint(),
+      chainOnly: leadsFilterChainOnly.checked,
+      sortMode,
+    });
+  }
+
+  async function refreshLocalReviewSummary(): Promise<void> {
+    const requestId = ++reviewSummaryRequest;
+    const leadIds = currentLeads.map((lead) => lead.id);
+    const isIncognito = currentTabState?.isIncognito !== false;
+    const annotations = leadIds.length ? await TriageStore.getAnnotations(leadIds, { isIncognito }) : {};
+    if (requestId !== reviewSummaryRequest) return;
+
+    reviewAnnotationById.clear();
+    const totals: Record<ResearcherReviewState, number> = {
+      unreviewed: 0,
+      'needs-manual-verification': 0,
+      'verified-by-researcher': 0,
+      'not-reproducible': 0,
+      'not-a-finding': 0,
+    };
+    const byRule = new Map<string, number>();
+    for (const lead of currentLeads) {
+      const state = annotations[lead.id]?.state ?? 'unreviewed';
+      totals[state]++;
+      if (state !== 'unreviewed') {
+        reviewAnnotationById.set(lead.id, state);
+        byRule.set(lead.ruleId, (byRule.get(lead.ruleId) ?? 0) + 1);
+      }
+    }
+
+    const reviewed = currentLeads.length - totals.unreviewed;
+    reviewSummaryCounts.textContent =
+      `${reviewed} reviewed · ${totals['verified-by-researcher']} verified · ${totals['not-a-finding']} not a finding · ${totals['needs-manual-verification'] + totals['not-reproducible'] + totals.unreviewed} unresolved`;
+    const ruleSummary = [...byRule.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, 6)
+      .map(([ruleId, count]) => `${ruleId}: ${count}`);
+    reviewSummaryFamilies.textContent = ruleSummary.length > 0 ? `By rule: ${ruleSummary.join(' · ')}` : '';
+
+    spLeadsList.querySelectorAll<HTMLSelectElement>('.review-label-select').forEach((select) => {
+      const leadId = select.dataset.leadId;
+      if (leadId !== undefined) select.value = annotations[leadId]?.state ?? 'unreviewed';
+    });
   }
 
   function renderLeadsList(): void {
+    renderNoveltyCheckpointStatus();
+    renderLeadStatusCounts();
     renderMediaSection();
+    void refreshLocalReviewSummary();
+    const mlSortOption = leadsSortMode.querySelector<HTMLOptionElement>('option[value="ml_advisory"]');
+    if (mlSortOption !== null) mlSortOption.disabled = currentSettings.mlShadowEnabled !== true;
+    if (currentSettings.mlShadowEnabled !== true && leadsSortMode.value === 'ml_advisory') {
+      leadsSortMode.value = 'worker_priority';
+    }
     const filtered = getFilteredLeads();
-    const sig = leadsSignature(filtered);
+    focusedLeadId = resolveFocusedLeadId(filtered, focusedLeadId);
+    const checkpoint = loadNoveltyCheckpoint();
+    const noveltySig = checkpoint === null ? 'none' : `${checkpoint.size}:${filtered.map((l) => classifyLeadNovelty(l, checkpoint)).join(',')}`;
+    // Review controls capture the page identity. Identical rows from another
+    // navigation must never reuse a draft or its old save handler.
+    const reviewContext = JSON.stringify([activeTabId, activeOrigin, currentTabState?.navigationGeneration]);
+    const sig = `${reviewContext}|${leadsSortMode.value}|${leadsFilterStatus.value}|${noveltySig}|${leadsSignature(filtered)}`;
 
     const animateUnseenVisibleCards = (): void => {
       if (viewFindings.hidden || !viewSettings.hidden || isReducedMotionActive()) return;
@@ -2339,8 +2666,15 @@ document.addEventListener('DOMContentLoaded', () => {
     return state;
   }
 
+  const saveCoverage = getEl<HTMLButtonElement>('media-save-coverage');
+  saveCoverage.addEventListener('click', () => {
+    if (currentMediaCoverage?.enabled !== true) return;
+    downloadBlob(JSON.stringify(mediaCoverageReport(currentMediaCoverage), null, 2), 'aculyx-media-coverage.json', 'application/json');
+  });
+
   function renderMediaSection(): void {
     const cov = currentMediaCoverage;
+    saveCoverage.disabled = cov?.enabled !== true;
     if (cov !== null && cov.enabled === false) {
       mediaSection.hidden = true;
       return;
@@ -2358,13 +2692,10 @@ document.addEventListener('DOMContentLoaded', () => {
       const bareNote = cov.bareImageCount > 0 && !mediaShowAllToggle.checked
         ? ` · ${cov.bareImageCount} bare image reference(s) hidden under actionable view (enable "All observed resources" to inspect)`
         : '';
-      const overflowNote = cov.overflow.incomplete
-        ? ` · Overflow: dropped ${cov.overflow.droppedTotal} of ${cov.overflow.rawObserved} raw candidates by deterministic quota (retained ${cov.overflow.retainedTotal})`
-        : ` · Retained ${cov.overflow.retainedTotal} (raw ${cov.overflow.rawObserved}) · doc gen ${cov.documentGeneration}, route gen ${cov.routeGeneration}`;
-      const unsupportedNote = cov.unsupportedSources.length > 0
-        ? ` · Unsupported in V1: ${cov.unsupportedSources.join('; ')}`
+      const conflictNote = (cov.conflictingImageCount ?? 0) > 0
+        ? ` · ${cov.conflictingImageCount} conflicting image/document classification(s) flagged for separate review`
         : '';
-      mediaCoverageBanner.textContent = `Inventory v${cov.mediaSpecVersion}${overflowNote}${bareNote}${unsupportedNote}`;
+      mediaCoverageBanner.textContent = mediaCoverageText(cov) + bareNote + conflictNote;
       mediaCoverageBanner.hidden = false;
     } else {
       mediaCoverageBanner.hidden = true;
@@ -2389,6 +2720,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
       const card = document.createElement('div');
       card.className = `lead-card lead-card-${lead.potential}`;
+      card.id = 'media-issue-' + lead.id;
       if (dismissed) card.style.opacity = '0.68';
 
       const header = document.createElement('div');
@@ -2424,6 +2756,12 @@ document.addEventListener('DOMContentLoaded', () => {
       title.className = 'lead-title';
       title.textContent = lead.title;
       card.appendChild(title);
+
+      const priorityInfo = explainLeadPriority(lead, (lead.chainIds?.length ?? 0) > 0);
+      const prioEl = document.createElement('div');
+      prioEl.className = 'lead-priority-breakdown';
+      prioEl.textContent = priorityInfo.summary;
+      card.appendChild(prioEl);
 
       const urlBox = document.createElement('pre');
       urlBox.className = 'lead-evidence-preview';
@@ -2482,6 +2820,10 @@ document.addEventListener('DOMContentLoaded', () => {
       const actions = document.createElement('div');
       actions.className = 'lead-actions-row';
       const mediaDetailsEl = createEvidenceDetailsDisclosure(actions, lead, mediaIdx, 'media');
+      if (!dismissed) {
+        actions.appendChild(reportPreviewButton(lead));
+        actions.appendChild(datasetReviewSelect(lead));
+      }
       if (typeof obs.identity === 'string' && obs.identity.length > 0) {
         const dismissIdentity = obs.identity;
         const dismissBtn = document.createElement('button');
@@ -2500,6 +2842,23 @@ document.addEventListener('DOMContentLoaded', () => {
           });
         });
         actions.appendChild(dismissBtn);
+        if (obs.relationType !== undefined && obs.relationStrength !== 'none') {
+          const unlinkBtn = document.createElement('button');
+          unlinkBtn.type = 'button';
+          unlinkBtn.className = 'lead-btn';
+          unlinkBtn.textContent = 'Unlink relation';
+          unlinkBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            void sendToBackground({
+              type: 'MEDIA_DISMISS_ACTION',
+              action: 'detach_relation',
+              tabId: activeTabId ?? undefined,
+              topOrigin: lead.origin,
+              identity: dismissIdentity,
+            });
+          });
+          actions.appendChild(unlinkBtn);
+        }
       }
       card.appendChild(actions);
       if (mediaDetailsEl !== null) {
@@ -2514,6 +2873,8 @@ document.addEventListener('DOMContentLoaded', () => {
   leadsFilterFamily.addEventListener('change', renderLeadsList);
   leadsFilterTier.addEventListener('change', renderLeadsList);
   leadsFilterScope.addEventListener('change', renderLeadsList);
+  leadsFilterStatus.addEventListener('change', renderLeadsList);
+  leadsSortMode.addEventListener('change', renderLeadsList);
   leadsFilterNewOnly.addEventListener('change', renderLeadsList);
   leadsFilterChainOnly.addEventListener('change', renderLeadsList);
   mediaFilterClass.addEventListener('change', renderMediaSection);
@@ -2524,7 +2885,9 @@ document.addEventListener('DOMContentLoaded', () => {
     const card = document.createElement('div');
     card.className = `lead-card lead-card-${lead.potential}`;
     card.id = `sp-lead-card-${lead.id}`;
+    card.tabIndex = 0;
     if (lead.pinned === true) card.classList.add('lead-pinned');
+    if (focusedLeadId === lead.id) card.classList.add('focused-card');
 
     const mistVeil = document.createElement('span');
     mistVeil.className = 'lead-mist-veil';
@@ -2573,6 +2936,14 @@ document.addEventListener('DOMContentLoaded', () => {
       badgesLeft.appendChild(vBadge);
     }
 
+    const noveltyState = classifyLeadNovelty(lead, loadNoveltyCheckpoint());
+    if (noveltyState === 'new' || noveltyState === 'changed') {
+      const novBadge = document.createElement('span');
+      novBadge.className = `lead-scope-badge lead-novelty-${noveltyState}`;
+      novBadge.textContent = noveltyState === 'new' ? 'NEW' : 'CHANGED';
+      badgesLeft.appendChild(novBadge);
+    }
+
     header.appendChild(badgesLeft);
 
     const potDot = document.createElement('span');
@@ -2587,6 +2958,25 @@ document.addEventListener('DOMContentLoaded', () => {
     title.className = 'lead-title';
     title.textContent = lead.title;
     card.appendChild(title);
+
+    const priorityInfo = explainLeadPriority(lead, (lead.chainIds?.length ?? 0) > 0);
+    const prioEl = document.createElement('div');
+    prioEl.className = 'lead-priority-breakdown';
+    prioEl.textContent = priorityInfo.summary;
+    card.appendChild(prioEl);
+
+    const mlAssessment = lead.mlShadowAssessment;
+    if (currentSettings.mlShadowEnabled === true && mlAssessment?.status === 'scored') {
+      const mlAdvisory = document.createElement('div');
+      mlAdvisory.className = 'lead-priority-breakdown';
+      const band = mlAssessment.reviewPriority === 'elevated'
+        ? 'Elevated review order'
+        : mlAssessment.reviewPriority === 'standard'
+          ? 'Standard review order'
+          : 'Uncertain · standard ordering within the unscored group';
+      mlAdvisory.textContent = `Experimental ML advisory: ${band} · model ${mlAssessment.modelVersion}. Not a verdict or proof.`;
+      card.appendChild(mlAdvisory);
+    }
 
     // Evidence Preview
     if (lead.evidence !== undefined && typeof lead.evidence.preview === 'string' && lead.evidence.preview.length > 0) {
@@ -2609,16 +2999,43 @@ document.addEventListener('DOMContentLoaded', () => {
       card.appendChild(locLine);
     }
 
-    // Correlated Chain
+    // Correlated Chain (bounded neighbor summary + reversible local group split)
     if (lead.chainIds !== undefined && lead.chainIds.length > 0) {
       const chainLine = document.createElement('div');
       chainLine.className = 'lead-detail-line';
+      const isSplit = splitChainLeadIds.has(lead.id);
       const chainLabel = document.createElement('span');
       chainLabel.className = 'lead-detail-label';
-      chainLabel.textContent = '⛓ Correlated Chain: ';
+      chainLabel.textContent = isSplit ? '⛓ Chain grouping detached (local): ' : '⛓ Correlated Chain: ';
       chainLine.appendChild(chainLabel);
-      const chainVal = document.createTextNode(lead.chainIds.join(', '));
-      chainLine.appendChild(chainVal);
+
+      if (!isSplit) {
+        const summaries = buildChainLinkSummary(activeChains);
+        const linkSummary = summaries[lead.id];
+        const neighborText =
+          linkSummary !== undefined && linkSummary.neighborIds.length > 0
+            ? ` · ${linkSummary.neighborIds.slice(0, MAX_CHAIN_NEIGHBORS).length} peer(s)${linkSummary.omittedNeighborsCount > 0 ? ` (+${linkSummary.omittedNeighborsCount} omitted)` : ''}`
+            : '';
+        chainLine.appendChild(document.createTextNode(`${lead.chainIds.join(', ')}${neighborText} `));
+      } else {
+        chainLine.appendChild(document.createTextNode(`(${lead.chainIds.join(', ')}) `));
+      }
+
+      const splitBtn = document.createElement('button');
+      splitBtn.type = 'button';
+      splitBtn.className = 'lead-btn';
+      splitBtn.textContent = isSplit ? 'Undo split' : 'Split from group';
+      splitBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (splitChainLeadIds.has(lead.id)) {
+          splitChainLeadIds.delete(lead.id);
+        } else {
+          splitChainLeadIds.add(lead.id);
+        }
+        lastLeadsSig = '';
+        renderLeadsList();
+      });
+      chainLine.appendChild(splitBtn);
       card.appendChild(chainLine);
     }
 
@@ -2763,6 +3180,34 @@ document.addEventListener('DOMContentLoaded', () => {
       actions.appendChild(checkBtn);
     }
 
+    if (lead.ruleId === 'COR-001' && lead.verdict?.method === 'active') {
+      const harnessBtn = document.createElement('button');
+      harnessBtn.className = 'lead-btn';
+      harnessBtn.textContent = 'Generate CORS proof page';
+      harnessBtn.title = 'Download a local page that performs one credentialed request only after a manual click; response body is never read.';
+      harnessBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (!canExportItem(lead)) return;
+        const html = generateCorsProofHarness(lead.url);
+        if (html !== undefined) requestOutput(html, { name: 'aculyx-cors-proof.html', mime: 'text/html' }, () => canExportItem(lead));
+      });
+      actions.appendChild(harnessBtn);
+    }
+
+    if (lead.ruleId === 'END-003' && lead.tags.includes('graphql')) {
+      const graphqlBtn = document.createElement('button');
+      graphqlBtn.className = 'lead-btn';
+      graphqlBtn.textContent = 'Copy introspection cURL draft';
+      graphqlBtn.title = 'Copy fixed read-only introspection query draft; it is not sent by ACULYX and contains no credentials.';
+      graphqlBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (!canExportItem(lead)) return;
+        const command = generateGraphqlIntrospectionCurl(new URL('/graphql', lead.origin).toString());
+        if (command !== undefined) requestOutput(command, null, () => canExportItem(lead));
+      });
+      actions.appendChild(graphqlBtn);
+    }
+
     // Active self-check (only for leads that have a safe, read-only test)
     if (activeCapabilityOf(lead) !== 'none' && lead.verdict?.method !== 'active') {
       const verifyBtn = document.createElement('button');
@@ -2776,6 +3221,16 @@ document.addEventListener('DOMContentLoaded', () => {
       });
       actions.appendChild(verifyBtn);
     }
+
+    const compareBtn = document.createElement('button');
+    compareBtn.className = 'lead-btn';
+    compareBtn.textContent = 'A/B compare';
+    compareBtn.title = 'Manually compare two researcher-supplied Authorization contexts with sequential, read-only GET requests; exact target scope is rechecked.';
+    compareBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      void compareLeadAccounts(lead);
+    });
+    actions.appendChild(compareBtn);
 
     // Pin
     const pinBtn = document.createElement('button');
@@ -2794,28 +3249,59 @@ document.addEventListener('DOMContentLoaded', () => {
     const triageText =
       typeof lead.triageState === 'string' && lead.triageState.length > 0 ? lead.triageState : 'Triage';
     triageBtn.textContent = `🎯 ${triageText}`;
+    if (isFalsePositiveReason(lead.triageReason)) triageBtn.title = dispositionReasons[lead.triageReason];
     triageBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       void cycleTriageLead(lead);
     });
     actions.appendChild(triageBtn);
 
-    // Copy report
-    const reportBtn = document.createElement('button');
-    reportBtn.className = 'lead-btn';
-    reportBtn.textContent = '📄 Copy Report';
-    reportBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      const md = formatLeadsReportMarkdown([lead]);
-      void navigator.clipboard.writeText(md).then(() => {
-        const orig = reportBtn.textContent;
-        reportBtn.textContent = '✔ Copied!';
-        setTimeout(() => {
-          reportBtn.textContent = orig;
-        }, 1500);
+    const reviewSelect = document.createElement('select');
+    reviewSelect.className = 'lead-btn review-label-select';
+    reviewSelect.dataset.leadId = lead.id;
+    reviewSelect.setAttribute('aria-label', `Researcher review label for ${lead.ruleId}`);
+    reviewSelect.title = 'Local researcher label. It is separate from the automated finding verdict.';
+    const reviewOptions: Array<[ResearcherReviewState, string]> = [
+      ['unreviewed', 'Review label…'],
+      ['needs-manual-verification', 'Needs verification'],
+      ['verified-by-researcher', 'Verified by me'],
+      ['not-reproducible', 'Not reproducible'],
+      ['not-a-finding', 'Not a finding'],
+    ];
+    for (const [state, label] of reviewOptions) {
+      const option = document.createElement('option');
+      option.value = state;
+      option.textContent = label;
+      reviewSelect.appendChild(option);
+    }
+    reviewSelect.value = reviewAnnotationById.get(lead.id) ?? 'unreviewed';
+    reviewSelect.addEventListener('click', (event) => event.stopPropagation());
+    reviewSelect.addEventListener('change', () => {
+      const state = reviewSelect.value as ResearcherReviewState;
+      const isIncognito = currentTabState?.isIncognito !== false;
+      void (async () => {
+        if (state === 'unreviewed') {
+          await TriageStore.deleteAnnotation(lead.id, { isIncognito });
+          reviewAnnotationById.delete(lead.id);
+        } else {
+          const reason = state === 'not-a-finding' ? await chooseReviewReason(false) : null;
+          if (state === 'not-a-finding' && !isFalsePositiveReason(reason)) {
+            reviewSelect.value = reviewAnnotationById.get(lead.id) ?? 'unreviewed';
+            return;
+          }
+          const notes = isFalsePositiveReason(reason) ? dispositionReasons[reason] : undefined;
+          await TriageStore.setAnnotation(lead.id, state, notes, { isIncognito });
+          reviewAnnotationById.set(lead.id, state);
+        }
+        await refreshLocalReviewSummary();
+      })().catch(() => {
+        reviewSelect.value = reviewAnnotationById.get(lead.id) ?? 'unreviewed';
       });
     });
-    actions.appendChild(reportBtn);
+    actions.appendChild(reviewSelect);
+    actions.appendChild(datasetReviewSelect(lead));
+
+    actions.appendChild(reportPreviewButton(lead));
 
     // Copy cURL (Strictly in-scope GET requests without cookies)
     const curlBtn = document.createElement('button');
@@ -2825,13 +3311,13 @@ document.addEventListener('DOMContentLoaded', () => {
       curlBtn.title = 'Copy safe in-scope GET cURL command without cookies';
       curlBtn.addEventListener('click', (e) => {
         e.stopPropagation();
-        copySafeCurl(lead, curlBtn);
+        copySafeCurl(lead);
       });
     } else {
       curlBtn.disabled = true;
       curlBtn.style.opacity = '0.5';
       curlBtn.style.cursor = 'not-allowed';
-      curlBtn.title = 'cURL export only available for in-scope GET requests without cookies';
+      curlBtn.title = 'Copy requires a current, in-scope GET with a clean URL. Use the redacted report for private locations.';
     }
     actions.appendChild(curlBtn);
 
@@ -2842,7 +3328,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     card.addEventListener('click', () => {
-      selectedLeadIndex = index;
+      focusedLeadId = lead.id;
       document.querySelectorAll('#sp-leads-list .lead-card').forEach((c) => c.classList.remove('focused-card'));
       card.classList.add('focused-card');
     });
@@ -2874,7 +3360,7 @@ document.addEventListener('DOMContentLoaded', () => {
       detailsBtn.classList.add('btn-active');
     }
 
-    const detailsPanel = buildEvidenceDetailsElement(detailsId, evidenceModel, isExpanded);
+    const detailsPanel = buildEvidenceDetailsElement(detailsId, evidenceModel, isExpanded, lead);
 
     detailsBtn.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -2898,6 +3384,7 @@ document.addEventListener('DOMContentLoaded', () => {
     detailsId: string,
     model: EvidenceDetailsViewModel,
     isExpanded: boolean,
+    lead?: Lead,
   ): HTMLDivElement {
     const panel = document.createElement('div');
     panel.id = detailsId;
@@ -2905,6 +3392,61 @@ document.addEventListener('DOMContentLoaded', () => {
     panel.setAttribute('role', 'region');
     panel.setAttribute('aria-label', 'Evidence details');
     panel.hidden = !isExpanded;
+
+    if (lead !== undefined) {
+      const explain = lead.explain ?? getExplanationForRule(lead.ruleId);
+      const explainBox = document.createElement('div');
+      explainBox.className = 'lead-evidence-explain-box';
+      const facts: Array<[string, string]> = [
+        ['Observed', explain.observed],
+        ['Unverified', explain.notVerified],
+        ['Does not prove', lead.doesNotProve.length > 0 ? lead.doesNotProve.join('; ') : 'Exploitability or unauthorized access'],
+      ];
+      for (const [k, v] of facts) {
+        const line = document.createElement('div');
+        line.className = 'lead-evidence-detail-row';
+        const lbl = document.createElement('div');
+        lbl.className = 'lead-evidence-detail-label';
+        lbl.textContent = k;
+        const val = document.createElement('div');
+        val.className = 'lead-evidence-detail-value';
+        val.textContent = v;
+        line.appendChild(lbl);
+        line.appendChild(val);
+        explainBox.appendChild(line);
+      }
+
+      if (lead.mediaObservation?.classificationConflict === true || (lead.verdict?.missing.length ?? 0) > 0) {
+        const conflictNote = document.createElement('div');
+        conflictNote.className = 'lead-evidence-notice';
+        conflictNote.textContent =
+          lead.mediaObservation?.classificationConflict === true
+            ? 'Contradictory signal: observed MIME type disagrees with URL suffix; kept conservative.'
+            : `Missing confirmation: ${lead.verdict?.missing.join('; ') ?? ''}`;
+        explainBox.appendChild(conflictNote);
+      }
+
+      // Collapsible benign-first hypothesis challenge checklist
+      const challenge = document.createElement('details');
+      challenge.className = 'lead-challenge-box';
+      const challengeSummary = document.createElement('summary');
+      challengeSummary.textContent = 'Challenge hypothesis (rule out benign causes first)';
+      challenge.appendChild(challengeSummary);
+      const challengeBody = document.createElement('ul');
+      challengeBody.className = 'lead-challenge-list';
+      for (const checkText of [
+        `Common benign overlap: ${explain.likelyConfusions}`,
+        `Suggested safe check: ${explain.howToVerify}`,
+        `Scope boundary: ${lead.scopeStatus} (treat out-of-scope / unconfirmed items conservatively)`,
+      ]) {
+        const li = document.createElement('li');
+        li.textContent = checkText;
+        challengeBody.appendChild(li);
+      }
+      challenge.appendChild(challengeBody);
+      explainBox.appendChild(challenge);
+      panel.appendChild(explainBox);
+    }
 
     if (model.secretNotice !== undefined) {
       const notice = document.createElement('div');
@@ -2964,38 +3506,47 @@ document.addEventListener('DOMContentLoaded', () => {
       panel.appendChild(prov);
     }
 
+    if (lead !== undefined) {
+      const caseEvents = currentLeads
+        .filter((other) => other.ruleId === lead.ruleId && other.origin === lead.origin)
+        .sort((a, b) => b.timestamp - a.timestamp);
+      const bounded = caseEvents.slice(0, 20);
+      if (bounded.length > 0) {
+        const tl = document.createElement('details');
+        tl.className = 'lead-case-timeline';
+        const tlSum = document.createElement('summary');
+        tlSum.textContent = `Evidence timeline (${bounded.length}${caseEvents.length > 20 ? ` of ${caseEvents.length}` : ''} events)`;
+        tl.appendChild(tlSum);
+        const tlList = document.createElement('ul');
+        tlList.className = 'lead-challenge-list';
+        for (const ev of bounded) {
+          const li = document.createElement('li');
+          li.textContent = `${new Date(ev.timestamp).toLocaleTimeString()} · ${ev.sourceSensor} · ${ev.tier}`;
+          tlList.appendChild(li);
+        }
+        tl.appendChild(tlList);
+        panel.appendChild(tl);
+      }
+    }
+
     return panel;
   }
 
   function isSafeCurlLead(lead: Lead): boolean {
-    if (lead.scopeStatus !== 'in-scope') return false;
-    if (typeof lead.url !== 'string') return false;
-    // Reject newlines and null bytes
-    if (/[\r\n\0]/.test(lead.url)) return false;
-    try {
-      const parsed = new URL(lead.url);
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
-    } catch {
-      return false;
-    }
+    if (currentTabState?.tabId !== activeTabId || currentTabState?.isIncognito !== false ||
+        lead.scopeStatus !== 'in-scope' || !currentLeads.includes(lead) || !isCleanClipboardLocation(lead.url)) return false;
     const leadMethod = (lead as unknown as { method?: string }).method;
-    if (leadMethod !== undefined && leadMethod.toUpperCase() !== 'GET') {
+    if (leadMethod !== undefined && (typeof leadMethod !== 'string' || leadMethod.toUpperCase() !== 'GET')) {
       return false;
     }
     return true;
   }
 
-  function copySafeCurl(lead: Lead, btn: HTMLButtonElement): void {
-    if (!isSafeCurlLead(lead)) return;
+  function copySafeCurl(lead: Lead): void {
+    if (!canExportItem(lead) || !isSafeCurlLead(lead)) return;
     const safeUrl = lead.url.replace(/'/g, "'\\''");
     const curlCmd = "curl -s -i '" + safeUrl + "'";
-    void navigator.clipboard.writeText(curlCmd).then(() => {
-      const orig = btn.textContent;
-      btn.textContent = '✔ Copied!';
-      setTimeout(() => {
-        btn.textContent = orig;
-      }, 1500);
-    });
+    requestOutput(curlCmd, null, () => canExportItem(lead) && isSafeCurlLead(lead));
   }
 
   function promptHunterConfirmation(
@@ -3228,7 +3779,65 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
+  function compareLeadAccounts(lead: Lead): void {
+    if (!isHunterModeActive(currentSettings)) {
+      fullSettings.openHunterActivationFlow();
+      return;
+    }
+    const dialog = getEl<HTMLDialogElement>('auth-compare-dialog');
+    const target = getEl<HTMLInputElement>('auth-compare-url');
+    const authA = getEl<HTMLInputElement>('auth-compare-a');
+    const authB = getEl<HTMLInputElement>('auth-compare-b');
+    const confirm = getEl<HTMLInputElement>('auth-compare-confirm');
+    const run = getEl<HTMLButtonElement>('auth-compare-run');
+    const result = getEl<HTMLElement>('auth-compare-result');
+    const clear = () => { target.value = ''; authA.value = ''; authB.value = ''; confirm.checked = false; run.disabled = true; };
+    target.value = lead.url;
+    result.hidden = true;
+    result.textContent = '';
+    const sync = () => { run.disabled = !confirm.checked || !target.value.trim() || !authA.value.trim() || !authB.value.trim(); };
+    const close = () => { clear(); if (dialog.open) dialog.close(); };
+    const onClose = () => { clear(); dialog.removeEventListener('close', onClose); };
+    const onRun = async () => {
+      if (run.disabled) return;
+      run.disabled = true;
+      result.hidden = false;
+      result.textContent = 'Sending two sequential GET requests with explicit Authorization headers…';
+      const targetUrl = target.value.trim();
+      const authorizationA = authA.value;
+      const authorizationB = authB.value;
+      try {
+        const pending = sendToBackground({ type: 'HUNTER_AUTH_COMPARE', targetUrl, authorizationA, authorizationB, confirmedByUser: true }) as Promise<import('../shared/messaging').HunterAuthCompareResponse | undefined>;
+        authA.value = '';
+        authB.value = '';
+        const response = await pending;
+        result.textContent = JSON.stringify(response?.result ?? { status: 'inconclusive', note: 'No comparison result returned.' }, null, 2);
+      } catch {
+        result.textContent = 'Comparison failed. No response contents or credentials were retained.';
+      } finally {
+        authA.value = '';
+        authB.value = '';
+        run.textContent = 'Send two GET requests';
+        run.disabled = true;
+      }
+    };
+    getEl<HTMLButtonElement>('auth-compare-close').onclick = close;
+    getEl<HTMLButtonElement>('auth-compare-cancel').onclick = close;
+    target.oninput = sync;
+    authA.oninput = sync;
+    authB.oninput = sync;
+    confirm.onchange = sync;
+    run.onclick = () => { void onRun(); };
+    dialog.addEventListener('close', onClose);
+    dialog.showModal();
+    target.focus();
+  }
+
   async function verifyLeadActively(lead: Lead, btn: HTMLButtonElement): Promise<void> {
+    if (!isHunterModeActive(currentSettings)) {
+      fullSettings.openHunterActivationFlow();
+      return;
+    }
     const plan = planActiveProbe(lead);
     if (!plan) return;
     const ok = await promptHunterConfirmation(plan);
@@ -3246,6 +3855,8 @@ document.addEventListener('DOMContentLoaded', () => {
           maxRequests: plan.maxRequests,
           method: plan.method,
           testOrigins: plan.testOrigins ? [...plan.testOrigins] : undefined,
+          probePaths: plan.probePaths ? [...plan.probePaths] : undefined,
+          requestBody: plan.requestBody,
           credentials: plan.credentials,
           redirect: plan.redirect,
         },
@@ -3325,14 +3936,21 @@ document.addEventListener('DOMContentLoaded', () => {
 
   async function togglePinLead(lead: Lead): Promise<void> {
     const newPinned = lead.pinned !== true;
-    lead.pinned = newPinned;
-    await sendToBackground({
-      type: 'LEAD_ACTION',
+    if (activeTabId === null || !currentLeads.includes(lead)) return;
+    const epoch = pageEpoch;
+    const reply = await sendToBackground({
+      type: 'LEAD_ACTION', tabId: activeTabId,
       leadId: lead.id,
       action: newPinned ? 'pin' : 'unpin',
       pinned: newPinned,
       origin: activeOrigin,
-    });
+    }).catch(() => undefined);
+    if (epoch !== pageEpoch) return;
+    if (reply?.type !== 'LEAD_ACTION_RESPONSE' || !reply.success) {
+      await fetchLeads();
+      return;
+    }
+    lead.pinned = newPinned;
     renderLeadsList();
   }
 
@@ -3340,15 +3958,26 @@ document.addEventListener('DOMContentLoaded', () => {
     const states: Array<NonNullable<Lead['triageState']>> = ['open', 'triaged', 'false_positive', 'resolved'];
     const currentIdx = states.indexOf(lead.triageState ?? 'open');
     const nextIdx = (currentIdx + 1) % states.length;
-    const nextState = states[nextIdx] ?? 'open';
+    let nextState = states[nextIdx] ?? 'open';
+    let triageReason: FalsePositiveReason | undefined;
+    if (nextState === 'false_positive') {
+      const choice = await chooseReviewReason(true);
+      if (choice === null) return;
+      if (choice === 'resolved') nextState = choice;
+      else triageReason = choice;
+    }
+    if (activeTabId === null || !currentLeads.includes(lead)) return;
+    const epoch = pageEpoch;
+    const reply = await sendToBackground({
+      type: 'LEAD_ACTION', tabId: activeTabId, leadId: lead.id, action: 'triage', triageState: nextState, triageReason, origin: activeOrigin,
+    }).catch(() => undefined);
+    if (reply?.type !== 'LEAD_ACTION_RESPONSE' || !reply.success) {
+      await fetchLeads();
+      return;
+    }
+    if (epoch !== pageEpoch) return;
     lead.triageState = nextState;
-    await sendToBackground({
-      type: 'LEAD_ACTION',
-      leadId: lead.id,
-      action: 'triage',
-      triageState: nextState,
-      origin: activeOrigin,
-    });
+    lead.triageReason = triageReason;
     renderLeadsList();
   }
 
@@ -3366,7 +3995,7 @@ document.addEventListener('DOMContentLoaded', () => {
   // ── Leads Exports ────────────────────────────────────────────
   exportLeadsMdBtn.addEventListener('click', () => {
     const combined = [...getFilteredLeads(), ...getFilteredMediaLeads(true)];
-    const md = formatLeadsReportMarkdown(combined);
+    const md = formatLeadsReportMarkdown(combined, currentMediaCoverage);
     downloadBlob(md, `aculyx-leads-${Date.now()}.md`, 'text/markdown');
   });
 
@@ -3378,11 +4007,109 @@ document.addEventListener('DOMContentLoaded', () => {
 
   exportLeadsSarifBtn.addEventListener('click', () => {
     const combined = [...getFilteredLeads(), ...getFilteredMediaLeads(true)];
-    const sarif = formatLeadsReportSarif(combined);
+    const sarif = formatLeadsReportSarif(combined, currentMediaCoverage);
     downloadBlob(sarif, `aculyx-leads-${Date.now()}.sarif`, 'application/sarif+json');
   });
 
+  exportLeadsCsvBtn.addEventListener('click', () => {
+    const combined = [...getFilteredLeads(), ...getFilteredMediaLeads(true)];
+    const csv = formatLeadsReportCsv(combined);
+    downloadBlob(csv, `aculyx-leads-${Date.now()}.csv`, 'text/csv;charset=utf-8');
+  });
+
+  exportPostmanBtn.addEventListener('click', () => {
+    const collection = generateObservedPostmanCollection(currentLeads);
+    downloadBlob(collection, `aculyx-observed-endpoints-${Date.now()}.postman_collection.json`, 'application/json');
+  });
+
+  const harDialog = getEl<HTMLDialogElement>('har-preview');
+  const harPreview = getEl<HTMLElement>('har-preview-text');
+  const saveHar = getEl<HTMLButtonElement>('save-har');
+  let harSource: TabState | null = null;
+  getEl<HTMLButtonElement>('preview-har').addEventListener('click', () => {
+    harSource = currentTabState;
+    harDialog.returnValue = '';
+    const allowed = canExportPage() && harSource !== null && harSource.tabId === activeTabId && harSource.isIncognito === false;
+    const har = allowed && harSource !== null ? exportNavigationHar(harSource.hops, chrome.runtime.getManifest().version, harSource.scoreVersion) : null;
+    saveHar.disabled = har === null || har.log.entries.length === 0;
+    harPreview.textContent = har !== null && har.log.entries.length > 0 ? JSON.stringify(har, null, 2) : 'No eligible navigation hops for this tab.';
+    harDialog.showModal();
+  });
+  harDialog.addEventListener('close', () => {
+    if (harDialog.returnValue === 'save' && !saveHar.disabled && harSource === currentTabState &&
+        harSource?.tabId === activeTabId && harSource?.isIncognito === false) {
+      savePreviewedFile(harPreview.textContent ?? '', 'aculyx-navigation.har', 'application/json');
+    }
+    harPreview.textContent = '';
+    harSource = null;
+  });
+
+  const outputDialog = getEl<HTMLDialogElement>('output-review');
+  const outputText = getEl<HTMLElement>('output-content');
+  const outputConfirm = getEl<HTMLButtonElement>('output-confirm');
+  const outputStatus = getEl<HTMLElement>('output-status');
+  let pendingOutput: (() => void) | null = null;
+  function cancelOutput(): void {
+    pendingOutput = null;
+    outputText.textContent = '';
+    outputStatus.textContent = '';
+    if (outputDialog.open) outputDialog.close();
+  }
+  outputDialog.addEventListener('close', () => { if (!outputDialog.open) cancelOutput(); });
+  outputConfirm.addEventListener('click', () => { if (outputDialog.open) pendingOutput?.(); });
+
+  function requestOutput(content: string, file: { name: string; mime: string } | null, valid: () => boolean): void {
+    if (!canExportPage() || outputDialog.open || !valid()) return;
+    const epoch = pageEpoch;
+    const tab = activeTabId;
+    const origin = activeOrigin;
+    const isCoverage = file?.name === 'aculyx-media-coverage.json';
+    getEl('output-title').textContent = file ? 'Review ' + file.name : 'Review clipboard text';
+    getEl('output-warning').textContent = isCoverage
+      ? 'This file includes project counts and coverage limits. Check them before sharing.'
+      : 'Contains site and evidence data. Check identifiers, paths, names and free text. For less detail, preview a single minimized case instead.';
+    outputText.textContent = content;
+    outputText.scrollTop = 0;
+    outputConfirm.textContent = file ? 'Save file' : 'Copy text';
+    outputConfirm.disabled = false;
+    outputStatus.textContent = '';
+    const confirm = (): void => {
+      if (epoch !== pageEpoch || tab !== activeTabId || origin !== activeOrigin || !canExportPage() ||
+          !valid() || outputText.textContent !== content) {
+        outputText.textContent = '';
+        outputConfirm.disabled = true;
+        outputStatus.textContent = 'The page or its results changed. Close this preview and review the current output.';
+        return;
+      }
+      if (file) {
+        savePreviewedFile(content, file.name, file.mime);
+        cancelOutput();
+        return;
+      }
+      outputConfirm.disabled = true;
+      void navigator.clipboard.writeText(content).then(() => {
+        if (pendingOutput === confirm) cancelOutput();
+      }).catch(() => {
+        if (pendingOutput !== confirm) return;
+        outputConfirm.disabled = false;
+        outputStatus.textContent = 'Clipboard unavailable. Select the preview text to copy it.';
+      });
+    };
+    pendingOutput = confirm;
+    outputDialog.showModal();
+  }
+
   function downloadBlob(content: string, filename: string, mimeType: string): void {
+    const leads = currentLeads;
+    const media = currentMediaLeads;
+    const coverage = currentMediaCoverage;
+    const recon = currentRecon;
+    requestOutput(content, { name: filename, mime: mimeType }, () =>
+      leads === currentLeads && media === currentMediaLeads && coverage === currentMediaCoverage && recon === currentRecon);
+  }
+
+  function savePreviewedFile(content: string, filename: string, mimeType: string): void {
+    if (!canExportPage()) return;
     const blob = new Blob([content], { type: mimeType });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -3499,12 +4226,15 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // ── Recon View Implementation ────────────────────────────────
   async function fetchAndRenderRecon(): Promise<void> {
+    if (privateTab) return;
+    const epoch = pageEpoch;
     try {
       const res = (await sendToBackground({
         type: 'RECON_GET',
         origin: typeof activeOrigin === 'string' && activeOrigin.length > 0 ? activeOrigin : undefined,
       })) as { type?: string; memory?: ReconMemory } | undefined;
 
+      if (privateTab || epoch !== pageEpoch) return;
       if (typeof res === 'object' && res !== null && res.type === 'RECON_GET_RESPONSE' && res.memory) {
         currentRecon = res.memory;
         renderReconView();
@@ -3628,61 +4358,157 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
-  downloadWordlistBtn.addEventListener('click', () => {
-    const paramNames = currentRecon.params.map((p) => p.name);
+  downloadPathWordlistBtn.addEventListener('click', () => {
     const endpointPaths = currentRecon.endpoints.map((e) => e.path);
-    const list = generateNameOnlyWordlist(paramNames, endpointPaths);
-    downloadBlob(list, `aculyx-wordlist-${Date.now()}.txt`, 'text/plain');
+    const list = generateObservedPathWordlist(endpointPaths);
+    downloadBlob(list, `aculyx-ffuf-paths-${Date.now()}.txt`, 'text/plain');
   });
 
-  function promptGeneralConfirm(title: string, message: string): Promise<boolean> {
+  downloadParamWordlistBtn.addEventListener('click', () => {
+    const paramNames = currentRecon.params.map((p) => p.name);
+    const list = generateObservedParameterWordlist(paramNames);
+    downloadBlob(list, `aculyx-ffuf-params-${Date.now()}.txt`, 'text/plain');
+  });
+
+  function promptGeneralConfirm(title: string, message: string, actionLabel = 'Confirm', signal?: AbortSignal): Promise<boolean> {
     const dialog = getEl<HTMLDialogElement>('confirm-modal-dialog');
     const titleEl = getEl<HTMLElement>('confirm-modal-title');
     const msgEl = getEl<HTMLElement>('confirm-modal-message');
     const confirmBtn = getEl<HTMLButtonElement>('confirm-modal-confirm-btn');
+    const saveBtn = document.getElementById('confirm-modal-save-btn') as HTMLButtonElement | null;
     const cancelBtn = getEl<HTMLButtonElement>('confirm-modal-cancel-btn');
     const closeBtn = document.getElementById('confirm-modal-close-btn');
 
     titleEl.textContent = title;
     msgEl.textContent = message;
+    if (saveBtn) saveBtn.hidden = true;
+    confirmBtn.textContent = actionLabel;
+    cancelBtn.textContent = 'Cancel';
 
     return new Promise<boolean>((resolve) => {
+      const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       let resolved = false;
 
-      const cleanup = () => {
+      const restoreOpenerFocus = () => {
+        if (opener && opener.isConnected) {
+          opener.focus();
+        }
+      };
+
+      const cleanup = (restoreFocus: boolean) => {
         confirmBtn.removeEventListener('click', onConfirm);
         cancelBtn.removeEventListener('click', onCancel);
         closeBtn?.removeEventListener('click', onCancel);
         dialog.removeEventListener('close', onClose);
+        signal?.removeEventListener('abort', onCancel);
+        msgEl.textContent = '';
         if (dialog.open) {
           dialog.close();
+        }
+        if (restoreFocus) {
+          restoreOpenerFocus();
         }
       };
 
       const onConfirm = () => {
         if (resolved) return;
         resolved = true;
-        cleanup();
+        cleanup(false);
         resolve(true);
       };
 
       const onCancel = () => {
         if (resolved) return;
         resolved = true;
-        cleanup();
+        cleanup(true);
         resolve(false);
       };
 
       const onClose = () => {
         if (resolved) return;
         resolved = true;
-        cleanup();
+        cleanup(true);
         resolve(false);
       };
 
       confirmBtn.addEventListener('click', onConfirm);
       cancelBtn.addEventListener('click', onCancel);
       closeBtn?.addEventListener('click', onCancel);
+      dialog.addEventListener('close', onClose);
+
+      signal?.addEventListener('abort', onCancel, { once: true });
+      dialog.showModal();
+    });
+  }
+
+  function promptUnsavedSettings(): Promise<'save' | 'discard' | 'stay'> {
+    const dialog = getEl<HTMLDialogElement>('confirm-modal-dialog');
+    const titleEl = getEl<HTMLElement>('confirm-modal-title');
+    const msgEl = getEl<HTMLElement>('confirm-modal-message');
+    const confirmBtn = getEl<HTMLButtonElement>('confirm-modal-confirm-btn');
+    const saveBtn = document.getElementById('confirm-modal-save-btn') as HTMLButtonElement | null;
+    const cancelBtn = getEl<HTMLButtonElement>('confirm-modal-cancel-btn');
+    const closeBtn = document.getElementById('confirm-modal-close-btn');
+
+    titleEl.textContent = 'Discard Unsaved Settings?';
+    msgEl.textContent = 'You have unsaved changes in Settings. Save your changes, discard them, or stay here?';
+    if (saveBtn) saveBtn.hidden = false;
+    confirmBtn.textContent = 'Discard';
+    cancelBtn.textContent = 'Stay';
+
+    return new Promise<'save' | 'discard' | 'stay'>((resolve) => {
+      const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      let resolved = false;
+
+      const cleanup = (restoreFocus: boolean) => {
+        saveBtn?.removeEventListener('click', onSave);
+        confirmBtn.removeEventListener('click', onDiscard);
+        cancelBtn.removeEventListener('click', onStay);
+        closeBtn?.removeEventListener('click', onStay);
+        dialog.removeEventListener('close', onClose);
+        if (saveBtn) saveBtn.hidden = true;
+        confirmBtn.textContent = 'Confirm';
+        cancelBtn.textContent = 'Cancel';
+        if (dialog.open) {
+          dialog.close();
+        }
+        if (restoreFocus && opener && opener.isConnected) {
+          opener.focus();
+        }
+      };
+
+      const onSave = () => {
+        if (resolved) return;
+        resolved = true;
+        cleanup(false);
+        resolve('save');
+      };
+
+      const onDiscard = () => {
+        if (resolved) return;
+        resolved = true;
+        cleanup(false);
+        resolve('discard');
+      };
+
+      const onStay = () => {
+        if (resolved) return;
+        resolved = true;
+        cleanup(true);
+        resolve('stay');
+      };
+
+      const onClose = () => {
+        if (resolved) return;
+        resolved = true;
+        cleanup(true);
+        resolve('stay');
+      };
+
+      saveBtn?.addEventListener('click', onSave);
+      confirmBtn.addEventListener('click', onDiscard);
+      cancelBtn.addEventListener('click', onStay);
+      closeBtn?.addEventListener('click', onStay);
       dialog.addEventListener('close', onClose);
 
       dialog.showModal();
@@ -3965,6 +4791,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // ── Command Palette Implementation ───────────────────────────
   function openCommandPalette(): void {
+    if (document.querySelector('dialog[open]')) return;
     if (typeof cmdPaletteDialog.showModal === 'function') {
       cmdPaletteDialog.showModal();
     } else {
@@ -3985,6 +4812,13 @@ document.addEventListener('DOMContentLoaded', () => {
 
   paletteOpenBtn.addEventListener('click', openCommandPalette);
   cmdPaletteCloseBtn.addEventListener('click', closeCommandPalette);
+  cmdPaletteDialog.addEventListener('close', () => {
+    if (cmdPaletteDialog.open) return;
+    cmdPaletteInput.value = '';
+    cmdPaletteInput.removeAttribute('aria-activedescendant');
+    cmdPaletteResults.replaceChildren();
+    getEl('cmd-palette-status').textContent = '';
+  });
 
   cmdPaletteDialog.addEventListener('click', (e) => {
     if (e.target === cmdPaletteDialog) {
@@ -4051,18 +4885,28 @@ document.addEventListener('DOMContentLoaded', () => {
       { title: 'Export Leads Report (Markdown)', action: () => exportLeadsMdBtn.click(), shortcut: 'MD' },
       { title: 'Export Leads Report (JSON)', action: () => exportLeadsJsonBtn.click(), shortcut: 'JSON' },
       { title: 'Export Leads Report (SARIF)', action: () => exportLeadsSarifBtn.click(), shortcut: 'SARIF' },
-      { title: 'Download Recon Wordlist (.txt)', action: () => downloadWordlistBtn.click(), shortcut: 'TXT' },
+      { title: 'Export observed paths (Postman)', action: () => exportPostmanBtn.click(), shortcut: 'POSTMAN' },
+      { title: 'Download ffuf Path Wordlist', action: () => downloadPathWordlistBtn.click(), shortcut: 'PATHS' },
+      { title: 'Download ffuf Parameter Names', action: () => downloadParamWordlistBtn.click(), shortcut: 'PARAMS' },
       { title: 'Reset Recon Memory', action: () => resetReconBtn.click(), shortcut: 'Clear' },
+      { title: 'Open Full Settings', action: () => { void openFullSettings(); }, shortcut: 'Settings' },
+      { title: 'Manage Scope & Bug-Bounty Profiles', action: () => { void openFullSettings('scope'); }, shortcut: 'Scope' },
     ];
 
-    const matched = commands.filter((c) => c.title.toLowerCase().includes(filter.toLowerCase()));
+    const query = filter.trim().toLowerCase();
+    const matched = commands.filter(c => c.title.toLowerCase().includes(query));
+    cmdPaletteInput.removeAttribute('aria-activedescendant');
+    getEl('cmd-palette-status').textContent = matched.length ? '' : 'No matching commands.';
 
     for (let i = 0; i < matched.length; i++) {
       const cmd = matched[i];
       if (!cmd) continue;
       const li = document.createElement('li');
       li.className = `cmd-palette-item ${i === 0 ? 'selected' : ''}`;
+      li.id = 'palette-option-' + i;
       li.setAttribute('role', 'option');
+      li.setAttribute('aria-selected', String(i === 0));
+      if (i === 0) cmdPaletteInput.setAttribute('aria-activedescendant', li.id);
 
       const titleSpan = document.createElement('span');
       titleSpan.textContent = cmd.title;
@@ -4077,7 +4921,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
       li.addEventListener('click', () => {
         closeCommandPalette();
-        cmd.action();
+        if (viewSettings.hidden) cmd.action();
+        else void fullSettings.closeIfCleanOrPrompt().then(() => {
+          if (viewSettings.hidden) cmd.action();
+        });
       });
 
       cmdPaletteResults.appendChild(li);
@@ -4088,33 +4935,60 @@ document.addEventListener('DOMContentLoaded', () => {
     renderPaletteResults(cmdPaletteInput.value);
   });
 
-  cmdPaletteInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
-      const selected = cmdPaletteResults.querySelector<HTMLElement>('.cmd-palette-item.selected');
-      if (selected !== null) {
-        selected.click();
-      }
+  cmdPaletteInput.addEventListener('keydown', event => {
+    if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+    const selected = cmdPaletteResults.querySelector<HTMLElement>('[aria-selected="true"]');
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      selected?.click();
+      return;
     }
+    if (!selected || (event.key !== 'ArrowUp' && event.key !== 'ArrowDown')) return;
+    event.preventDefault();
+    const next = event.key === 'ArrowDown' ?
+      selected.nextElementSibling ?? cmdPaletteResults.firstElementChild :
+      selected.previousElementSibling ?? cmdPaletteResults.lastElementChild;
+    if (!next) return;
+    selected.classList.remove('selected');
+    selected.setAttribute('aria-selected', 'false');
+    next.classList.add('selected');
+    next.setAttribute('aria-selected', 'true');
+    cmdPaletteInput.setAttribute('aria-activedescendant', next.id);
+    next.scrollIntoView({ block: 'nearest' });
   });
 
-  // ── Keyboard Shortcuts (Ctrl+K, j/k, p, v) ────────────────────
-  function updateSelectedLeadCard(filtered: Lead[]): void {
+  // ── Keyboard Shortcuts (Ctrl+K, j/k, Enter/o, r, p, v) ──────────
+  function updateSelectedLeadCard(filtered: Lead[]): Lead | undefined {
+    const prevFocusedId = focusedLeadId;
     const cards = document.querySelectorAll<HTMLElement>('#sp-leads-list .lead-card');
     cards.forEach((c) => c.classList.remove('focused-card'));
-    const targetLead = filtered[selectedLeadIndex];
+    focusedLeadId = resolveFocusedLeadId(filtered, focusedLeadId);
+    if (prevFocusedId !== null && prevFocusedId !== focusedLeadId) {
+      document.querySelectorAll<HTMLElement>(`.lead-dataset-review[data-lead-id="${CSS.escape(prevFocusedId)}"]`).forEach((form) => {
+        form.dispatchEvent(new CustomEvent('aculyx-reset-review-form'));
+      });
+    }
+    const targetLead = filtered.find((l) => l.id === focusedLeadId);
     if (targetLead) {
       const el = document.getElementById(`sp-lead-card-${targetLead.id}`);
       if (el) {
         el.classList.add('focused-card');
         el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        leadsA11yStatus.textContent = `Focused ${targetLead.ruleId}: ${targetLead.title}`;
       }
     }
+    return targetLead;
   }
 
   document.addEventListener('keydown', (e) => {
+    if (document.querySelector('dialog[open]') !== null) return;
     if (e.key === 'Escape' && !viewSettings.hidden) {
+      if (fullSettings.closeActiveGlossary(true)) {
+        e.preventDefault();
+        return;
+      }
       e.preventDefault();
-      void handleCloseSettings();
+      void fullSettings.closeIfCleanOrPrompt();
       return;
     }
 
@@ -4150,7 +5024,8 @@ document.addEventListener('DOMContentLoaded', () => {
       return;
     }
 
-    if (cmdPaletteDialog.open) return;
+    if (e.defaultPrevented || e.isComposing || e.ctrlKey || e.altKey || e.metaKey ||
+        !viewSettings.hidden || cmdPaletteDialog.open) return;
 
     const currentTabEl = document.querySelector('.nav-tab.active');
     if (currentTabEl?.id !== 'tab-findings') return;
@@ -4158,30 +5033,43 @@ document.addEventListener('DOMContentLoaded', () => {
     const filtered = getFilteredLeads();
     if (filtered.length === 0) return;
 
+    const focusedLead = filtered.find((l) => l.id === focusedLeadId);
+
     if (e.key === 'j') {
       e.preventDefault();
-      selectedLeadIndex = Math.min(filtered.length - 1, selectedLeadIndex + 1);
+      focusedLeadId = stepFocusedLeadId(filtered, focusedLeadId, 1);
       updateSelectedLeadCard(filtered);
     } else if (e.key === 'k') {
       e.preventDefault();
-      selectedLeadIndex = Math.max(0, selectedLeadIndex - 1);
+      focusedLeadId = stepFocusedLeadId(filtered, focusedLeadId, -1);
       updateSelectedLeadCard(filtered);
-    } else if (e.key === 'p') {
-      e.preventDefault();
-      if (selectedLeadIndex >= 0 && selectedLeadIndex < filtered.length) {
-        const lead = filtered[selectedLeadIndex];
-        if (lead) {
-          void togglePinLead(lead);
-        }
+    } else if (
+      (e.key === 'o' || (e.key === 'Enter' && (!activeEl || activeEl.tagName !== 'BUTTON'))) &&
+      focusedLead !== undefined
+    ) {
+      const cardEl = document.getElementById(`sp-lead-card-${focusedLead.id}`);
+      const toggleBtn = cardEl?.querySelector<HTMLButtonElement>('.lead-evidence-toggle');
+      if (toggleBtn) {
+        e.preventDefault();
+        toggleBtn.click();
+        const expanded = toggleBtn.getAttribute('aria-expanded') === 'true';
+        leadsA11yStatus.textContent = expanded
+          ? `Expanded details for ${focusedLead.ruleId}`
+          : `Collapsed details for ${focusedLead.ruleId}`;
       }
-    } else if (e.key === 'v') {
+    } else if (e.key === 'r' && focusedLead !== undefined) {
       e.preventDefault();
-      if (selectedLeadIndex >= 0 && selectedLeadIndex < filtered.length) {
-        const lead = filtered[selectedLeadIndex];
-        if (lead) {
-          void cycleTriageLead(lead);
-        }
-      }
+      const cardEl = document.getElementById(`sp-lead-card-${focusedLead.id}`);
+      openFindingReportPreview(focusedLead, (activeEl instanceof HTMLElement ? activeEl : cardEl));
+      leadsA11yStatus.textContent = `Opened report preview for ${focusedLead.ruleId}`;
+    } else if (e.key === 'p' && focusedLead !== undefined) {
+      e.preventDefault();
+      void togglePinLead(focusedLead);
+    } else if (e.key === 'v' && focusedLead !== undefined) {
+      e.preventDefault();
+      void cycleTriageLead(focusedLead);
     }
   });
+
+  void initialiseDashboard().then(listenForSettings).catch(shortcutFailure);
 });

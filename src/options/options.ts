@@ -9,14 +9,23 @@
  */
 
 import type { Settings, Severity, ScopeProfile } from '../shared/types';
-import { SettingsService, normalizeCookieList, resolveCookieOverlaps } from '../shared/settings';
+import { SettingsService, migrateSettings, normalizeCookieList, resolveCookieOverlaps } from '../shared/settings';
+import { cookieListHasValues, parseDeletionOrigin } from '../shared/settings-inputs';
+import {
+  reconcileEditor,
+  describeSettingsConflict,
+  validateMaxHistoryInput,
+  validateRetentionDaysInput,
+} from '../shared/settings-patch';
 import { PermissionsService } from '../background/permissions';
 import { LocalStorage } from '../shared/storage';
+import { bindReviewControls } from '../shared/reporting/review-controls';
 import { sendToBackground } from '../shared/messaging';
-import { SEVERITY_ORDER, DEFAULT_SETTINGS } from '../shared/constants';
+import { SEVERITY_ORDER, DEFAULT_SETTINGS, STORAGE_KEYS } from '../shared/constants';
 import { applyAppearance } from '../shared/appearance';
 import { TriageStore } from '../shared/reporting';
 import { validateScopeRule } from '../shared/scope/validate';
+import { mountGlossaryButtons, closeActiveGlossaryPopover } from '../shared/glossary-ui';
 
 /* ── Canonical severity values ───────────────────────────────────── */
 const ALL_SEVERITIES: Severity[] = [...SEVERITY_ORDER];
@@ -25,6 +34,7 @@ const ALL_SEVERITIES: Severity[] = [...SEVERITY_ORDER];
 let modeRadios: NodeListOf<HTMLInputElement>;
 let severityCheckboxes: NodeListOf<HTMLInputElement>;
 let retainDaysInput: HTMLInputElement;
+let retainNoLimitInput: HTMLInputElement;
 let maxHistoryInput: HTMLInputElement;
 let alwaysSensitiveInput: HTMLTextAreaElement;
 let alwaysIgnoreInput: HTMLTextAreaElement;
@@ -75,6 +85,9 @@ let initialAppearance = {
 let workingOrigins: string[] = [];
 let workingScopeProfiles: ScopeProfile[] = [];
 let workingActiveScopeProfileId: string | null = null;
+let loadedOperatingMode: Settings['operatingMode'] = 'normal';
+let loadedBaseline: Settings = migrateSettings({ ...DEFAULT_SETTINGS });
+let loadedResetGen = 0;
 let initialSettingsSnapshot: string = '';
 let isDirty = false;
 
@@ -87,6 +100,7 @@ document.addEventListener('DOMContentLoaded', () => {
   modeRadios           = document.querySelectorAll<HTMLInputElement>('input[name="monitoringMode"]');
   severityCheckboxes   = document.querySelectorAll<HTMLInputElement>('input[name="severity"]');
   retainDaysInput      = getEl<HTMLInputElement>('retain-history-days');
+  retainNoLimitInput   = getEl<HTMLInputElement>('retain-no-limit');
   maxHistoryInput      = getEl<HTMLInputElement>('max-history-per-origin');
   alwaysSensitiveInput = getEl<HTMLTextAreaElement>('always-sensitive');
   alwaysIgnoreInput    = getEl<HTMLTextAreaElement>('always-ignore');
@@ -138,6 +152,13 @@ document.addEventListener('DOMContentLoaded', () => {
   wireTriageManagement();
   wireScopeManagement();
   wireLeadsAndReconManagement();
+  mountGlossaryButtons(document);
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && closeActiveGlossaryPopover(true)) {
+      e.preventDefault();
+    }
+  });
 
   // Version badge
   if (typeof chrome !== 'undefined' && typeof chrome.runtime !== 'undefined') {
@@ -149,6 +170,16 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   void loadAndPopulate();
+
+  if (typeof chrome !== 'undefined' && chrome.storage?.onChanged !== undefined) {
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== 'local' || !(STORAGE_KEYS.SETTINGS in changes)) return;
+      const newVal = changes[STORAGE_KEYS.SETTINGS]?.newValue as Settings | undefined;
+      if (newVal !== undefined) {
+        applyRemoteSettingsUpdate(newVal);
+      }
+    });
+  }
 
   // Guard browser-level reload / close when unsaved changes exist
   window.addEventListener('beforeunload', (e) => {
@@ -411,7 +442,10 @@ async function loadAndPopulate(): Promise<void> {
   }
 
   // History
-  retainDaysInput.value = String(settings.retainHistoryDays);
+  const retainDays = settings.retainHistoryDays;
+  retainNoLimitInput.checked = retainDays === 0;
+  retainDaysInput.disabled = retainDays === 0;
+  retainDaysInput.value = retainDays === 0 ? '' : String(retainDays);
   maxHistoryInput.value = String(settings.maxHistoryPerOrigin ?? DEFAULT_SETTINGS.maxHistoryPerOrigin);
   alwaysSensitiveInput.value = settings.sensitiveCookieNames.join(', ');
   alwaysIgnoreInput.value = settings.ignoredCookieNames.join(', ');
@@ -454,10 +488,12 @@ async function loadAndPopulate(): Promise<void> {
   // Leads & Recon
   leadsEnabledToggle.checked = Boolean(settings.leadsEnabled);
   deepModeToggle.checked = Boolean(settings.deepModeEnabled);
-  hunterEnabledToggle.checked = Boolean(settings.hunterConfig?.enabled);
+  loadedOperatingMode =
+    settings.operatingMode === 'hunter' && settings.hunterConfig?.enabled === true ? 'hunter' : 'normal';
+  hunterEnabledToggle.checked = loadedOperatingMode === 'hunter';
   credentialLivenessToggle.checked = Boolean(settings.credentialLivenessEnabled);
   mediaDetectionEnabledToggle.checked = settings.mediaDetectionEnabled !== false;
-  mlShadowEnabledToggle.checked = settings.mlShadowEnabled !== false;
+  mlShadowEnabledToggle.checked = settings.mlShadowEnabled === true;
   hunterUserAgent.value = settings.hunterConfig?.customUserAgent ?? '';
   hunterMaxRps.value = String(settings.hunterConfig?.maxRequestsPerSecond ?? 1);
   if (settings.hunterConfig?.customHeaders) {
@@ -471,10 +507,85 @@ async function loadAndPopulate(): Promise<void> {
   // Populate home view
   await refreshHomeView();
 
+  loadedBaseline = migrateSettings(settings);
+  loadedResetGen = typeof settings.resetGeneration === 'number' ? settings.resetGeneration : 0;
+
   // Snapshot for dirty tracking
   initialSettingsSnapshot = getFormStateString();
   isDirty = false;
   updateDirtyUI();
+}
+
+function applyRemoteSettingsUpdate(nextRaw: Settings, acknowledge = false): void {
+  const fresh = migrateSettings(nextRaw);
+  const nextResetGen = typeof fresh.resetGeneration === 'number' ? fresh.resetGeneration : 0;
+  if (nextResetGen !== loadedResetGen) {
+    loadedBaseline = fresh;
+    loadedResetGen = nextResetGen;
+    void loadAndPopulate().then(() => {
+      setStatus('Settings were reset in another window; reloaded current defaults.', true);
+    });
+    return;
+  }
+  const draft = readFormValues();
+  const { baseline, touched } = reconcileEditor(loadedBaseline, draft, fresh, acknowledge);
+  loadedBaseline = baseline;
+  if (cookieListHasValues(alwaysSensitiveInput.value)) touched.add('sensitiveCookieNames');
+  if (cookieListHasValues(alwaysIgnoreInput.value)) touched.add('ignoredCookieNames');
+  if (!validateRetentionDaysInput(retainDaysInput.value, retainNoLimitInput.checked).ok) touched.add('retainHistoryDays');
+  if (!validateMaxHistoryInput(maxHistoryInput.value).ok) touched.add('maxHistoryPerOrigin');
+  if (!touched.has('severityFilter')) {
+    const selected = new Set<string>(fresh.severityFilter);
+    for (const box of severityCheckboxes) box.checked = selected.has(box.value);
+  }
+  if (!touched.has('sensitiveCookieNames')) alwaysSensitiveInput.value = fresh.sensitiveCookieNames.join(', ');
+  if (!touched.has('ignoredCookieNames')) alwaysIgnoreInput.value = fresh.ignoredCookieNames.join(', ');
+  if (!touched.has('scopeProfiles')) workingScopeProfiles = structuredClone(fresh.scopeProfiles ?? []);
+  if (!touched.has('activeScopeProfileId')) workingActiveScopeProfileId = fresh.activeScopeProfileId ?? null;
+  if (!touched.has('scopeProfiles') || !touched.has('activeScopeProfileId')) {
+    renderScopeProfiles();
+  }
+
+  if (!touched.has('monitoringMode')) {
+    currentMode = fresh.monitoringMode;
+    for (const radio of modeRadios) radio.checked = radio.value === fresh.monitoringMode;
+    updateAllowlistVisibility(fresh.monitoringMode);
+  }
+  if (!touched.has('retainHistoryDays')) {
+    retainNoLimitInput.checked = fresh.retainHistoryDays === 0;
+    retainDaysInput.disabled = fresh.retainHistoryDays === 0;
+    retainDaysInput.value = fresh.retainHistoryDays === 0 ? '' : String(fresh.retainHistoryDays);
+  }
+  if (!touched.has('maxHistoryPerOrigin')) maxHistoryInput.value = String(fresh.maxHistoryPerOrigin);
+  if (!touched.has('theme')) {
+    applyThemeRadio(fresh.theme ?? 'system');
+    applyTheme(fresh.theme ?? 'system');
+  }
+  if (!touched.has('density')) {
+    applyDensityRadio(fresh.density ?? 'comfortable');
+    applyDensity(fresh.density ?? 'comfortable');
+  }
+  if (!touched.has('reducedMotion')) {
+    applyMotionRadio(fresh.reducedMotion ?? 'system');
+    applyMotion(fresh.reducedMotion ?? 'system');
+    initialAppearance = { ...initialAppearance, reducedMotion: fresh.reducedMotion ?? 'system' };
+  }
+  if (!touched.has('theme')) {
+    initialAppearance = { ...initialAppearance, theme: fresh.theme ?? 'system' };
+  }
+  if (!touched.has('density')) {
+    initialAppearance = { ...initialAppearance, density: fresh.density ?? 'comfortable' };
+  }
+  if (!touched.has('leadsEnabled')) leadsEnabledToggle.checked = Boolean(fresh.leadsEnabled);
+  if (!touched.has('mediaDetectionEnabled')) mediaDetectionEnabledToggle.checked = fresh.mediaDetectionEnabled !== false;
+  if (!touched.has('mlShadowEnabled')) mlShadowEnabledToggle.checked = fresh.mlShadowEnabled === true;
+  if (!touched.has('deepModeEnabled')) deepModeToggle.checked = Boolean(fresh.deepModeEnabled);
+  if (!touched.has('credentialLivenessEnabled')) credentialLivenessToggle.checked = Boolean(fresh.credentialLivenessEnabled);
+  if (!touched.has('evaluationMode')) evalModeToggle.checked = Boolean(fresh.evaluationMode);
+
+  initialSettingsSnapshot = getFormStateString(fresh);
+  updateDirtyState();
+  void refreshHomeView();
 }
 
 function applyThemeRadio(value: string): void {
@@ -545,24 +656,61 @@ function wireDiscardButton(): void {
 
 async function handleSave(): Promise<boolean> {
   clearStatus();
+  if (!Array.from(severityCheckboxes).some(box => box.checked)) {
+    setStatus('Select at least one severity.', true);
+    severityCheckboxes[0]?.focus();
+    return false;
+  }
+  const invalid = [alwaysSensitiveInput, alwaysIgnoreInput].find(field => cookieListHasValues(field.value));
+  if (invalid) {
+    setStatus('Enter comma-separated cookie names only. Remove values and attributes.', true);
+    invalid.focus();
+    return false;
+  }
+
+  const retainCheck = validateRetentionDaysInput(retainDaysInput.value, retainNoLimitInput.checked);
+  if (!retainCheck.ok) {
+    setStatus(retainCheck.error ?? 'Retain days must be between 1 and 365, or check No age limit.', true);
+    retainDaysInput.focus();
+    return false;
+  }
+  const maxCheck = validateMaxHistoryInput(maxHistoryInput.value);
+  if (!maxCheck.ok) {
+    setStatus(maxCheck.error ?? 'Max history per origin must be between 1 and 50.', true);
+    maxHistoryInput.focus();
+    return false;
+  }
 
   const settings = readFormValues();
-
-  if (settings.retainHistoryDays < 0 || settings.retainHistoryDays > 365) {
-    setStatus('Retain days must be between 0 and 365.', true);
-    return false;
-  }
-  if (settings.maxHistoryPerOrigin < 1 || settings.maxHistoryPerOrigin > 50) {
-    setStatus('Max history per origin must be between 1 and 50.', true);
-    return false;
-  }
 
   saveBtn.disabled = true;
   saveBtn.textContent = 'Saving…';
 
   try {
-    await SettingsService.updateSettings(settings);
-    const resp = (await sendToBackground({ type: 'SETTINGS_CHANGED', settings })) as {
+    const outcome = await SettingsService.applySettingsPatch({
+      baseline: loadedBaseline,
+      draft: settings,
+      baselineResetGen: loadedResetGen,
+    });
+
+    if (!outcome.ok) {
+      if (outcome.reason === 'reset_invalidated' || outcome.reason === 'stale_epoch') {
+        await loadAndPopulate();
+        setStatus('Settings were reset in another window. Stale draft expired and current defaults were loaded.', true);
+        return false;
+      }
+      const msg = outcome.conflicts
+        .map(describeSettingsConflict)
+        .join('; ');
+      applyRemoteSettingsUpdate(outcome.latest, true);
+      setStatus('Conflict detected: ' + msg + '. Untouched fields refreshed; click Save settings again to overwrite.', true);
+      return false;
+    }
+
+    const committed = outcome.settings;
+    loadedBaseline = migrateSettings(committed);
+    loadedResetGen = outcome.resetGeneration;
+    const resp = (await sendToBackground({ type: 'SETTINGS_CHANGED', settings: committed })) as {
       success?: boolean;
       error?: string;
     };
@@ -571,9 +719,9 @@ async function handleSave(): Promise<boolean> {
     }
     initialSettingsSnapshot = getFormStateString();
     initialAppearance = {
-      theme: settings.theme ?? 'system',
-      density: settings.density ?? 'comfortable',
-      reducedMotion: settings.reducedMotion ?? 'system',
+      theme: committed.theme ?? 'system',
+      density: committed.density ?? 'comfortable',
+      reducedMotion: committed.reducedMotion ?? 'system',
     };
     isDirty = false;
     updateDirtyUI();
@@ -616,8 +764,14 @@ function readFormValues(): Settings {
     }
   }
 
-  const retainHistoryDays = Math.max(0, Math.min(365, parseInt(retainDaysInput.value, 10) || 0));
-  const maxHistoryPerOrigin = Math.max(1, Math.min(50, parseInt(maxHistoryInput.value, 10) || 10));
+  const retainCheck = validateRetentionDaysInput(retainDaysInput.value, retainNoLimitInput.checked);
+  const maxCheck = validateMaxHistoryInput(maxHistoryInput.value);
+  const retainHistoryDays = retainCheck.ok && retainCheck.value !== undefined
+    ? retainCheck.value
+    : loadedBaseline.retainHistoryDays;
+  const maxHistoryPerOrigin = maxCheck.ok && maxCheck.value !== undefined
+    ? maxCheck.value
+    : loadedBaseline.maxHistoryPerOrigin;
   const rawSensitive = alwaysSensitiveInput.value.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
   const rawIgnored = alwaysIgnoreInput.value.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
   const { sensitive, ignored, overlaps } = resolveCookieOverlaps(
@@ -659,8 +813,9 @@ function readFormValues(): Settings {
     mlShadowEnabled: mlShadowEnabledToggle.checked,
     deepModeEnabled: deepModeToggle.checked,
     credentialLivenessEnabled: credentialLivenessToggle.checked,
+    operatingMode: hunterEnabledToggle.checked && loadedOperatingMode === 'hunter' ? 'hunter' : 'normal',
     hunterConfig: {
-      enabled: hunterEnabledToggle.checked,
+      enabled: hunterEnabledToggle.checked && loadedOperatingMode === 'hunter',
       customUserAgent: hunterUserAgent.value.trim() || undefined,
       maxRequestsPerSecond: Math.max(0.1, Math.min(5, parseFloat(hunterMaxRps.value) || 1)),
       customHeaders: (() => {
@@ -868,16 +1023,21 @@ function wireDataManagement(): void {
   const btnClearAll = getEl<HTMLButtonElement>('btn-clear-all');
   const dataMgmtStatus = getEl<HTMLDivElement>('data-mgmt-status');
 
+  let dataStatusTimer: ReturnType<typeof setTimeout> | undefined;
   function showDataStatus(msg: string, isError = false): void {
+    clearTimeout(dataStatusTimer);
     dataMgmtStatus.textContent = msg;
     dataMgmtStatus.className = 'status-message ' + (isError ? 'status-error' : 'status-success');
-    setTimeout(() => { dataMgmtStatus.textContent = ''; dataMgmtStatus.className = 'status-message'; }, 4000);
+    dataStatusTimer = setTimeout(() => { dataMgmtStatus.textContent = ''; dataMgmtStatus.className = 'status-message'; }, 4000);
   }
 
   btnDeleteOrigin.addEventListener('click', () => {
-    const origin = deleteOriginInput.value.trim();
-    if (!origin) { showDataStatus('Enter an origin first.', true); return; }
-    try { new URL(origin); } catch { showDataStatus('Invalid origin URL.', true); return; }
+    const origin = parseDeletionOrigin(deleteOriginInput.value);
+    if (origin === null) {
+      showDataStatus('Enter only an HTTP or HTTPS origin, such as https://example.com.', true);
+      deleteOriginInput.focus();
+      return;
+    }
     void LocalStorage.deleteOriginData(origin)
       .then(() => { showDataStatus(`Deleted data for ${origin}.`); deleteOriginInput.value = ''; })
       .catch((err: unknown) => { showDataStatus(`Failed: ${String(err)}`, true); });
@@ -899,7 +1059,11 @@ function wireDataManagement(): void {
   btnClearAll.addEventListener('click', () => {
     if (!confirm('Reset ALL local ACULYX data? This cannot be undone.')) return;
     void sendToBackground({ type: 'RESET_ALL_DATA' })
-      .then(() => {
+      .then(reply => {
+        if (reply?.type !== 'RESET_ALL_DATA_RESPONSE' || reply.success !== true) {
+          showDataStatus('Reset could not be confirmed. Check local data before retrying.', true);
+          return;
+        }
         showDataStatus('All data reset. Reloading…');
         setTimeout(() => window.location.reload(), 1500);
       })
@@ -911,8 +1075,7 @@ function wireDataManagement(): void {
    Dirty state tracking
    ================================================================ */
 
-function getFormStateString(): string {
-  const current = readFormValues();
+function getFormStateString(current = readFormValues()): string {
   return JSON.stringify({
     monitoringMode: current.monitoringMode,
     severityFilter: [...current.severityFilter].sort(),
@@ -925,9 +1088,10 @@ function getFormStateString(): string {
     scopeProfiles: current.scopeProfiles ?? [],
     leadsEnabled: current.leadsEnabled,
     mediaDetectionEnabled: current.mediaDetectionEnabled !== false,
-    mlShadowEnabled: current.mlShadowEnabled !== false,
+    mlShadowEnabled: current.mlShadowEnabled === true,
     deepModeEnabled: current.deepModeEnabled,
     credentialLivenessEnabled: Boolean(current.credentialLivenessEnabled),
+    operatingMode: current.operatingMode ?? 'normal',
     hunterConfig: current.hunterConfig,
     theme: current.theme ?? 'system',
     density: current.density ?? 'comfortable',
@@ -946,7 +1110,10 @@ function isAppearanceDirty(): boolean {
 
 function updateDirtyState(): void {
   if (!initialSettingsSnapshot) return;
-  isDirty = getFormStateString() !== initialSettingsSnapshot;
+  const retainInvalid = !validateRetentionDaysInput(retainDaysInput.value, retainNoLimitInput.checked).ok;
+  const maxInvalid = !validateMaxHistoryInput(maxHistoryInput.value).ok;
+  isDirty = retainInvalid || maxInvalid || cookieListHasValues(alwaysSensitiveInput.value) ||
+    cookieListHasValues(alwaysIgnoreInput.value) || getFormStateString() !== initialSettingsSnapshot;
   updateDirtyUI();
 }
 
@@ -968,6 +1135,10 @@ function wireDirtyTracking(): void {
   for (const radio of modeRadios) { radio.addEventListener('change', updateDirtyState); }
   for (const cb of severityCheckboxes) { cb.addEventListener('change', updateDirtyState); }
   retainDaysInput.addEventListener('input', updateDirtyState);
+  retainNoLimitInput.addEventListener('change', () => {
+    retainDaysInput.disabled = retainNoLimitInput.checked;
+    updateDirtyState();
+  });
   maxHistoryInput.addEventListener('input', updateDirtyState);
   alwaysSensitiveInput.addEventListener('input', updateDirtyState);
   alwaysIgnoreInput.addEventListener('input', updateDirtyState);
@@ -1338,6 +1509,9 @@ function wireLeadsAndReconManagement(): void {
         }, 3000);
       });
   });
+
+  const refreshReviews = bindReviewControls('', (_title, message) => Promise.resolve(window.confirm(message)));
+  void refreshReviews();
 
   btnClearMediaDismissals.addEventListener('click', () => {
     btnClearMediaDismissals.disabled = true;

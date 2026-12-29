@@ -310,7 +310,7 @@ describe('Complete Reset Integration', () => {
     // Settings must be reset to defaults with monitoringMode 'off'
     const finalSettings = await LocalStorage.getSettings();
     expect(finalSettings.monitoringMode).toBe('off');
-    expect(finalSettings).toEqual({ ...DEFAULT_SETTINGS, monitoringMode: 'off' });
+    expect(finalSettings).toEqual({ ...DEFAULT_SETTINGS, monitoringMode: 'off', resetGeneration: 1 });
   });
 
   it('handles RESET_ALL_DATA extension message with fail-closed gate and success response', async () => {

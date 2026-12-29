@@ -93,6 +93,7 @@
 
 html {
   font-size: 14px;
+  scroll-padding-top: 76px;
 }
 
 body {
@@ -671,7 +672,7 @@ body {
 .nav-item[aria-current="page"] {
   background: var(--sc-accent-subtle, rgba(45,212,196,0.08));
   border-color: var(--sc-accent-dim);
-  color: var(--sc-accent);
+  color: color-mix(in srgb, var(--sc-accent) 75%, var(--sc-text));
   font-weight: 600;
 }
 
@@ -700,6 +701,7 @@ body {
   display: flex;
   flex-direction: column;
   min-width: 0;
+  scroll-padding-top: 76px;
 }
 
 /* Topbar */
@@ -729,6 +731,14 @@ body {
 
 .settings-section[hidden] { display: none; }
 
+.settings-section button,
+.settings-section input,
+.settings-section select,
+.review-group-bar,
+.review-study-box {
+  scroll-margin-top: 76px;
+}
+
 .section-title {
   font-size: 1rem;
   font-weight: 700;
@@ -754,6 +764,8 @@ body {
 }
 
 .section-desc { font-size: 13px; color: var(--sc-text-muted, var(--text-muted)); margin: 0 0 16px; line-height: 1.6; }
+#section-home .section-desc { color: color-mix(in srgb, var(--sc-text-muted) 70%, var(--sc-text)); }
+#section-home summary { cursor: pointer; }
 .section-desc.small { font-size: 12px; margin-bottom: 10px; }
 
 .info-block {
@@ -1083,4 +1095,101 @@ dialog p { font-size: 13px; color: var(--sc-text-muted, var(--text-muted)); marg
     transition: none !important;
     animation: none !important;
   }
+}
+
+/* ── Compatibility banner & beginner glossary popovers ───────── */
+.options-compat-banner {
+  margin: 0 0 16px;
+  padding: 10px 14px;
+  border-radius: var(--sc-radius);
+  background: var(--sc-bg-card);
+  border: 1px solid var(--sc-accent);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--sc-text);
+}
+
+.settings-label-with-info {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.glossary-info-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  min-width: 18px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid var(--sc-accent);
+  background: transparent;
+  color: var(--sc-accent);
+  font-family: var(--sc-font-mono, monospace);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.glossary-info-btn::after {
+  content: '';
+  position: absolute;
+  inset: -6px;
+}
+
+.glossary-info-btn:hover,
+.glossary-info-btn[aria-expanded='true'] {
+  background: var(--sc-accent);
+  color: #ffffff;
+}
+
+.glossary-popover {
+  margin: 6px 0 8px;
+  padding: 10px 12px;
+  border-radius: var(--sc-radius);
+  background: var(--sc-bg-card);
+  border: 1px solid var(--sc-accent);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25);
+  max-width: 520px;
+}
+
+.glossary-popover-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.glossary-popover-title {
+  font-size: 12px;
+  color: var(--sc-accent);
+}
+
+.glossary-popover-close {
+  background: transparent;
+  border: none;
+  color: var(--sc-text-muted);
+  cursor: pointer;
+  font-size: 15px;
+  line-height: 1;
+  padding: 2px 6px;
+}
+
+.glossary-popover-text,
+.glossary-popover-effect {
+  margin: 4px 0 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--sc-text);
+}
+
+.glossary-popover-effect {
+  color: var(--sc-text-muted);
 }

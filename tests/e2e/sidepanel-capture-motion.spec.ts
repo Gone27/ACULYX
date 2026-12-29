@@ -137,7 +137,7 @@ test.describe('Appendix E: Branding, Sidepanel Capture CTA, and Ninja Motion', (
 
       await sidepanelPage.goto(`chrome-extension://${extensionId}/src/sidepanel/sidepanel.html?tabId=${preGrantedTabId}`);
       await expect(sidepanelPage.locator('#sp-capture-bar')).toHaveAttribute('data-capture-state', 'warning');
-      await expect(sidepanelPage.locator('#sp-capture-status')).toContainText('Monitoring is Off');
+      await expect(sidepanelPage.locator('#sp-capture-status')).toContainText('Monitoring is off');
       await expect(sidepanelPage.locator('#sp-capture-btn')).toBeHidden();
       await expect(sidepanelPage.locator('#sp-reload-capture-btn')).toBeHidden();
       await expect(sidepanelPage.locator('#sp-scan-shuriken')).toHaveAttribute('data-scanning', 'false');
@@ -165,9 +165,9 @@ test.describe('Appendix E: Branding, Sidepanel Capture CTA, and Ninja Motion', (
       // Check permission-needed (ungranted localhost) state & port-unconstrained disclosure
       await sidepanelPage.goto(`chrome-extension://${extensionId}/src/sidepanel/sidepanel.html?tabId=${ungrantedTabId}`);
       await expect(sidepanelPage.locator('#sp-capture-bar')).toHaveAttribute('data-capture-state', 'permission-needed');
-      await expect(sidepanelPage.locator('#sp-capture-status')).toContainText('all ports');
+      await expect(sidepanelPage.locator('#overview-action-why')).toContainText('all ports');
       await expect(sidepanelPage.locator('#sp-capture-btn')).toBeVisible();
-      await expect(sidepanelPage.locator('#sp-capture-btn')).toHaveText('Capture this site');
+      await expect(sidepanelPage.locator('#sp-capture-btn')).toHaveText('Grant access to this site');
 
       // Exercise actual #sp-capture-btn click: denial -> retry grant -> stale-tab navigation race guard
       await sidepanelPage.evaluate(() => {
@@ -210,8 +210,10 @@ test.describe('Appendix E: Branding, Sidepanel Capture CTA, and Ninja Motion', (
 
       // 1) User denies -> denied state + retry prompt preserved + port dropped in match pattern
       await sidepanelPage.locator('#sp-capture-btn').click();
+      await expect(sidepanelPage.locator('#confirm-modal-message')).toContainText('all ports');
+      await sidepanelPage.locator('#confirm-modal-confirm-btn').click();
       await expect(sidepanelPage.locator('#sp-capture-bar')).toHaveAttribute('data-capture-state', 'denied');
-      await expect(sidepanelPage.locator('#sp-capture-status')).toContainText('all ports');
+      await expect(sidepanelPage.locator('#overview-action-why')).toContainText('all ports');
       await expect(sidepanelPage.locator('#sp-capture-btn')).toBeEnabled();
       const firstRequested = await sidepanelPage.evaluate(
         () => (window as unknown as { __permRequests: string[][] }).__permRequests[0],
@@ -223,6 +225,8 @@ test.describe('Appendix E: Branding, Sidepanel Capture CTA, and Ninja Motion', (
         (window as unknown as { __permGrantNext: boolean }).__permGrantNext = true;
       });
       await sidepanelPage.locator('#sp-capture-btn').click();
+      await expect(sidepanelPage.locator('#confirm-modal-message')).toContainText('all ports');
+      await sidepanelPage.locator('#confirm-modal-confirm-btn').click();
       await expect(sidepanelPage.locator('#sp-capture-bar')).toHaveAttribute('data-capture-state', 'access-granted-reload');
       await expect(sidepanelPage.locator('#sp-reload-capture-btn')).toBeVisible();
 
@@ -251,6 +255,8 @@ test.describe('Appendix E: Branding, Sidepanel Capture CTA, and Ninja Motion', (
         };
       });
       await sidepanelPage.locator('#sp-capture-btn').click();
+      await expect(sidepanelPage.locator('#confirm-modal-message')).toContainText('all ports');
+      await sidepanelPage.locator('#confirm-modal-confirm-btn').click();
       await pageBlank.bringToFront();
       await expect(sidepanelPage.locator('#sp-capture-bar')).toHaveAttribute('data-capture-state', 'restricted');
       await sidepanelPage.evaluate(() => {

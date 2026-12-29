@@ -2,6 +2,7 @@ import type { TabState, SettingsV2, OriginHistoryItem } from './types';
 import { STORAGE_KEYS } from './constants';
 import { SettingsService } from './settings';
 import { registrableDomain } from '../rules/headers/subdomain-trust';
+import { hasUnredactedCookieHeaderValue, hasUnredactedSensitiveHeaderValue } from '../rules/utils';
 
 // ─── Keyed Asynchronous Mutex & Write Barrier ──────────────────────────────
 export {
@@ -95,36 +96,7 @@ function deserializeTabState(raw: unknown): TabState {
 }
 
 export function hasUnredactedCookieValue(headerStr: string, isSetCookie: boolean = false): boolean {
-  if (!headerStr) return false;
-  if (isSetCookie) {
-    const lines = headerStr.split(/\r?\n/);
-    for (const line of lines) {
-      const semiIdx = line.indexOf(';');
-      const firstPart = semiIdx !== -1 ? line.slice(0, semiIdx) : line;
-      const eqIdx = firstPart.indexOf('=');
-      if (eqIdx !== -1) {
-        const val = firstPart.slice(eqIdx + 1).trim();
-        if (val !== '' && val !== '[REDACTED]' && val !== '[redacted]') {
-          return true;
-        }
-      }
-    }
-    return false;
-  }
-
-  const parts = headerStr.split(';');
-  for (const part of parts) {
-    const trimmed = part.trim();
-    if (!trimmed) continue;
-    const eqIdx = trimmed.indexOf('=');
-    if (eqIdx !== -1) {
-      const val = trimmed.slice(eqIdx + 1).trim();
-      if (val !== '' && val !== '[REDACTED]' && val !== '[redacted]') {
-        return true;
-      }
-    }
-  }
-  return false;
+  return hasUnredactedCookieHeaderValue(headerStr, isSetCookie);
 }
 
 export function assertNoSensitiveSecrets(state: TabState): void {
@@ -211,30 +183,16 @@ export function assertNoSensitiveSecrets(state: TabState): void {
   ): void => {
     if (headers) {
       for (const [k, v] of Object.entries(headers)) {
-        const lower = k.toLowerCase();
-        if (lower === 'set-cookie' || lower === 'cookie') {
-          if (hasUnredactedCookieValue(v, lower === 'set-cookie')) {
-            throw new Error(`[ACULYX] Unredacted ${k} header detected in ${context} — storage aborted.`);
-          }
-        } else if (lower === 'authorization' || lower === 'proxy-authorization') {
-          if (v !== '[REDACTED]' && v !== '[redacted]') {
-            throw new Error(`[ACULYX] Unredacted ${k} header detected in ${context} — storage aborted.`);
-          }
+        if (hasUnredactedSensitiveHeaderValue(k, v)) {
+          throw new Error(`[ACULYX] Unredacted ${k} header detected in ${context} — storage aborted.`);
         }
       }
     }
 
     if (rawHeaders) {
       for (const h of rawHeaders) {
-        const lower = h.name.toLowerCase();
-        if (lower === 'set-cookie' || lower === 'cookie') {
-          if (hasUnredactedCookieValue(h.value, lower === 'set-cookie')) {
-            throw new Error(`[ACULYX] Unredacted ${h.name} rawHeader detected in ${context} — storage aborted.`);
-          }
-        } else if (lower === 'authorization' || lower === 'proxy-authorization') {
-          if (h.value !== '[REDACTED]' && h.value !== '[redacted]') {
-            throw new Error(`[ACULYX] Unredacted ${h.name} rawHeader detected in ${context} — storage aborted.`);
-          }
+        if (hasUnredactedSensitiveHeaderValue(h.name, h.value)) {
+          throw new Error(`[ACULYX] Unredacted ${h.name} rawHeader detected in ${context} — storage aborted.`);
         }
       }
     }
@@ -921,7 +879,12 @@ export const LocalStorage = {
     try {
       const all = await chrome.storage.local.get(null);
       if (isStorageEpochStale(opEpoch)) return;
-      const histKeys = Object.keys(all).filter(k => k.startsWith(STORAGE_KEYS.HISTORY_PREFIX) || k.startsWith('history:'));
+      const histKeys = Object.keys(all).filter(
+        k =>
+          k.startsWith(STORAGE_KEYS.HISTORY_PREFIX) ||
+          k.startsWith('history:') ||
+          k.startsWith(STORAGE_KEYS.AUTH_DIFF_PREFIX),
+      );
       if (histKeys.length > 0) {
         const p = chrome.storage.local.remove(histKeys);
         await storageWriteBarrier.track(p);

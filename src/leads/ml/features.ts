@@ -21,6 +21,11 @@ export const ML_FEATURE_NAMES = [
 
 export type MlFeatureName = (typeof ML_FEATURE_NAMES)[number];
 
+/** Every model input is normalized to [0, 1]; absent or invalid inputs map to 0. */
+export const ML_FEATURE_RANGE = Object.fromEntries(
+  ML_FEATURE_NAMES.map((name) => [name, { min: 0, max: 1, missing: 0 }]),
+) as Record<MlFeatureName, { readonly min: 0; readonly max: 1; readonly missing: 0 }>;
+
 /** Sign constraints enforced during training and artifact validation: +1 >= 0, -1 <= 0, 0 unconstrained. */
 export const ML_FEATURE_MONOTONICITY: Record<MlFeatureName, -1 | 0 | 1> = {
   isScopeInScope: 1,
@@ -113,5 +118,5 @@ export function extractReviewPriorityFeatures(lead: Lead): Record<MlFeatureName,
 }
 
 export function vectorizeFeatures(featureMap: Record<MlFeatureName, number>): number[] {
-  return ML_FEATURE_NAMES.map((name) => clampUnit(featureMap[name], 0));
+  return ML_FEATURE_NAMES.map((name) => clampUnit(featureMap?.[name], ML_FEATURE_RANGE[name].missing));
 }

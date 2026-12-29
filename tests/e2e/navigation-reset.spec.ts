@@ -22,7 +22,7 @@ interface BackgroundGlobals {
 }
 
 interface LeadSummary {
-  leads: Array<{ ruleId: string; origin: string; url: string }>;
+  leads: Array<{ id: string; ruleId: string; origin: string; url: string }>;
 }
 
 test.describe('P1 Cross-Origin Navigation Lead Isolation E2E', () => {
@@ -141,6 +141,26 @@ test.describe('P1 Cross-Origin Navigation Lead Isolation E2E', () => {
         return res.leads.some((l) => l.ruleId === 'SEC-001' && l.origin === originA);
       }, { timeout: 6_000 }).toBe(true);
 
+      // A second tab and a subsequent document on the same origin must not
+      // inherit the first document's records, even with history still available.
+      const prior = (await queryTabLeads(tabId, originA)).leads.map(row => row.id);
+      expect(prior.length).toBeGreaterThan(0);
+      const sameSite = await context.newPage();
+      const cleanUrl = serverA.baseUrl + '/good-headers';
+      await sameSite.goto(cleanUrl, { waitUntil: 'load' });
+      const sibling = await extPage.evaluate(async url => {
+        const tabs = await chrome.tabs.query({});
+        return tabs.find(tab => tab.url === url)?.id ?? -1;
+      }, cleanUrl);
+      expect(sibling).toBeGreaterThan(0);
+      expect((await queryTabLeads(sibling, originA)).leads.filter(row => prior.includes(row.id))).toEqual([]);
+      expect((await queryTabLeads(tabId, originB)).leads).toEqual([]);
+      await sameSite.close();
+      await page.goto(cleanUrl, { waitUntil: 'load' });
+      expect((await queryTabLeads(tabId, originA)).leads.filter(row => prior.includes(row.id))).toEqual([]);
+      await page.goBack({ waitUntil: 'load' });
+      expect((await queryTabLeads(tabId, originA)).leads.filter(row => prior.includes(row.id))).toEqual([]);
+
       // Step 2: Navigate the SAME tab across origins to origin B (/good-headers)
       await page.goto(`${serverB.baseUrl}/good-headers`, { waitUntil: 'load' });
       await page.waitForTimeout(500);
@@ -170,6 +190,32 @@ test.describe('P1 Cross-Origin Navigation Lead Isolation E2E', () => {
       }
 
       await freshTabB.close();
+
+      // Settings shows only a summary. Deletion is restricted to the confirmed site's earlier pages.
+      await page.goto(cleanUrl, { waitUntil: 'load' });
+      await extPage.setViewportSize({ width: 340, height: 780 });
+      await extPage.goto('chrome-extension://' + extensionId + '/src/sidepanel/sidepanel.html?tabId=' + tabId);
+      await expect(extPage.locator('#overview-origin-val')).toHaveText(new URL(originA).hostname);
+      await extPage.locator('#options-link').click();
+      await extPage.locator('[data-sp-cat="history"]').click();
+      const history = extPage.locator('#session-history');
+      await history.getByRole('button', { name: 'Show site history' }).click();
+      await expect(history.locator('#session-history-site')).toHaveText(originA);
+      await expect(history.locator('#session-history-status')).toContainText('from earlier pages');
+      await expect(history).not.toContainText('/lead-lab/');
+      await expect(history).not.toContainText('SEC-001');
+      await expect(history).toContainText('First seen');
+      expect(await history.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+      const clear = history.getByRole('button', { name: 'Clear earlier records' });
+      await clear.click();
+      await expect(extPage.locator('#confirm-modal-message')).toContainText(originA);
+      await extPage.locator('#confirm-modal-cancel-btn').click();
+      await expect(clear).toBeVisible();
+      await clear.click();
+      await extPage.locator('#confirm-modal-confirm-btn').click();
+      await expect(history.locator('#session-history-status')).toContainText('Earlier records cleared');
+      await expect(clear).toBeHidden();
+      expect((await queryTabLeads(undefined, originA)).leads.filter(row => prior.includes(row.id))).toEqual([]);
       await page.close();
       await extPage.close();
     } finally {

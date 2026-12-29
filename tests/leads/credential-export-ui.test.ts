@@ -1,8 +1,9 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+import { LeadStore, sanitizeCredentialCheck } from '../../src/leads/store/lead-store';
 import {
   formatLeadsReportMarkdown,
   formatLeadsReportJson,
-  formatLeadsReportSarif,
+  formatLeadsReportSarif, formatLeadsReportCsv, formatSanitizedCaseJson, formatSanitizedCaseMarkdown,
 } from '../../src/leads/export/export';
 import type { Lead, CredentialCheckResult } from '../../src/leads/types';
 import { maskSecret, maskLocation } from '../../src/leads/sieve/mask';
@@ -29,6 +30,47 @@ describe('Credential Liveness Phase 4: Storage, Exports & User Wording', () => {
     url: 'https://example.com/app.js',
     sourceSensor: 'S2',
   };
+
+  it.each(['CANARY_UNTRUSTED_FAMILY', 'marin.lee@example.test', 'workspace-24791', 'account_5539',
+    'unknown ordinary text', 'ghp-extra', 'ghp ', 'GHP', 'sk_live', 'xoxp', '__proto__'])(
+    'drops an unrecognized GitHub label in stored, restored and exported data (%s)', async tokenFamily => {
+      const check = { provider: 'github' as const, tokenFamily, status: 'unsupported' as const, checkedAt: 0,
+        details: 'Unsupported ' + tokenFamily, extra: 'pia.kim@example.test' };
+      const item = { ...baseF1Lead, credentialCheck: check };
+      const data = { aculyx_session_leads_v3: { version: 3, rows: [{ source: item.origin, lead: item }] } };
+      const set = vi.fn().mockResolvedValue(undefined);
+      vi.stubGlobal('chrome', { storage: { session: { get: () => Promise.resolve(data), set } } });
+      try {
+        const store = new LeadStore();
+        await store.init();
+        await store.flushSession();
+        const stored = store.getLead(item.id);
+        expect(stored?.credentialCheck?.tokenFamily).toBe('unknown');
+        expect(set).toHaveBeenCalledOnce();
+        if (!stored) throw new Error('Missing restored row');
+        stored.credentialCheck = check;
+        store.addLead({ ...baseF1Lead, id: 'another', ruleId: 'OTHER' });
+        await store.flushSession();
+        expect(set).toHaveBeenCalledTimes(2);
+        for (const output of [JSON.stringify(set.mock.calls), formatLeadsReportJson([item]), formatLeadsReportMarkdown([item]),
+          formatLeadsReportSarif([item]), formatLeadsReportCsv([item]), formatSanitizedCaseJson(item), formatSanitizedCaseMarkdown(item)]) {
+          expect(output).not.toContain(tokenFamily);
+          expect(output).not.toContain('pia.kim@example.test');
+        }
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+
+  it('retains the supported labels only under their own provider', () => {
+    for (const [provider, labels] of Object.entries({
+      github: ['ghp', 'gho', 'ghu', 'github_pat'], stripe: ['sk_live', 'sk_test', 'rk_live', 'rk_test'], slack: ['xoxb', 'xoxp'],
+    })) {
+      for (const tokenFamily of labels) {
+        expect(sanitizeCredentialCheck({ provider, tokenFamily })?.tokenFamily).toBe(tokenFamily);
+      }
+    }
+  });
 
   it('exports "Not checked; no vendor API request was sent." when credential has not been checked', () => {
     const md = formatLeadsReportMarkdown([baseF1Lead]);

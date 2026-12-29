@@ -9,7 +9,18 @@ import {
   settingsTransitionPipeline,
   UnsupportedSchemaError,
 } from '../../src/shared/settings';
-import { DEFAULT_SETTINGS } from '../../src/shared/constants';
+import {
+  computeChangedFieldsPatch,
+  mergeSettingsPatchSafely,
+  validateMaxHistoryInput,
+  validateRetentionDaysInput,
+} from '../../src/shared/settings-patch';
+import { DEFAULT_SETTINGS, STORAGE_KEYS } from '../../src/shared/constants';
+import {
+  createExplicitBroadHunterPlan,
+  deriveHunterPermissionPlan,
+  isHunterModeActive,
+} from '../../src/shared/hunter-mode';
 import { runRules } from '../../src/rules/engine';
 import type { Hop, CookieRecord, SettingsV2 } from '../../src/shared/types';
 
@@ -101,6 +112,14 @@ describe('Settings schema v2 and migration', () => {
     });
     expect(clampedOver.retainHistoryDays).toBe(365);
     expect(clampedOver.maxHistoryPerOrigin).toBe(50);
+  });
+
+  it('keeps pasted values and attributes out of current and legacy cookie preferences', () => {
+    const names = ['token=demo', 'invalid name', 'pref; Secure', ' __Host-ABC ', 'ok_1', 'bad\nname'];
+    expect(normalizeCookieList(names)).toEqual(['__host-abc', 'ok_1']);
+    expect(migrateSettings({ alwaysSensitiveCookies: names }).sensitiveCookieNames).toEqual(['__host-abc', 'ok_1']);
+    expect(migrateSettings({ schemaVersion: 2, ignoredCookieNames: names }).ignoredCookieNames)
+      .toEqual(['__host-abc', 'ok_1']);
   });
 
   it('normalizes, trims, lowercases, and dedupes cookie lists', () => {
@@ -424,6 +443,8 @@ describe('SettingsTransitionPipeline and atomic transitions (WS1 1C)', () => {
   it.each([
     ['credential liveness', { credentialLivenessEnabled: true }],
     ['lead scanning', { leadsEnabled: false }],
+    ['media detection', { mediaDetectionEnabled: false }],
+    ['ML shadow scoring', { mlShadowEnabled: true }],
     ['deep scanning', { deepModeEnabled: true }],
     ['Hunter enablement', { hunterConfig: { enabled: true, maxRequestsPerSecond: 2 } }],
   ] as const)('does not deduplicate a single-field %s update', async (_label, patch) => {
@@ -436,6 +457,27 @@ describe('SettingsTransitionPipeline and atomic transitions (WS1 1C)', () => {
     const result = await pipeline.transition(updated, 'storage');
     expect(result).toEqual(updated);
     expect(pipeline.getLastAppliedSettings()).toEqual(updated);
+  });
+
+  it('preserves defaults and migrates mediaDetectionEnabled and mlShadowEnabled fail-safely (ML opt-in false by default)', () => {
+    expect(DEFAULT_SETTINGS.mediaDetectionEnabled).toBe(true);
+    expect(DEFAULT_SETTINGS.mlShadowEnabled).toBe(false);
+
+    const optInMl = migrateSettings({
+      schemaVersion: 2,
+      mediaDetectionEnabled: false,
+      mlShadowEnabled: true,
+    });
+    expect(optInMl.mediaDetectionEnabled).toBe(false);
+    expect(optInMl.mlShadowEnabled).toBe(true);
+
+    const malformed = migrateSettings({
+      schemaVersion: 2,
+      mediaDetectionEnabled: 'yes',
+      mlShadowEnabled: 0,
+    });
+    expect(malformed.mediaDetectionEnabled).toBe(true);
+    expect(malformed.mlShadowEnabled).toBe(false);
   });
 
   it('runs credential cleanup hook on true-to-false even when no other setting changes', async () => {
@@ -500,6 +542,243 @@ describe('SettingsTransitionPipeline and atomic transitions (WS1 1C)', () => {
       expect(subscriber).toHaveBeenCalledWith(expect.objectContaining({ activeScopeProfileId: 'new-profile' }));
     } finally {
       unsubscribe();
+    }
+  });
+
+  it('defaults operatingMode to normal and preserves legacy hunterConfig without auto-enabling Hunter', () => {
+    expect(DEFAULT_SETTINGS.operatingMode).toBe('normal');
+    expect(DEFAULT_SETTINGS.hunterConfig?.enabled).toBe(false);
+
+    const legacy = migrateSettings({
+      schemaVersion: 2,
+      hunterConfig: { enabled: true, maxRequestsPerSecond: 3 },
+    });
+    expect(legacy.operatingMode).toBe('normal');
+    expect(legacy.hunterConfig?.enabled).toBe(true);
+    expect(isHunterModeActive(legacy)).toBe(false);
+
+    const explicitHunter = migrateSettings({
+      schemaVersion: 2,
+      operatingMode: 'hunter',
+      hunterConfig: { enabled: true, maxRequestsPerSecond: 2 },
+    });
+    expect(explicitHunter.operatingMode).toBe('hunter');
+    expect(isHunterModeActive(explicitHunter)).toBe(true);
+  });
+
+  it('derives scoped Hunter permission patterns cleanly and never implicitly falls back to <all_urls>', () => {
+    const scopedSettings = {
+      ...DEFAULT_SETTINGS,
+      activeScopeProfileId: 'prog-1',
+      scopeProfiles: [
+        {
+          id: 'prog-1',
+          name: 'Test Program',
+          rules: [
+            { pattern: '*.example.com', type: 'include' as const },
+            { pattern: 'https://api.partner.test:8443/v1', type: 'include' as const },
+            { pattern: 'admin.example.com', type: 'exclude' as const },
+          ],
+        },
+      ],
+    };
+    const scopedPlan = deriveHunterPermissionPlan(scopedSettings, 'https://fallback.test');
+    expect(scopedPlan.isBroad).toBe(false);
+    expect(scopedPlan.hasTarget).toBe(true);
+    expect(scopedPlan.targetKind).toBe('scope');
+    expect(scopedPlan.patterns).toEqual([
+      'https://*.example.com/*',
+      'http://*.example.com/*',
+      'https://api.partner.test/*',
+    ]);
+
+    const originPlan = deriveHunterPermissionPlan({ ...DEFAULT_SETTINGS }, 'https://target.local:3000');
+    expect(originPlan.isBroad).toBe(false);
+    expect(originPlan.hasTarget).toBe(true);
+    expect(originPlan.targetKind).toBe('tab');
+    expect(originPlan.patterns).toEqual(['https://target.local/*']);
+
+    const noTargetPlan = deriveHunterPermissionPlan({ ...DEFAULT_SETTINGS }, null);
+    expect(noTargetPlan.isBroad).toBe(false);
+    expect(noTargetPlan.hasTarget).toBe(false);
+    expect(noTargetPlan.targetKind).toBe('none');
+    expect(noTargetPlan.patterns).toEqual([]);
+
+    const malformedProfilePlan = deriveHunterPermissionPlan(
+      {
+        ...DEFAULT_SETTINGS,
+        activeScopeProfileId: 'broken',
+        scopeProfiles: [
+          {
+            id: 'broken',
+            name: 'Malformed Profile',
+            rules: [
+              { pattern: 'valid.example.com', type: 'include' as const },
+              { pattern: '', type: 'include' as const },
+            ],
+          },
+        ],
+      },
+      'https://fallback.test',
+    );
+    expect(malformedProfilePlan.hasTarget).toBe(false);
+    expect(malformedProfilePlan.targetKind).toBe('none');
+    expect(malformedProfilePlan.patterns).toEqual([]);
+
+    const broadExplicit = createExplicitBroadHunterPlan();
+    expect(broadExplicit.isBroad).toBe(true);
+    expect(broadExplicit.hasTarget).toBe(true);
+    expect(broadExplicit.targetKind).toBe('broad');
+    expect(broadExplicit.patterns).toEqual(['<all_urls>']);
+  });
+});
+
+describe('QA-01 & QA-02: Partial diff-based settings saves, conflict/reset safety, and strict retention validation', () => {
+  it('validates retention days strictly without coercing blanks, negatives, decimals, or out-of-range values', () => {
+    expect(validateRetentionDaysInput('14', false)).toEqual({ ok: true, value: 14 });
+    expect(validateRetentionDaysInput('1', false)).toEqual({ ok: true, value: 1 });
+    expect(validateRetentionDaysInput('365', false)).toEqual({ ok: true, value: 365 });
+    expect(validateRetentionDaysInput('', true)).toEqual({ ok: true, value: 0 });
+    expect(validateRetentionDaysInput('14', true)).toEqual({ ok: true, value: 0 });
+
+    expect(validateRetentionDaysInput('', false).ok).toBe(false);
+    expect(validateRetentionDaysInput('   ', false).ok).toBe(false);
+    expect(validateRetentionDaysInput('-1', false).ok).toBe(false);
+    expect(validateRetentionDaysInput('0', false).ok).toBe(false);
+    expect(validateRetentionDaysInput('1.5', false).ok).toBe(false);
+    expect(validateRetentionDaysInput('366', false).ok).toBe(false);
+    expect(validateRetentionDaysInput('abc', false).ok).toBe(false);
+
+    expect(validateMaxHistoryInput('10')).toEqual({ ok: true, value: 10 });
+    expect(validateMaxHistoryInput('')).toMatchObject({ ok: false });
+    expect(validateMaxHistoryInput('0')).toMatchObject({ ok: false });
+    expect(validateMaxHistoryInput('1.5')).toMatchObject({ ok: false });
+    expect(validateMaxHistoryInput('101')).toMatchObject({ ok: false });
+
+    // Stored explicit 0 ("No age limit") still migrates cleanly
+    expect(migrateSettings({ schemaVersion: 2, retainHistoryDays: 0 }).retainHistoryDays).toBe(0);
+  });
+
+  it('serializes simultaneous editor saves and recovers from failed reads and writes', async () => {
+    const baseline = { ...DEFAULT_SETTINGS, retainHistoryDays: 14, theme: 'system' as const };
+    let stored = { [STORAGE_KEYS.SETTINGS]: baseline };
+    const get = vi.fn(() => Promise.resolve({ ...stored }));
+    const set = vi.fn((items: typeof stored) => {
+      stored = { ...stored, ...items };
+      return Promise.resolve();
+    });
+    vi.stubGlobal('chrome', { storage: { local: { get, set } } });
+    const save = (draft: Partial<typeof DEFAULT_SETTINGS>) => SettingsService.applySettingsPatch({
+      baseline, draft: { ...baseline, ...draft }, baselineResetGen: baseline.resetGeneration ?? 0,
+    });
+    try {
+      get.mockRejectedValueOnce(new Error('read failed'));
+      await expect(save({ retainHistoryDays: 8 })).rejects.toThrow('read failed');
+      expect(set).not.toHaveBeenCalled();
+      set.mockRejectedValueOnce(new Error('write failed'));
+      await expect(save({ retainHistoryDays: 8 })).rejects.toThrow('write failed');
+      expect(stored[STORAGE_KEYS.SETTINGS].retainHistoryDays).toBe(14);
+      const results = await Promise.all([save({ retainHistoryDays: 21 }), save({ theme: 'light' })]);
+      expect(results.every((result) => result.ok)).toBe(true);
+      expect(stored[STORAGE_KEYS.SETTINGS]).toMatchObject({ retainHistoryDays: 21, theme: 'light' });
+    } finally {
+      SettingsService.clearCache();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('merges non-overlapping concurrent edits without restoring stale monitoringMode or retention', async () => {
+    let stored: Record<string, unknown> = {
+      [STORAGE_KEYS.SETTINGS]: { ...DEFAULT_SETTINGS, monitoringMode: 'per-site', retainHistoryDays: 7, theme: 'system' },
+    };
+    const localMock = {
+      get: vi.fn((keys: unknown) => {
+        if (typeof keys === 'string') return Promise.resolve({ [keys]: stored[keys] });
+        return Promise.resolve({ ...stored });
+      }),
+      set: vi.fn((items: Record<string, unknown>) => {
+        stored = { ...stored, ...items };
+        return Promise.resolve();
+      }),
+      remove: vi.fn((k: string) => {
+        delete stored[k];
+        return Promise.resolve();
+      }),
+    };
+    vi.stubGlobal('chrome', {
+      storage: { local: localMock },
+    });
+
+    try {
+      const editorABase = await SettingsService.getSettings();
+      const editorBBase = await SettingsService.getSettings();
+
+      // Editor A saves Off + 9 days
+      const resA = await SettingsService.applySettingsPatch({
+        baseline: editorABase,
+        draft: { ...editorABase, monitoringMode: 'off', retainHistoryDays: 9 },
+        baselineResetGen: editorABase.resetGeneration ?? 0,
+      });
+      expect(resA.ok).toBe(true);
+
+      // Stale Editor B saves Light theme only -> must keep Off and 9 days
+      const resB = await SettingsService.applySettingsPatch({
+        baseline: editorBBase,
+        draft: { ...editorBBase, theme: 'light' },
+        baselineResetGen: editorBBase.resetGeneration ?? 0,
+      });
+      expect(resB.ok).toBe(true);
+      if (resB.ok) {
+        expect(resB.settings.monitoringMode).toBe('off');
+        expect(resB.settings.retainHistoryDays).toBe(9);
+        expect(resB.settings.theme).toBe('light');
+      }
+
+      // Direct pure merge helper check for overlapping conflict & reset invalidation
+      const base = { ...DEFAULT_SETTINGS, monitoringMode: 'per-site' as const, retainHistoryDays: 5 };
+      const latest = { ...base, monitoringMode: 'off' as const, retainHistoryDays: 14 };
+      const { patch } = computeChangedFieldsPatch(base, { ...base, retainHistoryDays: 10 });
+      const conflictRes = mergeSettingsPatchSafely({
+        baseline: base,
+        latest,
+        patch,
+        baselineResetGen: 0,
+        currentResetGen: 0,
+      });
+      expect(conflictRes.ok).toBe(false);
+      if (!conflictRes.ok) {
+        expect(conflictRes.reason).toBe('conflict');
+        expect(conflictRes.conflicts.map((c) => c.field)).toEqual(['retainHistoryDays']);
+      }
+
+      const overrideRes = mergeSettingsPatchSafely({
+        baseline: base,
+        latest,
+        patch,
+        baselineResetGen: 0,
+        currentResetGen: 0,
+        allowConflictOverride: true,
+      });
+      expect(overrideRes.ok).toBe(true);
+      if (overrideRes.ok) {
+        expect(overrideRes.merged.retainHistoryDays).toBe(10);
+        expect(overrideRes.merged.monitoringMode).toBe('off');
+      }
+
+      // Simulated full reset bumps resetGeneration -> stale editor save rejected fail-closed
+      stored[STORAGE_KEYS.SETTINGS] = { ...DEFAULT_SETTINGS, monitoringMode: 'off', resetGeneration: 1 };
+      const resetRes = await SettingsService.applySettingsPatch({
+        baseline: editorBBase,
+        draft: { ...editorBBase, theme: 'dark' },
+        baselineResetGen: 0,
+      });
+      expect(resetRes.ok).toBe(false);
+      if (!resetRes.ok) {
+        expect(resetRes.reason).toBe('reset_invalidated');
+        expect(resetRes.latest.monitoringMode).toBe('off');
+      }
+    } finally {
+      vi.unstubAllGlobals();
     }
   });
 });

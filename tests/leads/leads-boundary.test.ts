@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import {
   recordParam,
   recordEndpoint,
@@ -7,6 +7,7 @@ import {
   clearReconMemory,
 } from '../../src/leads/store/recon-store';
 import { handleDomLeadsCollected, handleDevToolsLeads } from '../../src/background/leads-handler';
+import { collectDomLeads, sanitizeResourceTimingHost } from '../../src/content/dom-collector';
 import { globalLeadStore } from '../../src/leads';
 import { maskSecret, maskLocation } from '../../src/leads/sieve/mask';
 import type { SettingsV2 } from '../../src/shared/types';
@@ -240,6 +241,194 @@ describe('Leads Boundary, Scope Isolation & Recon Store Gates', () => {
       const res = handleDevToolsLeads(validLeads, 10);
       expect(res.leads).toHaveLength(1);
       expect(res.stats?.critical).toBe(1);
+    });
+  });
+
+  describe('Generic Resource Timing IPC Privacy Minimization', () => {
+    it('strips username, password, path, query, and fragment canaries to host-only values before DOM_LEADS_COLLECTED and preserves passive third-party host discovery', async () => {
+      expect(sanitizeResourceTimingHost('data:text/plain;base64,AAAA')).toBeNull();
+      expect(sanitizeResourceTimingHost('blob:https://target.com/1234')).toBeNull();
+      expect(sanitizeResourceTimingHost('chrome-extension://abcdef/script.js?k=SECRET')).toBeNull();
+      expect(
+        sanitizeResourceTimingHost('https://userCanary:passCanary@CDN.ThirdParty.Example:8443/pathCanary/app.js?token=queryCanary#fragCanary'),
+      ).toBe('cdn.thirdparty.example');
+
+      const prevDoc = globalThis.document;
+      const prevPerf = globalThis.performance;
+      const prevFetch = globalThis.fetch;
+      const fetchSpy = vi.fn<typeof fetch>();
+      globalThis.fetch = fetchSpy;
+
+      globalThis.document = {
+        documentElement: { getAttribute: () => null },
+        body: { getAttribute: () => null },
+        getElementById: () => null,
+        createNodeIterator: () => ({ nextNode: () => null }),
+        querySelectorAll: () => [],
+      } as unknown as Document;
+
+      globalThis.performance = {
+        getEntriesByType: (kind: string) =>
+          kind === 'resource'
+            ? [
+                { name: 'https://userCanary:passCanary@cdn.target.com:9000/secretPath/bundle.js?bearer=queryCanary#hash=fragCanary' },
+                { name: 'https://cdn.target.com/duplicate-host-other-path.js?x=canary2' },
+                { name: 'https://alice:bob@target.com/same-origin/api?secret=sameOriginCanary' },
+                { name: 'data:application/javascript,console.log("canaryData")' },
+                { name: 'http://[::1]:8080/internal?tok=ipv6Canary#frag' },
+              ]
+            : [],
+      } as unknown as Performance;
+
+      let collected;
+      try {
+        collected = collectDomLeads({ collectLeads: true, collectMedia: false });
+      } finally {
+        globalThis.document = prevDoc;
+        globalThis.performance = prevPerf;
+        globalThis.fetch = prevFetch;
+      }
+
+      // Passive invariant: resource timing collection must never issue active fetches
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      // Strictly hostnames only — zero credentials, paths, query strings, or fragments cross IPC
+      expect(collected.resourceTiming).toEqual(['cdn.target.com', 'target.com', '[::1]']);
+      const serialized = JSON.stringify(collected.resourceTiming);
+      for (const canary of ['userCanary', 'passCanary', 'secretPath', 'queryCanary', 'fragCanary', 'sameOriginCanary', 'canaryData', 'ipv6Canary']) {
+        expect(serialized).not.toContain(canary);
+      }
+
+      const scopedSettings: SettingsV2 = {
+        ...DEFAULT_SETTINGS,
+        monitoringMode: 'per-site',
+        leadsEnabled: true,
+        scopeProfiles: [
+          {
+            id: 'prof-rt',
+            name: 'Target Scope',
+            rules: [{ pattern: 'target.com', type: 'include' }],
+          },
+        ],
+        activeScopeProfileId: 'prof-rt',
+      };
+
+      const msg: DomLeadsCollectedMessage = {
+        type: 'DOM_LEADS_COLLECTED',
+        tabId: 104,
+        url: 'https://target.com/app',
+        origin: 'https://target.com',
+        data: collected,
+      };
+      await handleDomLeadsCollected(msg, scopedSettings);
+
+      const mem = await getReconMemory();
+      const thirdPartyHost = mem.hosts.find((h) => h.hostname === 'cdn.target.com');
+      expect(thirdPartyHost).toBeDefined();
+      expect(thirdPartyHost?.discoveredVia).toBe('resource-timing');
+      expect(mem.hosts.some((h) => h.hostname === 'target.com' && h.discoveredVia === 'resource-timing')).toBe(false);
+    });
+
+    it('CAP-03: rejects DOM lead collection for unmatched origins when an active scope profile is selected', async () => {
+      const strictSettings: SettingsV2 = {
+        ...DEFAULT_SETTINGS,
+        monitoringMode: 'all-sites',
+        leadsEnabled: true,
+        activeScopeProfileId: 'prof-strict',
+        scopeProfiles: [
+          {
+            id: 'prof-strict',
+            name: 'Strict Target Only',
+            rules: [{ pattern: 'target.com', type: 'include' }],
+          },
+        ],
+      };
+
+      const msg: DomLeadsCollectedMessage = {
+        type: 'DOM_LEADS_COLLECTED',
+        tabId: 105,
+        url: 'https://unlisted.other.com/dashboard',
+        origin: 'https://unlisted.other.com',
+        data: {
+          forms: [],
+          iframes: [],
+          scripts: [{ src: '', inlineContent: 'const cfg = { endpoint: "/api/admin/users" };' }],
+          links: [],
+          metaTags: [],
+          comments: [],
+          hydrationGlobals: {},
+          resourceTiming: [],
+          storageKeyNames: { localStorage: [], sessionStorage: [] },
+        },
+      };
+
+      const res = await handleDomLeadsCollected(msg, strictSettings);
+      expect(res.leads).toHaveLength(0);
+    });
+
+    it('CAP-05: collector omits arbitrary meta content, gates hydrationGlobals on Deep Mode, and redacts emails', () => {
+      const prevDoc = globalThis.document;
+      const prevPerf = globalThis.performance;
+      const prevNodeFilter = (globalThis as unknown as { NodeFilter?: unknown }).NodeFilter;
+
+      let commentDelivered = false;
+      (globalThis as unknown as { NodeFilter?: { SHOW_COMMENT: number } }).NodeFilter = { SHOW_COMMENT: 128 };
+      globalThis.performance = { getEntriesByType: () => [] } as unknown as Performance;
+      globalThis.document = {
+        documentElement: { getAttribute: () => null },
+        body: { getAttribute: () => null },
+        getElementById: (id: string) =>
+          id === '__NEXT_DATA__' ? { textContent: '{"props":{"pageProps":{"user":"alice"}}}' } : null,
+        createNodeIterator: () => ({
+          nextNode: () => {
+            if (commentDelivered) return null;
+            commentDelivered = true;
+            return { nodeValue: 'Contact admin.canary@corp.example for token' };
+          },
+        }),
+        querySelectorAll: (selector: string) => {
+          if (selector === 'meta') {
+            return [{ getAttribute: (n: string) => (n === 'name' ? 'secret-meta' : 'SECRET_META_CANARY_XYZ') }];
+          }
+          if (selector === 'script') {
+            return [
+              {
+                getAttribute: () => null,
+                textContent:
+                  '//# sourceMappingURL=https://alice:bob@cdn.target.com/app.js.map?token=SM_CANARY#frag\nwindow.__NEXT_DATA__ = { ssn: "123-45-6789" };',
+              },
+              {
+                getAttribute: () => null,
+                textContent: '//# sourceMappingURL=data:application/json;base64,eyJzZWNyZXQiOjF9',
+              },
+            ];
+          }
+          return [];
+        },
+      } as unknown as Document;
+
+      try {
+        const normalCollected = collectDomLeads({ collectLeads: true, collectMedia: false, collectHydration: false });
+        expect(normalCollected.metaTags).toHaveLength(0);
+        expect(Object.keys(normalCollected.hydrationGlobals)).toHaveLength(0);
+        expect(JSON.stringify(normalCollected)).not.toContain('SECRET_META_CANARY_XYZ');
+        expect(JSON.stringify(normalCollected)).not.toContain('SM_CANARY');
+        expect(JSON.stringify(normalCollected)).not.toContain('alice:bob');
+        expect(JSON.stringify(normalCollected)).not.toContain('#frag');
+        expect(JSON.stringify(normalCollected)).not.toContain('123-45-6789');
+        expect(normalCollected.scripts[0]?.sourceMappingURL).toBe('https://cdn.target.com/app.js.map?token=***');
+        expect(normalCollected.scripts[1]?.sourceMappingURL).toBeUndefined();
+        expect(JSON.stringify(normalCollected.comments)).not.toContain('admin.canary@corp.example');
+        expect(normalCollected.comments.some((c) => c.includes('[email]'))).toBe(true);
+
+        commentDelivered = false;
+        const deepCollected = collectDomLeads({ collectLeads: true, collectMedia: false, collectHydration: true });
+        expect(deepCollected.hydrationGlobals.nextData).toContain('"user":"alice"');
+      } finally {
+        globalThis.document = prevDoc;
+        globalThis.performance = prevPerf;
+        (globalThis as unknown as { NodeFilter?: unknown }).NodeFilter = prevNodeFilter;
+      }
     });
   });
 });

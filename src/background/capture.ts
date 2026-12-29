@@ -216,6 +216,7 @@ export function registerCaptureListeners(
       if (details.tabId < 0) return;
 
       const isIncog = incognitoTabIds.has(details.tabId);
+      if (isIncog) return;
       const snapshot = CapturePolicy.getSnapshot();
       const isAllowed = isCaptureActiveForUrl(details.url);
 
@@ -282,6 +283,7 @@ export function registerCaptureListeners(
     (details: chrome.webRequest.WebResponseHeadersDetails): void => {
       // Only track top-level navigation and subframe frames.
       if ((details.type !== 'main_frame' && details.type !== 'sub_frame') || details.tabId < 0) return;
+      if (incognitoTabIds.has(details.tabId)) return;
       if (!isCaptureActiveForUrl(details.url)) return;
 
       const raw = details.responseHeaders ?? [];
@@ -314,9 +316,11 @@ export function registerCaptureListeners(
   addListenerSafe(
     chrome.webRequest.onResponseStarted,
     (details: chrome.webRequest.WebResponseCacheDetails): void => {
+      if (details.tabId >= 0 && incognitoTabIds.has(details.tabId)) return;
       if (
         onMediaResponseMetadata !== undefined &&
         details.tabId >= 0 &&
+        !incognitoTabIds.has(details.tabId) &&
         isCaptureActiveForUrl(details.url) &&
         (
           details.type === 'main_frame' ||
@@ -343,6 +347,7 @@ export function registerCaptureListeners(
         const reqMeta = inFlightRequests.get(details.requestId);
         inFlightRequests.delete(details.requestId);
 
+        if (incognitoTabIds.has(details.tabId)) return;
         if (!isCaptureActiveForUrl(details.url)) return;
         if (onApiHopComplete === undefined) return;
 
@@ -445,6 +450,7 @@ export function registerCaptureListeners(
 
       // Construct the completed Hop.
       const hop: Hop = {
+        requestMethod: details.method,
         requestId: details.requestId,
         url: sanitizedUrl,
         status: details.statusCode,
@@ -487,6 +493,11 @@ export function registerCaptureListeners(
     chrome.webRequest.onBeforeRedirect,
     (details: chrome.webRequest.WebRedirectionResponseDetails): void => {
       if ((details.type !== 'main_frame' && details.type !== 'sub_frame') || details.tabId < 0) return;
+      if (incognitoTabIds.has(details.tabId)) {
+        captureMap.delete(details.requestId);
+        redirectCounts.delete(details.requestId);
+        return;
+      }
       if (!isCaptureActiveForUrl(details.url)) {
         captureMap.delete(details.requestId);
         redirectCounts.delete(details.requestId);
@@ -502,6 +513,7 @@ export function registerCaptureListeners(
       const rawHeaders = toRawHeaders(raw);
       const beforeHeaders = existing?.headersReceived;
       const hop: Hop = {
+        requestMethod: details.method,
         requestId: details.requestId,
         url: sanitizeUrlForStorage(details.url),
         status: details.statusCode,

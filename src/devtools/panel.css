@@ -135,6 +135,17 @@ body {
   letter-spacing: 0.05em;
 }
 
+.capture-status {
+  padding: 5px 16px;
+  background-color: var(--bg-secondary);
+  border-bottom: 1px solid var(--border-muted);
+  color: var(--text-secondary);
+  font-size: 10px;
+}
+
+.capture-status[data-state="ready"] { color: #8be0b1; }
+.capture-status[data-state="blocked"] { color: var(--crit-color); }
+
 .panel-main {
   flex: 1;
   overflow: auto;

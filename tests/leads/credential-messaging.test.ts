@@ -17,7 +17,18 @@ describe('Credential Liveness Phase 3: Permission & Human Gate Message Flow', ()
     globalLeadStore.clearAll();
   });
 
-  const enabledSettings = { ...DEFAULT_SETTINGS, credentialLivenessEnabled: true };
+  const enabledSettings = {
+    ...DEFAULT_SETTINGS,
+    credentialLivenessEnabled: true,
+    activeScopeProfileId: 'prof-msg-test',
+    scopeProfiles: [
+      {
+        id: 'prof-msg-test',
+        name: 'Messaging Test Scope',
+        rules: [{ id: 'r1', type: 'include' as const, pattern: 'example.com' }],
+      },
+    ],
+  };
 
   const makeTestLead = (id: string, origin = 'https://example.com'): Lead => ({
     id,
@@ -126,7 +137,7 @@ describe('Credential Liveness Phase 3: Permission & Human Gate Message Flow', ()
         {
           fetchFn: mockFetch,
           checkPermission: hasPermission,
-          settings: { ...DEFAULT_SETTINGS, credentialLivenessEnabled: true },
+          settings: enabledSettings,
         }
       );
 
@@ -166,7 +177,7 @@ describe('Credential Liveness Phase 3: Permission & Human Gate Message Flow', ()
         {
           fetchFn: mockFetch,
           checkPermission: hasPermission,
-          settings: { ...DEFAULT_SETTINGS, credentialLivenessEnabled: true },
+          settings: enabledSettings,
         }
       );
 
@@ -190,7 +201,7 @@ describe('Credential Liveness Phase 3: Permission & Human Gate Message Flow', ()
       const first = await handleConfirmCredentialCheck(
         { type: 'CONFIRM_CREDENTIAL_CHECK', leadId: 'LD-REPLAY', planId, confirmedByUser: true, affirmAuthorized: true },
         sender,
-        { fetchFn: mockFetch, checkPermission: hasPermission, settings: { ...DEFAULT_SETTINGS, credentialLivenessEnabled: true } }
+        { fetchFn: mockFetch, checkPermission: hasPermission, settings: enabledSettings }
       );
       expect(first.success).toBe(true);
 
@@ -198,7 +209,7 @@ describe('Credential Liveness Phase 3: Permission & Human Gate Message Flow', ()
       const replay = await handleConfirmCredentialCheck(
         { type: 'CONFIRM_CREDENTIAL_CHECK', leadId: 'LD-REPLAY', planId, confirmedByUser: true, affirmAuthorized: true },
         sender,
-        { fetchFn: mockFetch, checkPermission: hasPermission, settings: { ...DEFAULT_SETTINGS, credentialLivenessEnabled: true } }
+        { fetchFn: mockFetch, checkPermission: hasPermission, settings: enabledSettings }
       );
       expect(replay.success).toBe(false);
       expect(replay.error).toMatch(/Invalid or expired plan/);
@@ -211,7 +222,7 @@ describe('Credential Liveness Phase 3: Permission & Human Gate Message Flow', ()
       globalSecretCandidateStore.addCandidate('LD-NOAFFIRM', 'github', 'ghp', 'ghp_abc');
 
       const sender = { url: 'chrome-extension://abcdef/src/sidepanel/sidepanel.html' };
-      const planRes = await handlePlanCredentialCheck('LD-NOAFFIRM', sender);
+      const planRes = await handlePlanCredentialCheck('LD-NOAFFIRM', sender, { settings: enabledSettings });
       const planId = planRes.plan?.planId ?? '';
 
       const mockFetch = vi.fn();
@@ -220,7 +231,7 @@ describe('Credential Liveness Phase 3: Permission & Human Gate Message Flow', ()
       const res = await handleConfirmCredentialCheck(
         { type: 'CONFIRM_CREDENTIAL_CHECK', leadId: 'LD-NOAFFIRM', planId, confirmedByUser: true, affirmAuthorized: false },
         sender,
-        { fetchFn: mockFetch, checkPermission: hasPermission, settings: { ...DEFAULT_SETTINGS, credentialLivenessEnabled: true } }
+        { fetchFn: mockFetch, checkPermission: hasPermission, settings: enabledSettings }
       );
       expect(res.success).toBe(false);
       expect(res.error).toMatch(/Authorization affirmation/);

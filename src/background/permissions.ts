@@ -204,15 +204,16 @@ export const PermissionsService = {
   /**
    * Checks whether the browser currently has permission for the specified origin.
    */
-  async hasPermissionForOrigin(origin: string): Promise<boolean> {
+  async hasPermissionForOrigin(origin: string, reportFailure = false): Promise<boolean> {
     if (!origin || typeof chrome === 'undefined' || typeof chrome.permissions === 'undefined') {
       return false;
     }
     const pattern = patternFromOrigin(origin);
-    const directCheck = await new Promise<boolean>((resolve) => {
+    const directCheck = await new Promise<boolean>((resolve, reject) => {
       chrome.permissions.contains({ origins: [pattern] }, (result) => {
         if (chrome.runtime?.lastError) {
-          resolve(false);
+          if (reportFailure) reject(new Error('Permission check unavailable'));
+          else resolve(false);
         } else {
           resolve(Boolean(result));
         }
@@ -222,10 +223,11 @@ export const PermissionsService = {
 
     const norm = normalizePermissionOrigin(origin);
     if (`${norm}/*` !== pattern) {
-      return new Promise<boolean>((resolve) => {
+      return new Promise<boolean>((resolve, reject) => {
         chrome.permissions.contains({ origins: [`${norm}/*`] }, (result) => {
           if (chrome.runtime?.lastError) {
-            resolve(false);
+            if (reportFailure) reject(new Error('Permission check unavailable'));
+            else resolve(false);
           } else {
             resolve(Boolean(result));
           }

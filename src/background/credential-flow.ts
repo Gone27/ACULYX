@@ -9,7 +9,7 @@ import type { SettingsV2 } from '../shared/types';
 import { SettingsService } from '../shared/settings';
 import { sanitizeCredentialCheck } from '../leads/store/lead-store';
 import { globalSecretCandidateStore } from './secret-candidate-store';
-import { globalLeadStore } from './leads-handler';
+import { globalLeadStore, resolveScopeStatus } from './leads-handler';
 import {
   getLivenessProbeTarget,
   executeCredentialLivenessCheck,
@@ -19,9 +19,31 @@ const PLAN_TTL_MS = 2 * 60 * 1000; // 2 minutes
 export const MAX_PROPOSED_PLANS = 50;
 
 const proposedPlans = new Map<string, ProposedCredentialPlan>();
+const planScopeFingerprints = new Map<string, string>();
+
+function computeScopeFingerprint(settings: SettingsV2): string {
+  const activeId = settings.activeScopeProfileId ?? null;
+  const activeProfile = activeId !== null
+    ? settings.scopeProfiles?.find((p) => p.id === activeId)
+    : undefined;
+  return JSON.stringify([activeId, activeProfile?.rules ?? []]);
+}
+
+function liveScopeRefused(
+  liveScope: 'in-scope' | 'out-of-scope' | 'unknown',
+  plannedFingerprint: string | undefined,
+  currentSettings: SettingsV2,
+): boolean {
+  if (liveScope !== 'in-scope') return true;
+  if (plannedFingerprint !== undefined && plannedFingerprint !== computeScopeFingerprint(currentSettings)) {
+    return true;
+  }
+  return false;
+}
 
 export function clearProposedPlans(): void {
   proposedPlans.clear();
+  planScopeFingerprints.clear();
 }
 
 export function onCredentialLivenessDisabled(): void {
@@ -111,6 +133,17 @@ export async function handlePlanCredentialCheck(
     };
   }
 
+  const livePlanScope = resolveScopeStatus(lead.url || lead.origin, settings);
+  if (livePlanScope !== 'in-scope') {
+    return {
+      type: 'PLAN_CREDENTIAL_CHECK_RESPONSE',
+      success: false,
+      leadId,
+      error:
+        'Credential checks require the target to currently match an active in-scope profile; unknown or out-of-scope targets are refused.',
+    };
+  }
+
   const candidate = globalSecretCandidateStore.getCandidate(leadId);
   if (!candidate) {
     return {
@@ -135,6 +168,7 @@ export async function handlePlanCredentialCheck(
   for (const [id, existing] of proposedPlans.entries()) {
     if (existing.leadId === leadId) {
       proposedPlans.delete(id);
+      planScopeFingerprints.delete(id);
     }
   }
 
@@ -143,6 +177,7 @@ export async function handlePlanCredentialCheck(
   for (const [id, plan] of proposedPlans.entries()) {
     if (now > plan.expiresAt) {
       proposedPlans.delete(id);
+      planScopeFingerprints.delete(id);
     }
   }
 
@@ -151,6 +186,7 @@ export async function handlePlanCredentialCheck(
     const oldestKey = proposedPlans.keys().next().value;
     if (oldestKey === undefined) break;
     proposedPlans.delete(oldestKey);
+    planScopeFingerprints.delete(oldestKey);
   }
 
   const planId =
@@ -171,6 +207,7 @@ export async function handlePlanCredentialCheck(
   };
 
   proposedPlans.set(planId, plan);
+  planScopeFingerprints.set(planId, computeScopeFingerprint(settings));
 
   return {
     type: 'PLAN_CREDENTIAL_CHECK_RESPONSE',
@@ -264,22 +301,28 @@ export async function handleConfirmCredentialCheck(
     };
   }
 
-  // Authorization gate: sending a found credential to a vendor needs the same in-scope proof as an
-  // active probe. 'unknown' is not enough. Decide BEFORE consuming the plan or the one-shot candidate,
-  // so a refusal does not destroy the credential candidate.
+  // Authorization gate: resolve exact lead URL against live settings BEFORE consuming plan/candidate.
+  const plannedFingerprint = planScopeFingerprints.get(req.planId);
   const scopedLead = globalLeadStore.getLead(req.leadId);
-  if (!scopedLead || scopedLead.scopeStatus !== 'in-scope') {
+  const initialLiveScope = scopedLead
+    ? resolveScopeStatus(scopedLead.url || scopedLead.origin, settings)
+    : 'unknown';
+  if (
+    !scopedLead ||
+    liveScopeRefused(initialLiveScope, plannedFingerprint, settings)
+  ) {
     return {
       type: 'CONFIRM_CREDENTIAL_CHECK_RESPONSE',
       success: false,
       leadId: req.leadId,
       error:
-        'Credential checks require the lead to be in scope. Add the target to your program scope first; unknown or out-of-scope targets are refused.',
+        'Credential checks require the lead to currently match an active in-scope profile. Re-open the check after updating scope.',
     };
   }
 
   // Consume plan immediately (strictly one-use)
   proposedPlans.delete(req.planId);
+  planScopeFingerprints.delete(req.planId);
 
   // Check host permission for the exact provider origin (fail closed on denial or error)
   const permissionChecker = deps.checkPermission ?? defaultCheckPermission;
@@ -298,6 +341,25 @@ export async function handleConfirmCredentialCheck(
     };
   }
 
+  // Re-verify live settings & target scope AFTER async permission prompt BEFORE consuming the secret candidate
+  const latestSettings = deps.settings ?? (deps.getSettings !== undefined ? await deps.getSettings() : await SettingsService.getSettings());
+  const latestLead = globalLeadStore.getLead(req.leadId);
+  const latestLiveScope = latestLead
+    ? resolveScopeStatus(latestLead.url || latestLead.origin, latestSettings)
+    : 'unknown';
+  if (
+    latestSettings.credentialLivenessEnabled !== true ||
+    !latestLead ||
+    liveScopeRefused(latestLiveScope, plannedFingerprint, latestSettings)
+  ) {
+    return {
+      type: 'CONFIRM_CREDENTIAL_CHECK_RESPONSE',
+      success: false,
+      leadId: req.leadId,
+      error: 'Target scope or credential check setting changed before execution; check aborted.',
+    };
+  }
+
   // Consume candidate immediately (one attempt only)
   const candidate = globalSecretCandidateStore.consumeCandidate(req.leadId);
   if (!candidate) {
@@ -306,16 +368,6 @@ export async function handleConfirmCredentialCheck(
       success: false,
       leadId: req.leadId,
       error: 'Candidate credential expired or already consumed.',
-    };
-  }
-
-  const lead = globalLeadStore.getLead(req.leadId);
-  if (!lead || lead.scopeStatus === 'out-of-scope') {
-    return {
-      type: 'CONFIRM_CREDENTIAL_CHECK_RESPONSE',
-      success: false,
-      leadId: req.leadId,
-      error: 'Target lead is missing or out of scope.',
     };
   }
 
@@ -336,9 +388,9 @@ export async function handleConfirmCredentialCheck(
   const result = sanitizeCredentialCheck(rawResult) ?? rawResult;
 
   // Update lead in store
-  lead.credentialCheck = result;
+  latestLead.credentialCheck = result;
   // Re-add to persist sanitized update
-  globalLeadStore.addLead(lead);
+  globalLeadStore.addLead(latestLead);
 
   return {
     type: 'CONFIRM_CREDENTIAL_CHECK_RESPONSE',

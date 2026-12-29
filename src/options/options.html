@@ -24,7 +24,6 @@
           <button
             class="nav-item nav-item--home active"
             data-section="home"
-            role="menuitem"
             aria-current="page"
             title="Home / Overview"
           >
@@ -36,7 +35,6 @@
           <button
             class="nav-item"
             data-section="monitoring"
-            role="menuitem"
             title="Monitoring &amp; Permissions"
           >
             <span class="nav-icon" aria-hidden="true">◉</span>
@@ -47,7 +45,6 @@
           <button
             class="nav-item"
             data-section="findings"
-            role="menuitem"
             title="Findings &amp; Analysis"
           >
             <span class="nav-icon" aria-hidden="true">◈</span>
@@ -58,7 +55,6 @@
           <button
             class="nav-item"
             data-section="cookies"
-            role="menuitem"
             title="Cookie Rules"
           >
             <span class="nav-icon" aria-hidden="true">◆</span>
@@ -69,7 +65,6 @@
           <button
             class="nav-item"
             data-section="history"
-            role="menuitem"
             title="History &amp; Data Management"
           >
             <span class="nav-icon" aria-hidden="true">▤</span>
@@ -80,7 +75,6 @@
           <button
             class="nav-item"
             data-section="scope"
-            role="menuitem"
             title="Scope &amp; Bug-Bounty Programs"
           >
             <span class="nav-icon" aria-hidden="true">🎯</span>
@@ -91,7 +85,6 @@
           <button
             class="nav-item"
             data-section="leads"
-            role="menuitem"
             title="Lead Radar &amp; Recon Intelligence"
           >
             <span class="nav-icon" aria-hidden="true">📡</span>
@@ -102,7 +95,6 @@
           <button
             class="nav-item"
             data-section="appearance"
-            role="menuitem"
             title="Appearance &amp; Accessibility"
           >
             <span class="nav-icon" aria-hidden="true">◑</span>
@@ -113,7 +105,6 @@
           <button
             class="nav-item"
             data-section="advanced"
-            role="menuitem"
             title="Advanced / Developer"
           >
             <span class="nav-icon" aria-hidden="true">⚙</span>
@@ -124,7 +115,6 @@
           <button
             class="nav-item"
             data-section="about"
-            role="menuitem"
             title="About, Privacy &amp; Copyright"
           >
             <span class="nav-icon" aria-hidden="true">ℹ</span>
@@ -149,11 +139,22 @@
         </div>
       </div>
 
+      <div class="options-compat-banner" id="options-compat-banner" role="note">
+        <strong>Compatibility Fallback View:</strong> ACULYX&apos;s primary guided Settings &amp; Normal/Hunter mode controls live inside the extension Sidepanel. Changes saved here share the same storage and beginner explanations.
+      </div>
+
       <!-- ════════════════════════════════════════════════════════════
            SECTION: Home / Overview
            ════════════════════════════════════════════════════════════ -->
       <section class="settings-section active" id="section-home" aria-labelledby="heading-home">
         <h1 class="section-title" id="heading-home">Overview</h1>
+
+        <details class="section-desc">
+          <summary>Getting started with site access</summary>
+          <p>Per-site monitoring waits for your permission. Choose Off to stop new observations. All sites requires broader browser access. Revoke permissions in the browser at any time.</p>
+          <p>Results describe what the browser observed after approval. Check coverage before drawing conclusions. Optional actions that send requests require a separate decision.</p>
+          <p>History stays in this browser. Defaults are 7 days and 10 entries per site. Use History to remove saved history or Delete reviews to clear optional reviews separately.</p>
+        </details>
 
         <!-- Status cards row: 6 core effective controls -->
         <div class="home-cards-row">
@@ -251,7 +252,7 @@
         <!-- Version / privacy badge -->
         <div class="home-footer-row">
           <span class="home-version-badge" id="home-version-badge">ACULYX v—</span>
-          <span class="home-privacy-badge">Analysis is local — nothing leaves your device unless you approve a credential check</span>
+          <span class="home-privacy-badge">Passive analysis is local. Provider checks and Hunter verification require confirmation.</span>
         </div>
       </section>
 
@@ -267,14 +268,14 @@
 
           <label class="radio-label">
             <input type="radio" name="monitoringMode" value="per-site" id="mode-per-site">
-            <span class="radio-title">Per-site opt-in</span>
+            <span class="radio-title">Per-site opt-in <span data-glossary-slot="per-site-opt-in"></span></span>
             <span class="radio-desc">Only sites you explicitly grant access to.</span>
           </label>
 
           <label class="radio-label">
             <input type="radio" name="monitoringMode" value="all-sites" id="mode-all-sites">
-            <span class="radio-title">Monitor all sites</span>
-            <span class="radio-desc">Requires broad host permission (granted on first use).</span>
+            <span class="radio-title">Monitor all sites <span data-glossary-slot="all-sites"></span></span>
+            <span class="radio-desc">Requires broad browser access. You can decline it. Monitoring pauses if access is incomplete.</span>
           </label>
 
           <label class="radio-label">
@@ -296,7 +297,7 @@
 
         <!-- Per-site allowlist -->
         <div id="section-allowlist" tabindex="-1">
-          <h3 class="subsection-title">Per-site allowlist</h3>
+          <h3 class="subsection-title">Per-site allowlist <span data-glossary-slot="host-permission"></span> <span data-glossary-slot="origin"></span></h3>
           <p class="section-desc">Origins you have already granted access to. Click <em>Remove</em> to revoke.</p>
           <ul class="allowlist" id="allowlist" aria-label="Allowed origins"></ul>
           <p class="allowlist-empty-msg" id="allowlist-empty" hidden>
@@ -313,7 +314,7 @@
         <p class="section-desc">Control which findings are shown in the popup and side panel. These settings affect display only — all rules still run.</p>
 
         <fieldset class="checkbox-group" id="severity-group">
-          <legend class="subsection-title">Severity display filter</legend>
+          <legend class="subsection-title">Severity display filter <span data-glossary-slot="severity-filter"></span></legend>
           <p class="section-desc small">Only findings at or above these severities appear in the popup.</p>
 
           <label class="checkbox-label">
@@ -344,7 +345,7 @@
 
         <!-- Grade explanation (read-only) -->
         <div class="info-block">
-          <h3 class="subsection-title">Grade scale</h3>
+          <h3 class="subsection-title">Grade scale <span data-glossary-slot="site-grade"></span></h3>
           <dl class="grade-scale-list">
             <div class="grade-scale-row"><dt class="grade-chip grade-a">A</dt><dd>90–100 — Excellent security posture</dd></div>
             <div class="grade-scale-row"><dt class="grade-chip grade-b">B</dt><dd>70–89 — Good, minor issues present</dd></div>
@@ -355,7 +356,7 @@
 
         <!-- Researcher Triage & Report Management -->
         <div class="info-block" id="section-triage-management">
-          <h3 class="subsection-title">Researcher Triage &amp; Report Management</h3>
+          <h3 class="subsection-title">Researcher Triage &amp; Report Management <span data-glossary-slot="researcher-triage"></span></h3>
           <p class="section-desc small">
             Review states and research notes are stored locally and decoupled from automated scanner findings.
           </p>
@@ -370,7 +371,7 @@
            SECTION: Cookie Rules
            ════════════════════════════════════════════════════════════ -->
       <section class="settings-section" id="section-cookies" hidden aria-labelledby="heading-cookies">
-        <h2 class="section-title" id="heading-cookies">Cookie Rules</h2>
+        <h2 class="section-title" id="heading-cookies">Cookie Rules <span data-glossary-slot="cookie-sensitivity-rules"></span></h2>
         <p class="section-desc" id="custom-cookies-desc">Customize cookie sensitivity rules. Enter comma-separated cookie names (not values).</p>
 
         <div class="field-row">
@@ -417,7 +418,7 @@
         <h2 class="section-title" id="heading-history">History &amp; Data Management</h2>
         <p class="section-desc">Configure audit history retention and manage stored data.</p>
 
-        <h3 class="subsection-title">Retention</h3>
+        <h3 class="subsection-title">Retention <span data-glossary-slot="data-retention"></span></h3>
         <div class="field-row">
           <label class="field-label" for="retain-history-days">
             Retain history for
@@ -425,13 +426,17 @@
               type="number"
               id="retain-history-days"
               name="retainHistoryDays"
-              min="0"
+              min="1"
               max="365"
               step="1"
               class="number-input"
               aria-describedby="retain-history-days-hint"
             >
-            days &nbsp;<span class="field-hint" id="retain-history-days-hint">(0 = keep forever)</span>
+            days &nbsp;<span class="field-hint" id="retain-history-days-hint">(1–365 days; count cap still applies)</span>
+          </label>
+          <label class="checkbox-label" for="retain-no-limit" style="margin-top: 8px; display: inline-flex; align-items: center; gap: 6px;">
+            <input type="checkbox" id="retain-no-limit">
+            <span>No age limit (keep until per-origin entry count cap)</span>
           </label>
         </div>
         <div class="field-row">
@@ -465,7 +470,10 @@
         <div class="danger-zone field-row">
           <div class="danger-actions">
             <button type="button" id="btn-clear-history" class="btn-danger">Clear all history</button>
-            <button type="button" id="btn-clear-private" class="btn-danger">Clear private records</button>
+            <span class="settings-label-with-info">
+              <button type="button" id="btn-clear-private" class="btn-danger">Clear private records</button>
+              <span data-glossary-slot="incognito-isolation"></span>
+            </span>
             <button type="button" id="btn-clear-all" class="btn-danger btn-danger--prominent">Reset ALL local data</button>
           </div>
           <p class="field-hint">These actions are permanent and cannot be undone.</p>
@@ -493,7 +501,7 @@
         </div>
 
         <div class="flex-between">
-          <h3 class="subsection-title">Scope Profiles</h3>
+          <h3 class="subsection-title">Scope Profiles <span data-glossary-slot="scope-profile"></span></h3>
           <button type="button" class="btn-secondary btn-sm" id="btn-add-scope-profile">+ New Profile</button>
         </div>
 
@@ -508,10 +516,13 @@
 
         <!-- Master toggle: Enable Lead Radar -->
         <div class="field-row">
-          <label class="checkbox-label" for="leads-enabled-toggle">
-            <input type="checkbox" id="leads-enabled-toggle" name="leadsEnabled">
-            <span class="checkbox-title">Enable Lead Radar</span>
-          </label>
+          <span class="settings-label-with-info">
+            <label class="checkbox-label" for="leads-enabled-toggle">
+              <input type="checkbox" id="leads-enabled-toggle" name="leadsEnabled">
+              <span class="checkbox-title">Enable Lead Radar</span>
+            </label>
+            <span data-glossary-slot="lead-radar"></span>
+          </span>
           <p class="field-hint">
             Passively correlates vulnerabilities, auth posture shifts, endpoints, and leak vectors into prioritized, actionable security leads.
           </p>
@@ -519,21 +530,24 @@
 
         <!-- Deep Mode toggle -->
         <div class="field-row" style="margin-top: 16px;">
-          <label class="checkbox-label" for="deep-mode-toggle">
-            <input type="checkbox" id="deep-mode-toggle" name="deepModeEnabled">
-            <span class="checkbox-title">Enable Deep Mode (Main-World Hooking)</span>
-          </label>
+          <span class="settings-label-with-info">
+            <label class="checkbox-label" for="deep-mode-toggle">
+              <input type="checkbox" id="deep-mode-toggle" name="deepModeEnabled">
+              <span class="checkbox-title">Enable Deep Mode (Main-World Hooking)</span>
+            </label>
+            <span data-glossary-slot="deep-parameter-analysis"></span>
+          </span>
           <div class="field-warning" style="margin-top: 6px; padding: 10px; background: rgba(138, 43, 226, 0.1); border-left: 3px solid var(--sc-violet, #8a2be2); border-radius: 4px;">
             <strong style="color: var(--sc-violet-light, #a78bfa);">Consent Disclosure &amp; Safety Invariant:</strong>
             <p style="font-size: 12px; margin-top: 4px; color: var(--text-muted);">
-              Deep Mode registers lightweight in-memory hooks inside page execution contexts to observe sink invocations (such as <code>innerHTML</code>, <code>eval</code>), cross-origin <code>postMessage</code> routing, and sensitive token writes to Web Storage. In accordance with ACULYX privacy standards, runtime values are only inspected in-memory to detect token structure; raw payloads and secrets are never persisted or exported.
+              Deep Mode registers lightweight in-memory hooks inside page execution contexts to observe sink invocations (such as <code>innerHTML</code>, <code>document.write</code>), cross-origin <code>postMessage</code> routing, and sensitive token writes to Web Storage. In accordance with ACULYX privacy standards, runtime values are only inspected in-memory to detect token structure; raw payloads and secrets are never persisted or exported.
             </p>
           </div>
         </div>
 
         <!-- Recon Memory Management -->
         <div class="field-row" style="margin-top: 24px;">
-          <h3 class="subsection-title">Reconnaissance Memory</h3>
+          <h3 class="subsection-title">Reconnaissance Memory <span data-glossary-slot="reconnaissance-memory"></span></h3>
           <p class="field-hint">
             ACULYX accumulates discovered unique hostnames, endpoints, and query parameters per origin to build high-signal wordlists and surface attack surface expansion.
           </p>
@@ -550,16 +564,19 @@
 
         <!-- Hunter Engine (Gated Active Validation) -->
         <div class="field-row" style="margin-top: 24px;">
-          <h3 class="subsection-title">Hunter Engine (Active Validation)</h3>
+          <h3 class="subsection-title">Hunter Engine (Active Validation) <span data-glossary-slot="operating-mode"></span></h3>
           <p class="field-hint">
             Configures client-side targeted probes for in-scope leads. Strictly gated to explicit in-scope targets under an active Bug-Bounty Scope Profile.
           </p>
 
           <div style="margin-top: 8px;">
-            <label class="checkbox-label" for="hunter-enabled-toggle">
-              <input type="checkbox" id="hunter-enabled-toggle" name="hunterEnabled">
-              <span>Enable Hunter Probe Engine</span>
-            </label>
+            <span class="settings-label-with-info">
+              <label class="checkbox-label" for="hunter-enabled-toggle">
+                <input type="checkbox" id="hunter-enabled-toggle" name="hunterEnabled">
+                <span>Enable Hunter Probe Engine</span>
+              </label>
+              <span data-glossary-slot="active-hunter-probe"></span>
+            </span>
           </div>
 
           <div style="margin-top: 12px; display: flex; flex-direction: column; gap: 8px;">
@@ -569,12 +586,18 @@
             </div>
 
             <div>
-              <label for="hunter-max-rps" style="display: block; font-size: 12px; font-weight: 600; margin-bottom: 4px;">Max Requests Per Second (RPS Rate Limit):</label>
+              <span class="settings-label-with-info">
+                <label for="hunter-max-rps" style="display: block; font-size: 12px; font-weight: 600; margin-bottom: 4px;">Max Requests Per Second (RPS Rate Limit):</label>
+                <span data-glossary-slot="rate-limit"></span>
+              </span>
               <input type="number" id="hunter-max-rps" class="text-input" style="width: 120px;" min="0.1" max="5" step="0.5" value="1">
             </div>
 
             <div>
-              <label for="hunter-custom-headers" style="display: block; font-size: 12px; font-weight: 600; margin-bottom: 4px;">Program Verification Headers (Key: Value):</label>
+              <span class="settings-label-with-info">
+                <label for="hunter-custom-headers" style="display: block; font-size: 12px; font-weight: 600; margin-bottom: 4px;">Program Verification Headers (Key: Value):</label>
+                <span data-glossary-slot="program-headers"></span>
+              </span>
               <textarea id="hunter-custom-headers" class="textarea-input" rows="2" style="width: 100%; max-width: 480px;" placeholder="X-Bug-Bounty: hackerone-username&#10;X-Security-Researcher: your-handle"></textarea>
             </div>
           </div>
@@ -582,7 +605,7 @@
 
         <!-- Credential Liveness (Opt-in Provider Checks) -->
         <div class="field-row" style="margin-top: 24px;">
-          <h3 class="subsection-title">Credential Liveness Checks</h3>
+          <h3 class="subsection-title">Credential Liveness Checks <span data-glossary-slot="credential-liveness"></span></h3>
           <p class="field-hint">
             Disabled by default. When enabled, allows user-initiated 1-request liveness checks on detected secrets against vendor endpoints (GitHub, Stripe, Slack). Never runs automatically.
           </p>
@@ -603,22 +626,46 @@
           </p>
 
           <div style="margin-top: 8px;">
-            <label class="checkbox-label" for="media-detection-enabled-toggle">
-              <input type="checkbox" id="media-detection-enabled-toggle" name="mediaDetectionEnabled">
-              <span>Enable Media &amp; Documents Passive Inventory</span>
-            </label>
+            <span class="settings-label-with-info">
+              <label class="checkbox-label" for="media-detection-enabled-toggle">
+                <input type="checkbox" id="media-detection-enabled-toggle" name="mediaDetectionEnabled">
+                <span>Enable Media &amp; Documents Passive Inventory</span>
+              </label>
+              <span data-glossary-slot="media-passive-inventory"></span>
+            </span>
           </div>
 
           <div style="margin-top: 10px;">
-            <label class="checkbox-label" for="ml-shadow-enabled-toggle">
-              <input type="checkbox" id="ml-shadow-enabled-toggle" name="mlShadowEnabled">
-              <span>Local ML Review-Priority Shadow Mode (diagnostic only, no grade/UI changes)</span>
-            </label>
+            <span class="settings-label-with-info">
+              <label class="checkbox-label" for="ml-shadow-enabled-toggle">
+                <input type="checkbox" id="ml-shadow-enabled-toggle" name="mlShadowEnabled" aria-describedby="ml-limit">
+                <span>Experimental review order (local, optional)</span>
+              </label>
+              <span data-glossary-slot="ml-shadow-scoring"></span>
+              <span id="ml-limit">Tested on synthetic examples only. Real-world accuracy is unknown. Scores do not measure probability. In experimental sorting, uncertain items follow scored items in standard order.</span>
+            </span>
           </div>
 
           <div style="display: flex; gap: 12px; margin-top: 12px; align-items: center;">
             <button type="button" class="btn-secondary btn-sm" id="btn-clear-media-dismissals">Clear All Media Dismissals (7-day TTL)</button>
             <span id="media-dismissals-status" class="status-message" role="status"></span>
+          </div>
+          <div class="setting-row">
+            <span class="settings-label-with-info">
+              <label><input type="checkbox" id="review-data-enable"> Save explicit reviews to a local dataset</label>
+              <span data-glossary-slot="review-dataset"></span>
+            </span>
+            <span class="settings-label-with-info" style="margin-top:6px;">
+              <label><input type="checkbox" id="review-feature-enable"> Opt-in: Save pre-review ML feature snapshots (v3, off by default)</label>
+            </span>
+            <p>Only explicit reviews are saved. Optional numeric snapshots stay in memory until review or tab close. Reviews expire after 180 days. Turning off snapshots removes saved vectors and keeps labels. Turning off the dataset deletes both.</p>
+            <button type="button" id="review-data-export">Preview export</button>
+            <button type="button" id="review-data-clear">Delete reviews</button>
+            <p id="review-data-status" role="status"></p>
+            <p id="review-data-progress" hidden></p>
+            <dialog id="review-data-preview" aria-label="Local review dataset"><pre id="review-export-text"></pre>
+              <form method="dialog"><button>Close</button> <button value="download">Save JSON</button></form>
+            </dialog>
           </div>
         </div>
       </section>
@@ -696,10 +743,13 @@
           <p class="section-desc" id="evaluation-mode-desc">
             Evaluation Mode: evaluation only, no billing or entitlement, no effect on security checks. Enables multi-host Attack Surface Graph accumulation and diagnostic inspection.
           </p>
-          <label class="checkbox-label" for="eval-mode-toggle">
-            <input type="checkbox" id="eval-mode-toggle" name="evaluationMode" aria-describedby="evaluation-mode-desc">
-            <span>Enable evaluation mode (Attack Surface Graph accumulation)</span>
-          </label>
+          <span class="settings-label-with-info">
+            <label class="checkbox-label" for="eval-mode-toggle">
+              <input type="checkbox" id="eval-mode-toggle" name="evaluationMode" aria-describedby="evaluation-mode-desc">
+              <span>Enable evaluation mode (Attack Surface Graph accumulation)</span>
+            </label>
+            <span data-glossary-slot="evaluation-mode"></span>
+          </span>
         </div>
       </section>
 
@@ -746,13 +796,13 @@
           <div class="about-row">
             <span class="about-label">Data policy</span>
             <span class="about-value">
-              All analysis is performed <strong>entirely on your device</strong>. No header values, cookie names, URLs, or findings are ever transmitted to any server. Cookie values are never accessed, persisted, or exported.
+              Passive analysis runs on this device. You can save reports and review data locally. A confirmed provider check sends the selected credential to its issuer. Hunter verification sends a request to the target you approve.
             </span>
           </div>
           <div class="about-row">
             <span class="about-label">Network policy</span>
             <span class="about-value">
-              Extension pages enforce a strict <code>connect-src</code>: only the extension itself plus three vendor APIs (GitHub, Stripe, Slack) that are used solely by the optional, off-by-default credential check you confirm yourself. No telemetry.
+              Normal mode allows confirmed checks with GitHub, Stripe, and Slack. Enabling Hunter mode inside ACULYX also allows confirmed, scope-checked requests to approved targets after explicit browser permission consent. No telemetry.
             </span>
           </div>
           <div class="about-row">

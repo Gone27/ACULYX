@@ -48,8 +48,6 @@ describe('P0 Content Script Standalone Packaging & Classic Syntax', () => {
     { target: 'Chrome dist main-world', file: path.join(PROJECT_ROOT, 'dist/content/main-world-hooks.js') },
     { target: 'Firefox dist', file: path.join(PROJECT_ROOT, 'dist-firefox/content/dom-collector.js') },
     { target: 'Firefox dist main-world', file: path.join(PROJECT_ROOT, 'dist-firefox/content/main-world-hooks.js') },
-    { target: 'Hunter dist', file: path.join(PROJECT_ROOT, 'dist-hunter/content/dom-collector.js') },
-    { target: 'Hunter dist main-world', file: path.join(PROJECT_ROOT, 'dist-hunter/content/main-world-hooks.js') },
   ];
 
   for (const { target, file } of artifactPaths) {
@@ -131,16 +129,7 @@ describe('P0 Content Script Standalone Packaging & Classic Syntax', () => {
     });
   }
 
-  it('keeps main-world window.eval hook as a strict pass-through taint observer (AMO audit check)', () => {
-    const srcPath = path.join(PROJECT_ROOT, 'src/content/main-world-hooks.ts');
-    const src = fs.readFileSync(srcPath, 'utf8');
-
-    // Constrained pass-through contract: saves original window.eval, checks taint on code,
-    // and delegates exclusively to origEval without evaluating extension-supplied scripts.
-    expect(src).toContain('const origEval = window.eval;');
-    expect(src).toContain("checkTaint(code, 'window.eval');");
-    expect(src).toContain('return origEval.call(this, code);');
-
+  it('preserves the native page eval binding during MAIN-world installation', () => {
     const distFirefoxPath = path.join(PROJECT_ROOT, 'dist-firefox/content/main-world-hooks.js');
     if (fs.existsSync(distFirefoxPath)) {
       const code = fs.readFileSync(distFirefoxPath, 'utf8');
@@ -195,11 +184,13 @@ describe('P0 Content Script Standalone Packaging & Classic Syntax', () => {
       sandbox.globalThis = sandbox;
       sandbox.window = mockWindow;
 
+      const nativeEval = mockWindow.eval;
       vm.runInNewContext(code, sandbox, { filename: 'main-world-hooks.js' });
+      expect(mockWindow.eval).toBe(nativeEval);
       // Installing the hook itself must never invoke eval()
       expect(evalCalls).toBe(0);
 
-      // Calling the wrapped eval passes through cleanly to origEval
+      // Page code retains the original callable
       const wrappedEval = mockWindow.eval as (arg: unknown) => unknown;
       const out = wrappedEval('probe1234');
       expect(out).toBe('passthru-result');

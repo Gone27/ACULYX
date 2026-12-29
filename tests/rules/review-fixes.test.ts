@@ -2,9 +2,12 @@ import { describe, it, expect } from 'vitest';
 import { checkHsts } from '../../src/rules/headers/hsts';
 import { checkXcto } from '../../src/rules/headers/xcto';
 import { checkCsp } from '../../src/rules/headers/csp';
+import { checkXfo } from '../../src/rules/headers/xfo';
+import { checkCacheCookie } from '../../src/rules/headers/cache-cookie';
+import { checkHostPrefix, checkCookies } from '../../src/rules/cookies/cookies';
 import { isSensitiveCookie } from '../../src/rules/utils';
 import { detectSecrets } from '../../src/leads/detectors/f1-secrets';
-import type { Hop } from '../../src/shared/types';
+import type { CookieRecord, Finding, Hop } from '../../src/shared/types';
 
 function hop(url: string, raw: Array<[string, string]>): Hop {
   const headers: Record<string, string> = {};
@@ -102,5 +105,85 @@ describe('secret detectors', () => {
   });
   it('does not flag placeholders', () => {
     expect(hit('t="hf_YOUR_TOKEN_GOES_HERE_xxxxxxxxxxxxxxxxxxxx"')).toBe('');
+  });
+});
+
+describe('Priority 2 rule correctness regressions (HDR-01, COOKIE-01, CACHE-01)', () => {
+  it('HDR-01 & HDR-02: preserves CSP-005W and runs XFO-001 for wildcard * and wildcard scheme hosts like https://*', () => {
+    const multiPolicyHop = hop('https://a.com/', [
+      ['Content-Security-Policy', "default-src 'self'"],
+      ['Content-Security-Policy', 'frame-ancestors *'],
+    ]);
+    const cspRes = checkCsp(multiPolicyHop);
+    expect(ids(cspRes.findings)).toContain('CSP-005W');
+    const xfoRes = checkXfo(multiPolicyHop, cspRes.directives);
+    expect(ids(xfoRes)).toContain('XFO-001');
+
+    const httpsWildcardHop = hop('https://a.com/', [
+      ['Content-Security-Policy', "default-src 'self'; frame-ancestors https://*"],
+    ]);
+    const httpsWildcardRes = checkCsp(httpsWildcardHop);
+    expect(ids(httpsWildcardRes.findings)).toContain('CSP-005W');
+    expect(ids(checkXfo(httpsWildcardHop, httpsWildcardRes.directives))).toContain('XFO-001');
+  });
+
+  it('COOKIE-01 & COOKIE-02: flags header-derived __Host- and __Host-Http- cookies lacking explicit Path= in Set-Cookie', () => {
+    const cookie: CookieRecord = {
+      name: '__Host-session',
+      domain: 'a.com',
+      domainAttributePresent: false,
+      path: '/',
+      pathAttributePresent: false,
+      secure: true,
+      httpOnly: true,
+      sameSite: 'lax',
+      session: true,
+      expiresAt: null,
+      partitioned: false,
+      setByJs: false,
+      isThirdParty: false,
+      evidenceSource: 'set-cookie-header',
+    };
+    const finding = checkHostPrefix(cookie);
+    expect(finding).not.toBeNull();
+    expect(finding?.ruleId).toBe('COOK-005');
+    expect(finding?.outcome).toBe('fail');
+
+    const hostHttpCookie: CookieRecord = {
+      ...cookie,
+      name: '__Host-Http-session',
+      path: '/auth/login',
+    };
+    // Simulate header normalization to "/" when Path attribute was omitted
+    const normalizedHostHttpCookie: CookieRecord = {
+      ...hostHttpCookie,
+      path: '/',
+      pathAttributePresent: false,
+    };
+    const hostHttpFindings = checkCookies(
+      [normalizedHostHttpCookie],
+      true,
+      [],
+      [],
+    );
+    expect(
+      hostHttpFindings.some(
+        (f: Finding) => f.ruleId === 'COOK-007' && f.outcome === 'fail' && /Path attribute missing/i.test(f.evidence),
+      ),
+    ).toBe(true);
+  });
+
+  it('CACHE-01: distinguishes private (shared-cache pass) from no-cache without no-store (fail)', () => {
+    const sensitiveHeader: [string, string] = ['Set-Cookie', 'session=secret; Path=/; Secure; HttpOnly'];
+    const noCacheFindings = checkCacheCookie(
+      hop('https://a.com/', [['Cache-Control', 'no-cache'], sensitiveHeader]),
+    );
+    expect(noCacheFindings.some((f) => f.ruleId === 'CACHE-001' && f.outcome === 'fail')).toBe(true);
+
+    const privateFindings = checkCacheCookie(
+      hop('https://a.com/', [['Cache-Control', 'private, max-age=0'], sensitiveHeader]),
+    );
+    expect(privateFindings.some((f) => f.ruleId === 'CACHE-001' && f.outcome === 'fail')).toBe(false);
+    expect(privateFindings.some((f) => f.ruleId === 'CACHE-001' && f.outcome === 'pass')).toBe(true);
   });
 });

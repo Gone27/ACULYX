@@ -77,3 +77,9 @@ jobs:
 - **Cookie Value Rejection**: Cookie inputs containing a `value` field are rejected immediately. Only cookie metadata attributes (`name`, `domain`, `secure`, `httpOnly`, `sameSite`, `partitioned`) are evaluated.
 - **Redaction**: All `Set-Cookie` header values in HAR/JSON inputs are redacted before evaluation.
 - **SSRF Protection & Private IP Blocking**: When auditing live targets via `--url`, direct requests and intermediate redirect hops to private IPv4 ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `127.0.0.0/8`), IPv6 local addresses (`[::1]`, `fe80::/10`, `fc00::/7`), and cloud metadata IP (`169.254.169.254`) are blocked by default. Pass `--allow-private-ips` for local development servers (`http://localhost:3000`).
+
+### Offline navigation HAR
+
+Choose HAR in Findings to preview observed navigation metadata. Each retained hop gets a synthetic URL such as `https://capture.invalid/hop/1`. Use that exact entry URL with `--har FILE --url URL` to select it offline. The CLI returns the import source and an unscored report. It skips security rules because the export omits headers and cookies. A severity gate exits with code 2 for this input. Use `--fail-on never` for a metadata-only import. Score comparisons require two scored captures.
+
+HAR selection uses the exact request URL before redaction. Reports mask query values, strip fragments and remove embedded credentials from the target. Imported JSON reports, SARIF properties and bundles carry `freshCapture: false`. Two selectors that differ only in private values can have the same masked target in a report.

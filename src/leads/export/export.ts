@@ -1,8 +1,15 @@
-import type { Lead } from '../types';
+import {
+  MEDIA_LIMITS, MEDIA_SPEC_VERSION, MEDIA_UNSUPPORTED_SOURCES, VALID_MEDIA_OBSERVED_VIA,
+  type MediaCoverageSummary, type MediaObservedVia, type MediaQuotaBucket,
+} from '../media-contracts';
+import { isCleanClipboardLocation } from '../../shared/reporting/clipboard';
+import { readExplanation } from '../explanation';
+import { normalizeLeadFamily, type Lead } from '../types';
 import type { ScopeProfile, ScopeRule } from '../../shared/scope/contracts';
 import {
   maskSecret,
   maskLocation,
+  sha256Hex,
   sanitizeEvidenceExcerpt,
   isExcerptDisallowedLead,
   MAX_EVIDENCE_EXCERPT_CHARS,
@@ -12,7 +19,6 @@ import { sanitizeFacts, sanitizeVerdict } from '../verify/sanitize';
 import { sanitizeCredentialCheck } from '../store/lead-store';
 import { sanitizeMediaObservation } from '../store/media-store';
 
-const VALID_FAMILIES = new Set<string>(['F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8']);
 const VALID_TIERS = new Set<string>(['observed', 'strong', 'weak', 'whisper']);
 const VALID_POTENTIALS = new Set<string>(['critical', 'high', 'medium', 'low', 'info']);
 const VALID_SENSORS = new Set<string>(['S1', 'S2', 'S3', 'S4', 'S5']);
@@ -183,25 +189,53 @@ export function parseIntigritiScope(jsonStr: string): ExtendedScopeProfile {
 export function generateNameOnlyWordlist(params: string[], endpoints: string[]): string {
   const uniqueNames = new Set<string>();
 
-  for (const p of params) {
-    if (p.trim().length > 0) {
-      uniqueNames.add(p.trim());
-    }
+  for (const name of generateObservedParameterWordlist(params).split('\n')) {
+    if (name) uniqueNames.add(name);
   }
 
-  for (const ep of endpoints) {
-    const segments = ep.split(/[/\\?&#=._-]+/).filter(s => s.trim().length > 0);
-    for (const seg of segments) {
-      if (!/^[0-9]+$/.test(seg) && seg.length > 1) {
-        uniqueNames.add(seg.trim());
-      }
+  for (const path of generateObservedPathWordlist(endpoints).split('\n')) {
+    if (!path) continue;
+    for (const segment of path.split(/[/._-]+/)) {
+      if (segment.length > 1 && !/^\d+$/.test(segment)) uniqueNames.add(segment);
     }
-    if (ep.trim().length > 0) {
-      uniqueNames.add(ep.trim());
-    }
+    uniqueNames.add(path);
   }
 
   return Array.from(uniqueNames).join('\n');
+}
+
+/** ffuf path candidates from already observed endpoints; strips origins, queries, and fragments. */
+export function generateObservedPathWordlist(endpoints: string[]): string {
+  const paths = new Set<string>();
+  for (const endpoint of endpoints) {
+    const raw = endpoint.trim();
+    if (raw.length === 0 || /[\r\n\x00-\x1f]/.test(raw)) continue;
+    let path = '';
+    try {
+      if (/^https?:\/\//i.test(raw)) {
+        path = new URL(raw).pathname;
+      } else {
+        path = raw.split(/[?#]/, 1)[0] ?? '';
+      }
+    } catch {
+      continue;
+    }
+    if (!path.startsWith('/') || path.startsWith('//') || path.length > 2048) continue;
+    if (!isCleanClipboardLocation('https://export.invalid' + path)) continue;
+    paths.add(path);
+  }
+  return [...paths].sort().join('\n');
+}
+
+/** Parameter-name candidates only; rejects values and unexpected syntax. */
+export function generateObservedParameterWordlist(params: string[]): string {
+  const names = new Set<string>();
+  for (const param of params) {
+    const name = param.trim();
+    if (/^[A-Za-z0-9][A-Za-z0-9._~-]{0,99}$/.test(name) &&
+        isCleanClipboardLocation('https://export.invalid/' + name)) names.add(name);
+  }
+  return [...names].sort().join('\n');
 }
 
 /**
@@ -263,7 +297,7 @@ function sanitizeReportLead(lead: Lead): Lead {
       ? sanitizeExportString(lead.remediation)
       : undefined;
 
-  const family = VALID_FAMILIES.has(lead.family) ? lead.family : 'F8';
+  const family = normalizeLeadFamily(lead.family).family;
   const tier = VALID_TIERS.has(lead.tier) ? lead.tier : 'whisper';
   const potential = VALID_POTENTIALS.has(lead.potential) ? lead.potential : 'info';
   const sourceSensor = VALID_SENSORS.has(lead.sourceSensor) ? lead.sourceSensor : 'S2';
@@ -311,6 +345,7 @@ function sanitizeReportLead(lead: Lead): Lead {
     title,
     needs,
     doesNotProve,
+    explain: readExplanation(lead.explain, ruleId),
     evidence: {
       preview,
       location,
@@ -340,14 +375,52 @@ function sanitizeReportLead(lead: Lead): Lead {
   };
 }
 
+// Export bounded numeric fields and known category names only. Never spread incoming IPC data.
+export function mediaCoverageReport(coverage: MediaCoverageSummary) {
+  const count = (value?: number): number =>
+    typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+  const overflow = coverage.overflow;
+  const droppedByClass = Object.fromEntries(Object.keys(MEDIA_LIMITS.quotas).map(key =>
+    [key, count(overflow.droppedByClass[key as MediaQuotaBucket])]));
+  const collectorDropsBySource = Object.fromEntries(Array.from(VALID_MEDIA_OBSERVED_VIA, key =>
+    [key, count(overflow.collectorDropsBySource?.[key as MediaObservedVia])]));
+  return {
+    schemaVersion: 1, mediaSpecVersion: MEDIA_SPEC_VERSION, access: 'not checked',
+    incomplete: overflow.incomplete === true || count(overflow.droppedTotal) > 0,
+    attempted: count(overflow.rawAttempted ?? overflow.rawObserved), processed: count(overflow.rawObserved),
+    retained: count(overflow.retainedTotal), dropped: count(overflow.droppedTotal),
+    droppedByClass, collectorDropsBySource, unsupportedSources: MEDIA_UNSUPPORTED_SOURCES,
+    limits: { candidates: MEDIA_LIMITS.maxRawPerDocument, images: MEDIA_LIMITS.rawImageWorkCapPerDocument,
+      retained: MEDIA_LIMITS.maxRetainedPerDocument, classQuotas: MEDIA_LIMITS.quotas },
+  };
+}
+
+export function mediaCoverageText(coverage: MediaCoverageSummary): string {
+  const report = mediaCoverageReport(coverage);
+  const describeCounts = (counts: Record<string, number>): string => Object.entries(counts)
+    .filter(([, value]) => value > 0).map(([key, value]) => key + ' ' + value).join(', ');
+  const sources = describeCounts(report.collectorDropsBySource);
+  const classes = describeCounts(report.droppedByClass);
+  return [
+    report.incomplete ? 'Incomplete media coverage' : 'Media inventory',
+    report.attempted + ' attempted, ' + report.processed + ' processed, ' + report.retained + ' retained',
+    report.dropped + ' dropped' + (classes ? ' (' + classes + ')' : ''),
+    sources ? 'Collector drops by source (' + sources + ')' : '',
+    'Limits of ' + report.limits.candidates + ' candidates, ' + report.limits.images + ' likely images and ' +
+      report.limits.retained + ' retained items per document',
+    ...report.unsupportedSources, 'Access not checked',
+  ].filter(Boolean).join(' / ');
+}
+
 /**
  * Exports leads to a Markdown report without leaking secrets or canaries.
  */
-export function formatLeadsReportMarkdown(leads: Lead[]): string {
+export function formatLeadsReportMarkdown(leads: Lead[], coverage?: MediaCoverageSummary | null): string {
   const sanitized = leads.map(sanitizeReportLead);
 
   const lines: string[] = [
     '# ACULYX Security Leads Assessment Report',
+    ...(coverage?.enabled === true ? ['', mediaCoverageText(coverage)] : []),
     '',
     `Generated on: ${new Date().toISOString()}`,
     `Total leads: ${sanitized.length}`,
@@ -360,6 +433,11 @@ export function formatLeadsReportMarkdown(leads: Lead[]): string {
     lines.push(`## [${lead.potential.toUpperCase()} POTENTIAL (HYPOTHESIS)] ${lead.title} (${lead.ruleId})`);
     lines.push(`- **Status**: Lead Hypothesis (Not a verified exploit) | **Family**: ${lead.family} | **Tier**: ${lead.tier} | **Confidence**: ${lead.confidence}`);
     lines.push(`- **Scope Status**: ${lead.scopeStatus}`);
+    if (lead.explain) {
+      lines.push('- Observed: ' + lead.explain.observed, '- Inference: ' + lead.explain.inferred,
+        '- Unverified: ' + lead.explain.notVerified, '- Possible explanations: ' + lead.explain.likelyConfusions,
+        '- Manual review: ' + lead.explain.howToVerify);
+    }
     if (lead.verdict !== undefined) {
       lines.push(`- **Self-check verdict**: ${lead.verdict.status.toUpperCase()} (${lead.verdict.method}) - ${lead.verdict.summary}`);
       lines.push(`  - Security Assessment: ${lead.verdict.securityAssessment} | Evidence: ${lead.verdict.evidenceStatus} | Scope: ${lead.verdict.scopeStatus}`);
@@ -380,6 +458,7 @@ export function formatLeadsReportMarkdown(leads: Lead[]): string {
     }
     if (lead.mediaObservation !== undefined) {
       const mo = lead.mediaObservation;
+      lines.push('- Access not checked.');
       lines.push(`- **Media Resource Class**: \`${mo.resourceClass}\` (spec \`v${mo.mediaSpecVersion}\`) | **Observed via**: \`${mo.observedVia}\` (${mo.observationKind})`);
       if (mo.mimeType !== undefined) {
         lines.push(`- **Observed MIME**: \`${mo.mimeType}\`${mo.classificationConflict === true ? ' (CONFLICT with path suffix)' : ''}`);
@@ -436,13 +515,168 @@ export function formatLeadsReportJson(leads: Lead[]): string {
 }
 
 /**
+ * Canonical, privacy-minimized envelope for previewing or exporting one case.
+ * Deliberately excludes session-linking IDs, source URLs/origins, timestamps,
+ * and page excerpts. Keep additions allowlisted and safe by default.
+ */
+export interface SanitizedCaseEnvelope {
+  schemaVersion: 1;
+  case: {
+    title: string;
+    rule: string;
+    family: string;
+    potential: string;
+    tier: string;
+    confidence: number;
+    scope: string;
+    evidenceSource: string;
+    componentAlias: string;
+    expectedPolicy: string;
+    policySource: 'active-scope-profile' | 'unconfigured-or-unspecified';
+    control: string;
+    duplicateRefs: string[];
+    owner: string;
+    retestResult: string;
+    analystAssertion: 'analyst-asserted' | 'unconfirmed-hypothesis';
+    observedFact: string;
+    uncertainty: string[];
+    nextObservations: string[];
+    benignExplanations: string[];
+  };
+}
+
+export function buildSanitizedCaseEnvelope(lead: Lead): SanitizedCaseEnvelope {
+  const safe = sanitizeReportLead(lead);
+  // A title or analyst note may repeat the very location omitted from a case.
+  let hostname = '';
+  try { hostname = new URL(lead.origin).hostname; } catch { /* no source host */ }
+  const caseText = (value: string): string => {
+    let text = value.replace(/(?:https?:)?\/\/[^\s"'<>()]+/gi, '[location]');
+    // Strip ordinary e-mail addresses and host-like words even when they refer
+    // to a different organization than the page's origin.
+    text = text.replace(/[^\s<>"'()@,;]+@[^\s<>"'()@,;]+/gu, '[email]')
+      .replace(/\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\b(?::\d{1,5})?(?:\/[^\s<>"'()]*)?/gi, '[host]');
+    if (hostname) {
+      const escaped = hostname.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      text = text.replace(new RegExp(escaped, 'gi'), '[host]');
+    }
+    return text;
+  };
+  const componentAlias = `component-${sha256Hex(`${safe.origin}|${safe.family}`).slice(0, 8)}`;
+  const policySource = safe.scopeStatus === 'in-scope' ? 'active-scope-profile' : 'unconfigured-or-unspecified';
+  const analystAssertion =
+    safe.verdict?.status === 'confirmed' || safe.triageState === 'triaged'
+      ? 'analyst-asserted'
+      : 'unconfirmed-hypothesis';
+  const retestResult = safe.verdict
+    ? `${safe.verdict.status} (${safe.verdict.method})`
+    : 'not-retested';
+
+  return {
+    schemaVersion: 1,
+    case: {
+      title: caseText(safe.title),
+      rule: safe.ruleId,
+      family: safe.family,
+      potential: safe.potential,
+      tier: safe.tier,
+      confidence: safe.confidence,
+      scope: safe.scopeStatus,
+      evidenceSource: safe.sourceSensor,
+      componentAlias,
+      expectedPolicy: caseText(safe.explain?.howToVerify ?? safe.remediation ?? 'Verify authorization policy and validate against intended exposure.'),
+      policySource,
+      control: caseText(safe.remediation ?? 'Verify authorization policy and validate against intended exposure.'),
+      // Correlation identifiers link separate exports back to the same session.
+      duplicateRefs: [],
+      owner: 'unassigned',
+      retestResult,
+      analystAssertion,
+      observedFact: caseText(safe.explain?.observed ?? safe.title),
+      uncertainty: [safe.explain?.notVerified ?? 'Impact and exploitability are not verified.', ...safe.doesNotProve].map(caseText),
+      nextObservations: safe.needs.map(caseText),
+      benignExplanations: safe.explain === undefined ? [] : [caseText(safe.explain.likelyConfusions)],
+    },
+  };
+}
+
+export function formatSanitizedCaseJson(lead: Lead): string {
+  return JSON.stringify(buildSanitizedCaseEnvelope(lead), null, 2);
+}
+
+export function formatSanitizedCaseMarkdown(lead: Lead): string {
+  const { case: c } = buildSanitizedCaseEnvelope(lead);
+  const bullets = (label: string, values: string[]) => [
+    `- **${label}:**`,
+    ...(values.length > 0 ? values.map(value => `  - ${value}`) : ['  - None recorded.']),
+  ];
+  return [
+    `# ${c.title}`,
+    '',
+    `- **Rule / family:** ${c.rule} / ${c.family}`,
+    `- **Component alias:** ${c.componentAlias}`,
+    `- **Potential (hypothesis):** ${c.potential}`,
+    `- **Evidence tier / source:** ${c.tier} / ${c.evidenceSource}`,
+    `- **Confidence:** ${c.confidence}`,
+    `- **Scope / policy source:** ${c.scope} (${c.policySource})`,
+    `- **Expected policy:** ${c.expectedPolicy}`,
+    `- **Control / remediation:** ${c.control}`,
+    `- **Owner / retest / assertion:** ${c.owner} / ${c.retestResult} / ${c.analystAssertion}`,
+    ...(c.duplicateRefs.length > 0 ? [`- **Correlated refs:** ${c.duplicateRefs.join(', ')}`] : []),
+    '',
+    `## Observed fact`, '', c.observedFact, '',
+    ...bullets('Uncertainty', c.uncertainty), '',
+    ...bullets('Next observations', c.nextObservations), '',
+    ...bullets('Possible benign explanations', c.benignExplanations), '',
+    '> Unconfirmed lead hypothesis; this export does not establish a verified vulnerability.',
+  ].join('\n');
+}
+
+/**
+ * Escapes spreadsheet formula injection triggers (`=`, `+`, `-`, `@`, tab, CR) inside CSV cells.
+ */
+export function escapeFormulaCell(value: string): string {
+  const cleaned = String(value ?? '').replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '');
+  const guarded = /^(?:[\t\r\n]|\s*[=+\-@])/.test(cleaned) ? `'${cleaned}` : cleaned;
+  return `"${guarded.replace(/"/g, '""')}"`;
+}
+
+/**
+ * Exports sanitized case envelopes as spreadsheet-safe RFC 4180 CSV with formula injection protection.
+ */
+export function formatLeadsReportCsv(leads: Lead[]): string {
+  const headers = [
+    'Rule', 'Family', 'Title', 'Potential', 'Tier', 'Confidence',
+    'Scope', 'ComponentAlias', 'Assertion', 'RetestResult', 'ObservedFact', 'BenignExplanations',
+  ];
+  const rows = leads.map((lead) => {
+    const { case: c } = buildSanitizedCaseEnvelope(lead);
+    return [
+      c.rule,
+      c.family,
+      c.title,
+      c.potential,
+      c.tier,
+      String(c.confidence),
+      c.scope,
+      c.componentAlias,
+      c.analystAssertion,
+      c.retestResult,
+      c.observedFact,
+      c.benignExplanations.join('; '),
+    ].map(escapeFormulaCell).join(',');
+  });
+  return [headers.map(escapeFormulaCell).join(','), ...rows].join('\r\n');
+}
+
+/**
  * Exports leads to SARIF 2.1.0 format.
  *
  * SARIF severity note: Lead `potential` is an unconfirmed hypothesis, NOT a confirmed
  * vulnerability severity. SARIF `level` is always `"warning"` regardless of potential.
  * The `potential` value is preserved in `properties.potential` for tooling that wants it.
  */
-export function formatLeadsReportSarif(leads: Lead[]): string {
+export function formatLeadsReportSarif(leads: Lead[], coverage?: MediaCoverageSummary | null): string {
   const sanitized = leads.map(sanitizeReportLead);
 
   const sarif = {
@@ -470,6 +704,7 @@ export function formatLeadsReportSarif(leads: Lead[]): string {
             }),
           },
         },
+        ...(coverage?.enabled === true ? { properties: { mediaCoverage: mediaCoverageReport(coverage) } } : {}),
         results: sanitized.map(lead => ({
           ruleId: lead.ruleId,
           // INVARIANT: always "warning" — potential is unconfirmed hypothesis, not severity
@@ -492,13 +727,16 @@ export function formatLeadsReportSarif(leads: Lead[]): string {
             tier: lead.tier,
             confidence: lead.confidence,
             scopeStatus: lead.scopeStatus,
+            explain: lead.explain,
             needs: lead.needs ?? [],
             doesNotProve: lead.doesNotProve ?? [],
             corroborationStatus: 'unconfirmed',
+            sanitizedCase: buildSanitizedCaseEnvelope(lead).case,
             ...(lead.subtype !== undefined ? { subtype: lead.subtype } : {}),
             ...(lead.resourceClass !== undefined ? { resourceClass: lead.resourceClass } : {}),
             ...(lead.mediaObservation !== undefined
               ? {
+                  access: 'not checked',
                   mediaSpecVersion: lead.mediaObservation.mediaSpecVersion,
                   observedVia: lead.mediaObservation.observedVia,
                   observationKind: lead.mediaObservation.observationKind,

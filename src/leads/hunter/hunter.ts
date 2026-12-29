@@ -5,6 +5,7 @@ import type {
   Lead,
 } from '../types';
 import { maskSecret, maskLocation } from '../sieve/mask';
+import { GRAPHQL_INTROSPECTION_BODY, GRAPHQL_INTROSPECTION_OPERATION } from './graphql-contract';
 
 let hunterCounter = 0;
 function nextHunterId(): string {
@@ -40,26 +41,56 @@ export interface HunterProbeOutcome {
 }
 
 const MAX_BODY_SAMPLE_BYTES = 32 * 1024;
+export const HUNTER_REQUEST_TIMEOUT_MS = 10_000;
 
-async function readBodyCapped(res: Response, limit: number): Promise<string | undefined> {
+function isSignalAborted(signal: AbortSignal | undefined): boolean {
+  return signal !== undefined && signal.aborted;
+}
+
+async function readBodyCapped(
+  res: Response,
+  limit: number,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  const onAbort = (): void => {
+    if (reader !== undefined) {
+      void reader.cancel().catch(() => undefined);
+    }
+  };
   try {
+    if (isSignalAborted(signal)) {
+      throw new Error('Request aborted');
+    }
     const cap = Math.max(0, Math.min(limit, MAX_BODY_SAMPLE_BYTES));
     if (cap === 0 || res.body === null) return undefined;
-    const reader = res.body.getReader();
+    reader = res.body.getReader();
+    signal?.addEventListener('abort', onAbort, { once: true });
     const decoder = new TextDecoder('utf-8', { fatal: false });
     let out = '';
     let bytesRead = 0;
     while (bytesRead < cap) {
+      if (isSignalAborted(signal)) {
+        throw new Error('Request aborted');
+      }
       const { done, value } = await reader.read();
       if (done || value === undefined) break;
       const slice = value.subarray(0, Math.min(value.length, cap - bytesRead));
       out += decoder.decode(slice, { stream: true });
       bytesRead += slice.length;
     }
+    if (isSignalAborted(signal)) {
+      throw new Error('Request aborted');
+    }
     out += decoder.decode();
     return out;
-  } catch {
+  } catch (err) {
+    if (isSignalAborted(signal)) {
+      throw err instanceof Error ? err : new Error('Request aborted');
+    }
     return undefined;
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
   }
 }
 
@@ -70,9 +101,10 @@ export async function executeHunterProbe(
   probe: HunterProbeRequest,
   scopeStatus: Lead['scopeStatus'],
   config: HunterConfig,
-  confirmedByUser = false
+  confirmedByUser = false,
+  timeoutMs = HUNTER_REQUEST_TIMEOUT_MS,
 ): Promise<HunterLedgerEntry> {
-  const outcome = await executeHunterProbeWithBody(probe, scopeStatus, config, confirmedByUser, 0);
+  const outcome = await executeHunterProbeWithBody(probe, scopeStatus, config, confirmedByUser, 0, timeoutMs);
   return outcome.entry;
 }
 
@@ -81,7 +113,8 @@ export async function executeHunterProbeWithBody(
   scopeStatus: Lead['scopeStatus'],
   config: HunterConfig,
   confirmedByUser = false,
-  bodyLimitBytes = 0
+  bodyLimitBytes = 0,
+  timeoutMs = HUNTER_REQUEST_TIMEOUT_MS,
 ): Promise<HunterProbeOutcome> {
   const entryId = nextHunterId();
   const timestamp = Date.now();
@@ -129,16 +162,19 @@ export async function executeHunterProbeWithBody(
   }
 
   // Method Safety Check: Only GET, HEAD, OPTIONS
-  const allowedMethods = ['GET', 'HEAD', 'OPTIONS'];
   const method = (probe.method || '').toUpperCase();
-  if (!allowedMethods.includes(method)) {
+  const isFixedGraphqlPost = method === 'POST' && probe.operation === GRAPHQL_INTROSPECTION_OPERATION && probe.body === GRAPHQL_INTROSPECTION_BODY;
+  const allowedMethods = ['GET', 'HEAD', 'OPTIONS'];
+  if (!allowedMethods.includes(method) && !isFixedGraphqlPost) {
     const rejectedEntry: HunterLedgerEntry = {
       id: entryId,
       timestamp,
       request: probe,
       confirmedByUser,
       scopeStatus,
-      resultNotes: `Prohibited method: Only GET, HEAD, and OPTIONS are allowed. Method '${method}' is disallowed for safe verification.`,
+      resultNotes: method === 'POST'
+        ? 'Prohibited method: POST is reserved for the byte-exact read-only GraphQL introspection operation.'
+        : `Prohibited method: Only GET, HEAD, OPTIONS, and the fixed GraphQL introspection POST are allowed. Method '${method}' is disallowed for safe verification.`,
     };
     recordLedgerEntry(rejectedEntry);
     return { entry: rejectedEntry };
@@ -148,8 +184,11 @@ export async function executeHunterProbeWithBody(
   await throttle(config.maxRequestsPerSecond > 0 ? config.maxRequestsPerSecond : 1);
 
   // Prepare Headers
-  const reqHeaders: Record<string, string> = { ...(probe.headers !== undefined ? probe.headers : {}) };
+  const reqHeaders: Record<string, string> = isFixedGraphqlPost
+    ? { 'Content-Type': 'application/json', Accept: 'application/json' }
+    : { ...(probe.headers !== undefined ? probe.headers : {}) };
   if (
+    !isFixedGraphqlPost &&
     typeof config.programHeaderName === 'string' &&
     config.programHeaderName.length > 0 &&
     typeof config.programHeaderValue === 'string' &&
@@ -158,19 +197,44 @@ export async function executeHunterProbeWithBody(
     reqHeaders[config.programHeaderName] = config.programHeaderValue;
   }
 
+  const effectiveTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.floor(timeoutMs) : HUNTER_REQUEST_TIMEOUT_MS;
+  const controller = new AbortController();
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   const startTime = Date.now();
-  try {
+
+  const deadlinePromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        controller.abort();
+      } catch {
+        // Ignore abort errors
+      }
+      reject(new Error(`Hunter probe timed out after ${effectiveTimeoutMs}ms`));
+    }, effectiveTimeoutMs);
+  });
+  // Ensure losing timer branch never causes an unhandled rejection warning if work settles first
+  deadlinePromise.catch(() => undefined);
+
+  let settled = false;
+  const runProbe = async (): Promise<HunterProbeOutcome> => {
     const res = await fetch(probe.targetUrl, {
       method: method,
       headers: reqHeaders,
       credentials: 'omit', // INVARIANT: zero cookies sent
       mode: 'cors',
       redirect: 'manual', // Scope safety: never auto-follow a redirect to a host that was not scope-checked
+      signal: controller.signal,
+      ...(isFixedGraphqlPost ? { body: GRAPHQL_INTROSPECTION_BODY } : {}),
     });
 
-    const elapsedMs = Date.now() - startTime;
     const resHeaders: Record<string, string> = {};
-    const body = bodyLimitBytes > 0 ? await readBodyCapped(res, bodyLimitBytes) : undefined;
+    const body = bodyLimitBytes > 0 ? await readBodyCapped(res, bodyLimitBytes, controller.signal) : undefined;
+    if (timedOut || isSignalAborted(controller.signal) || settled) {
+      throw new Error(`Hunter probe timed out after ${effectiveTimeoutMs}ms`);
+    }
+    const elapsedMs = Date.now() - startTime;
 
     res.headers.forEach((val, key) => {
       // Discard set-cookie from retained header ledger
@@ -195,12 +259,22 @@ export async function executeHunterProbeWithBody(
         : `Completed probe (${res.status} ${res.statusText}) in ${elapsedMs}ms`,
     };
 
+    settled = true;
     recordLedgerEntry(entry);
     return body !== undefined ? { entry, body } : { entry };
+  };
+
+  const probePromise = runProbe();
+  // Prevent unhandled rejection if deadlinePromise settles first and probePromise later throws on abort
+  probePromise.catch(() => undefined);
+
+  try {
+    return await Promise.race([probePromise, deadlinePromise]);
   } catch (err) {
     const elapsedMs = Date.now() - startTime;
     const msg = err instanceof Error ? err.message : String(err);
-    const isCspError = msg.includes('Failed to fetch') || msg.includes('CSP') || msg.includes('Refused to connect');
+    const isTimeoutOrAbort = timedOut || (err instanceof Error && err.name === 'AbortError');
+    const isCspError = !isTimeoutOrAbort && (msg.includes('Failed to fetch') || msg.includes('CSP') || msg.includes('Refused to connect'));
     const hint = isCspError
       ? ' (Active HTTP probes are blocked by passive CSP connect-src \'none\' in standard build. Use ACULYX Hunter build flavor).'
       : '';
@@ -210,10 +284,19 @@ export async function executeHunterProbeWithBody(
       request: probe,
       confirmedByUser,
       scopeStatus,
-      resultNotes: `Probe network error: ${msg}${hint} (${elapsedMs}ms)`,
+      resultNotes: isTimeoutOrAbort
+        ? `Probe timeout (inconclusive): deadline exceeded (${elapsedMs}ms)`
+        : `Probe network error: ${msg}${hint} (${elapsedMs}ms)`,
     };
-    recordLedgerEntry(errorEntry);
+    if (!settled) {
+      settled = true;
+      recordLedgerEntry(errorEntry);
+    }
     return { entry: errorEntry };
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
   }
 }
 
@@ -235,14 +318,15 @@ export function clearHunterLedger(): void {
 export interface HunterCorsProbeResult {
   targetUrl: string;
   testedOrigin: string;
-  confirmedVulnerable: boolean;
+  originReflectedWithAcac: boolean;
   lead?: Lead | undefined;
   details: string;
 }
 
 /**
  * Actively probes a target endpoint with test Origin headers (null, evil.tld, target.evil.tld, eviltarget).
- * Only reports a vulnerability when both ACAO (reflecting test origin) AND ACAC (true) confirm impact!
+ * Emits a likely configuration signal when both ACAO (reflecting test origin) and ACAC (true) are observed;
+ * because requests omit credentials, authenticated data impact is NOT verified and requires human review.
  * Gated by: confirmedByUser === true AND scopeStatus === 'in-scope' AND config.enabled === true.
  */
 export async function executeHunterCorsProbe(
@@ -277,7 +361,7 @@ export async function executeHunterCorsProbe(
       headers: {
         Origin: testOrigin,
       },
-      reason: `Active CORS verification testing arbitrary Origin reflection (${testOrigin}) with credentials`,
+      reason: `Active CORS configuration check testing arbitrary Origin reflection (${testOrigin}) with credentials omitted`,
     };
 
     const ledgerEntry = await executeHunterProbe(probeRequest, scopeStatus, config, confirmedByUser);
@@ -292,27 +376,28 @@ export async function executeHunterCorsProbe(
         ? acao?.toLowerCase() === 'null'
         : acao?.toLowerCase() === testOrigin.toLowerCase();
 
-    // Invariant: ONLY report when both ACAO reflects test origin AND ACAC is true!
-    const confirmedVulnerable = Boolean(originMatches && acac);
+    // Non-credentialed signal: probe uses credentials='omit', so ACAO reflection + ACAC=true
+    // establishes permissive CORS configuration only — NOT authenticated user-data exfiltration.
+    const originReflectedWithAcac = Boolean(originMatches && acac);
 
     let lead: Lead | undefined;
-    if (confirmedVulnerable) {
+    if (originReflectedWithAcac) {
       lead = {
         id: `HNT-CORS-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
         ruleId: 'SEC-001',
         family: 'F3',
-        tier: 'observed',
-        potential: 'critical',
-        confidence: 1.0,
-        title: `Active CORS Verification: Arbitrary Origin (${testOrigin}) Reflected with Credentials`,
-        needs: [],
-        doesNotProve: [],
+        tier: 'strong',
+        potential: 'high',
+        confidence: 0.75,
+        title: `Likely CORS Configuration Issue: Arbitrary Origin (${testOrigin}) Reflected with ACAC (Impact Unverified)`,
+        needs: ['Verify manually whether this endpoint returns sensitive or user-specific data to credentialed cross-origin requests'],
+        doesNotProve: ['authenticated user-data exposure (probe ran with credentials omitted)'],
         evidence: {
           preview: maskSecret(`Origin: ${testOrigin} -> ACAO: ${acao ?? ''}; ACAC: true`),
           location: maskLocation(targetUrl),
-          context: `Active probe verified vulnerable CORS configuration for Origin: ${testOrigin}`,
+          context: `Unauthenticated CORS check observed Origin reflection + ACAC: true for Origin: ${testOrigin} (credentials omitted)`,
         },
-        tags: ['cors', 'active-verified', 'hunter', 'credentialed'],
+        tags: ['cors', 'origin-reflection', 'hunter'],
         scopeStatus,
         timestamp: Date.now(),
         origin: new URL(targetUrl).origin,
@@ -326,14 +411,14 @@ export async function executeHunterCorsProbe(
     results.push({
       targetUrl,
       testedOrigin: testOrigin,
-      confirmedVulnerable,
+      originReflectedWithAcac,
       lead,
-      details: confirmedVulnerable
-        ? `CRITICAL: Server reflected Origin "${testOrigin}" with Access-Control-Allow-Credentials: true`
+      details: originReflectedWithAcac
+        ? `LIKELY CONFIG ISSUE: Server reflected Origin "${testOrigin}" with Access-Control-Allow-Credentials: true (credentials omitted; authenticated impact not verified)`
         : `Not reproduced: Server did not reflect "${testOrigin}" with credentials (ACAO: ${acao ?? 'none'}, ACAC: ${String(acac)}). Not proof of safety: the server may trust other origins or only reflect on other paths.`,
     });
 
-    if (confirmedVulnerable) {
+    if (originReflectedWithAcac) {
       break;
     }
   }

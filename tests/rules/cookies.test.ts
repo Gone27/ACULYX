@@ -164,9 +164,22 @@ describe('COOK-005 — __Host- prefix violations', () => {
     expect(ruleIds([makeCookie({ name: 'session' })])).not.toContain('COOK-005');
   });
 
-  it('does not fire on lowercase __host- lookalike because cookie prefix matching is strictly case-sensitive per RFC 6265bis', () => {
-    const c = makeCookie({ name: '__host-session', secure: false, path: '/app', domain: 'example.com' });
-    expect(ruleIds([c])).not.toContain('COOK-005');
+  it('P0b-7 enforces __Host- rules case-insensitively across __host- and __HOST- per RFC 6265bis §5.4 while preserving cookie name', () => {
+    const lc = makeCookie({ name: '__host-session', secure: false, path: '/app', domain: 'example.com' });
+    const uc = makeCookie({ name: '__HOST-session', secure: true, path: '/', domain: 'example.com', domainAttributePresent: true });
+    const compliantLc = makeCookie({ name: '__host-ok', secure: true, path: '/', domain: '' });
+    const unprefixed = makeCookie({ name: 'host-session', secure: false, path: '/app', domain: 'example.com' });
+
+    const lcFindings = checkCookies([lc], true).filter((f) => f.ruleId === 'COOK-005');
+    expect(lcFindings).toHaveLength(1);
+    expect(lcFindings[0]?.title).toContain('__host-session');
+
+    const ucFindings = checkCookies([uc], true).filter((f) => f.ruleId === 'COOK-005');
+    expect(ucFindings).toHaveLength(1);
+    expect(ucFindings[0]?.title).toContain('__HOST-session');
+
+    expect(ruleIds([compliantLc])).not.toContain('COOK-005');
+    expect(ruleIds([unprefixed])).not.toContain('COOK-005');
   });
 });
 
@@ -188,9 +201,16 @@ describe('COOK-006 — __Secure- prefix violations', () => {
     expect(ruleIds([makeCookie({ name: 'token', secure: false })])).not.toContain('COOK-006');
   });
 
-  it('does not fire on lowercase __secure- lookalike because cookie prefix matching is strictly case-sensitive per RFC 6265bis', () => {
-    const c = makeCookie({ name: '__secure-token', secure: false });
-    expect(ruleIds([c])).not.toContain('COOK-006');
+  it('P0b-7 enforces __Secure-, __Http-, and __Host-Http- case-insensitively per RFC 6265bis §5.4', () => {
+    const lcSecure = makeCookie({ name: '__secure-token', secure: false });
+    const mixedSecure = makeCookie({ name: '__sEcUrE-token', secure: false });
+    const lcHttp = makeCookie({ name: '__http-sid', secure: true, httpOnly: false });
+    const lcHostHttp = makeCookie({ name: '__host-http-sid', secure: true, httpOnly: true, path: '/sub', domainAttributePresent: false });
+
+    expect(ruleIds([lcSecure])).toContain('COOK-006');
+    expect(ruleIds([mixedSecure])).toContain('COOK-006');
+    expect(ruleIds([lcHttp])).toContain('COOK-007');
+    expect(ruleIds([lcHostHttp])).toContain('COOK-007');
   });
 });
 

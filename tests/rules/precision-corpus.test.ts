@@ -60,8 +60,8 @@ function computeMetrics(outcomes: Array<{ expected: boolean; actual: boolean }>)
   fp: number;
   tn: number;
   fn: number;
-  precision: number;
-  recall: number;
+  precision: number | null;
+  recall: number | null;
 } {
   let tp = 0;
   let fp = 0;
@@ -73,12 +73,18 @@ function computeMetrics(outcomes: Array<{ expected: boolean; actual: boolean }>)
     else if (!o.expected && !o.actual) tn++;
     else if (o.expected && !o.actual) fn++;
   }
-  const precision = tp + fp === 0 ? 1 : tp / (tp + fp);
-  const recall = tp + fn === 0 ? 1 : tp / (tp + fn);
+  const precision = tp + fp === 0 ? null : tp / (tp + fp);
+  const recall = tp + fn === 0 ? null : tp / (tp + fn);
   return { tp, fp, tn, fn, precision, recall };
 }
 
 describe('P3 Precision & Recall Corpus Evaluation', () => {
+  it('never reports perfect precision or recall for an empty denominator', () => {
+    expect(computeMetrics([])).toMatchObject({ precision: null, recall: null });
+    expect(computeMetrics([{ expected: true, actual: false }])).toMatchObject({ precision: null, recall: 0 });
+    expect(computeMetrics([{ expected: false, actual: true }])).toMatchObject({ precision: 0, recall: null });
+  });
+
   it('achieves 1.00 precision and recall across labeled HTTP/HTTPS header & cookie corpus', () => {
     const cases: Array<CorpusCase<{ hop: Hop | ApiHop; cookies?: CookieRecord[] }>> = [
       // HSTS-001..003
@@ -117,6 +123,13 @@ describe('P3 Precision & Recall Corpus Evaluation', () => {
         classification: 'exact-config',
         expectedFire: true,
         input: { hop: makeHop('https://app.example/', {}) },
+      },
+      {
+        name: 'An enforced policy does not trigger the missing-policy observation',
+        ruleId: 'CSP-001',
+        classification: 'exact-config',
+        expectedFire: false,
+        input: { hop: makeHop('https://app.example/', { 'content-security-policy': "default-src 'none'" }) },
       },
       {
         name: 'Strong nonce CSP does not fire CSP-002 actionable violation',
@@ -338,6 +351,7 @@ describe('P3 Precision & Recall Corpus Evaluation', () => {
       const actualFired = findings.some(
         (f) => f.ruleId === c.ruleId && f.outcome !== 'pass',
       );
+      expect(actualFired, c.name).toBe(c.expectedFire);
       byClass[c.classification]?.push({ expected: c.expectedFire, actual: actualFired });
       const ruleList = byRule[c.ruleId] ?? [];
       ruleList.push({ expected: c.expectedFire, actual: actualFired });
@@ -357,8 +371,11 @@ describe('P3 Precision & Recall Corpus Evaluation', () => {
     expect(heuristicMetrics.tp).toBeGreaterThanOrEqual(3);
     expect(heuristicMetrics.tn).toBeGreaterThanOrEqual(3);
 
-    for (const outcomes of Object.values(byRule)) {
+    expect(Object.keys(byRule)).toHaveLength(12);
+    for (const [rule, outcomes] of Object.entries(byRule)) {
       const m = computeMetrics(outcomes);
+      expect(m.tp + m.fn, rule + ' needs a positive control').toBeGreaterThan(0);
+      expect(m.fp + m.tn, rule + ' needs a negative control').toBeGreaterThan(0);
       expect(m.precision).toBe(1);
       expect(m.recall).toBe(1);
     }

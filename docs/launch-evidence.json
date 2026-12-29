@@ -1,0 +1,1208 @@
+{
+  "formatVersion": 1,
+  "reviewDate": "2026-12-20",
+  "extensionVersion": "2.0.6",
+  "decision": "hold",
+  "baseline": {
+    "sha256": "87fcf5fd35ab15b4055beb3e383dffb1910de8b73e54f591bd8653ae62b41269",
+    "entries": 432,
+    "initialByteMismatches": 0,
+    "rebuiltByteMismatches": 0
+  },
+  "changes": [
+    "docs/BEHAVIOR_CONTRACT.md",
+    "docs/EXPORT_PRIVACY_REVIEW.md",
+    "docs/LAUNCH_REVIEW.md",
+    "docs/LOCAL_SUPPORT.md",
+    "docs/ONBOARDING_TRIAL.md",
+    "docs/PRIVACY_POLICY.md",
+    "docs/launch-evidence.json",
+    "scripts/check-firefox-settings.mjs",
+    "scripts/check-local-recovery.mjs",
+    "scripts/check-native-lifecycle.mjs",
+    "scripts/check-private-cleanup.mjs",
+    "scripts/check-profile-restart.mjs",
+    "scripts/check-ui-contrast.mjs",
+    "scripts/measure-local-panel.mjs",
+    "src/background/index.ts",
+    "src/background/permissions.ts",
+    "src/cli.ts",
+    "src/leads/export/export.ts",
+    "src/leads/export/handoff.ts",
+    "src/leads/store/lead-store.ts",
+    "src/options/options.css",
+    "src/options/options.html",
+    "src/popup/popup.html",
+    "src/popup/popup.ts",
+    "src/shared/export.ts",
+    "src/shared/local-status.ts",
+    "src/shared/messaging.ts",
+    "src/shared/reporting/disposition.ts",
+    "src/shared/reporting/report-builder.ts",
+    "src/shared/reporting/review-controls.ts",
+    "src/sidepanel/dashboard.ts",
+    "src/sidepanel/settings-full.ts",
+    "src/sidepanel/sidepanel.css",
+    "src/sidepanel/sidepanel.html",
+    "src/sidepanel/sidepanel.ts",
+    "tests/e2e/basic.spec.ts",
+    "tests/e2e/browser-lifecycle-matrix.spec.ts",
+    "tests/e2e/dashboard.spec.ts",
+    "tests/integration/canary-leak.test.ts",
+    "tests/leads/navigation-reset.test.ts",
+    "tests/leads/sanitized-case-export.test.ts",
+    "tests/reporting/disposition.test.ts",
+    "tests/reporting/handoff-privacy.test.ts",
+    "tests/shared/local-status.test.ts"
+  ],
+  "toolchain": {
+    "node": "24.15.0",
+    "npm": "11.12.1",
+    "playwright": "1.63.0",
+    "braveWindowsFileVersion": "159.1.101.67",
+    "nvda": "2026.3.2",
+    "geckodriver": "0.36.0",
+    "geckodriverFirefox161": "0.37.1"
+  },
+  "verification": {
+    "unit": {
+      "files": 97,
+      "passed": 1412,
+      "maxWorkers": 1
+    },
+    "playwright": {
+      "passed": 39,
+      "skipped": 0,
+      "additionalIsolatedRetryPasses": 3
+    },
+    "builtArtifacts": {
+      "passed": 26
+    },
+    "typecheck": true,
+    "lint": true,
+    "firefoxLint": {
+      "warnings": 0,
+      "errors": 0,
+      "notices": 0
+    },
+    "recovery": {
+      "fixture": "injected v3 null row and synthetic local state messages",
+      "tested": [
+        "Chromium",
+        "Brave",
+        "Chrome for Testing"
+      ],
+      "expectedSession": "session_invalid_rows",
+      "observedSteps": [
+        "ready",
+        "missing_response",
+        "invalid_response",
+        "stale_state",
+        "background_unavailable",
+        "permission_error",
+        "timeout",
+        "ready"
+      ],
+      "realSiteCause": null
+    },
+    "repeatBuild": {
+      "filesEach": 43,
+      "chromeTreeSha256": "7181fd522b58a70f837424dc761fd458b19da814a26544f66a3c1d36bf20a26f",
+      "firefoxTreeSha256": "4d8ff60212f2cf5273130b031b465af286e24a50d4ffbb54c683b1998c1391ac",
+      "method": "SHA-256 of sorted UTF-8 lines containing workspace-relative POSIX path, one space, lowercase SHA-256 of file bytes, and LF."
+    },
+    "nativeLifecycle": [
+      {
+        "name": "Chromium",
+        "browser": "153.0.8010.12",
+        "workerRestart": true,
+        "privateAccessDisabled": true,
+        "viewport": [
+          360,
+          577
+        ],
+        "nativeKeyboard": true,
+        "restarts": [
+          "save passed",
+          "reopen passed",
+          "verify-deletion passed"
+        ],
+        "faultChecks": [
+          "ready",
+          "missing_response",
+          "invalid_response",
+          "stale_state",
+          "background_unavailable",
+          "permission_error",
+          "timeout",
+          "ready"
+        ]
+      },
+      {
+        "name": "Brave",
+        "browser": "159.0.8154.113",
+        "workerRestart": true,
+        "privateAccessDisabled": true,
+        "viewport": [
+          417,
+          631
+        ],
+        "nativeKeyboard": true,
+        "restarts": [
+          "save passed",
+          "reopen passed",
+          "verify-deletion passed"
+        ],
+        "faultChecks": [
+          "ready",
+          "missing_response",
+          "invalid_response",
+          "stale_state",
+          "background_unavailable",
+          "permission_error",
+          "timeout",
+          "ready"
+        ]
+      },
+      {
+        "name": "Chrome for Testing",
+        "browser": "116.0.5845.96",
+        "workerRestart": true,
+        "privateAccessDisabled": true,
+        "viewport": [
+          320,
+          645
+        ],
+        "nativeKeyboard": true,
+        "restarts": [
+          "save passed",
+          "reopen passed",
+          "verify-deletion passed"
+        ],
+        "faultChecks": [
+          "ready",
+          "missing_response",
+          "invalid_response",
+          "stale_state",
+          "background_unavailable",
+          "permission_error",
+          "timeout",
+          "ready"
+        ]
+      }
+    ],
+    "contrast": {
+      "dark.panelTab": 5.4,
+      "light.panelTab": 7.74,
+      "dark.category": 7.12,
+      "dark.title": 6.01,
+      "light.category": 7.12,
+      "light.title": 8.74,
+      "dark.optionsTab": 5.4,
+      "dark.optionsGuide": 9.06,
+      "light.optionsTab": 7.74,
+      "light.optionsGuide": 6.69
+    },
+    "unverified": [
+      "Original Brave incident on the reported site",
+      "Persistent failure of final private cleanup",
+      "Spoken popup tab names in Firefox, repeated Chromium tab feedback, human listening and five-person trial",
+      "Large populated projects",
+      "Real-world model performance",
+      "Unstructured private text outside the tested redaction patterns"
+    ],
+    "privateCleanup": {
+      "fixture": "Two blank private windows, synthetic session rows, an orphan and ordinary control. Separate run with a single failed private-tab delete.",
+      "browsers": [
+        {
+          "name": "Chromium",
+          "browser": "153.0.8010.12",
+          "normal": true,
+          "failedRemoval": true
+        },
+        {
+          "name": "Brave",
+          "browser": "159.0.8154.113",
+          "normal": true,
+          "failedRemoval": true
+        },
+        {
+          "name": "Chrome for Testing",
+          "browser": "116.0.5845.96",
+          "normal": true,
+          "failedRemoval": true
+        },
+        {
+          "name": "Firefox",
+          "browser": "142.0",
+          "normal": true,
+          "failedRemoval": true
+        },
+        {
+          "name": "Firefox",
+          "browser": "161.0.1",
+          "normal": true,
+          "failedRemoval": true
+        }
+      ],
+      "optionalHostGrants": 0,
+      "unchangedLocalStorage": true,
+      "permanentFailureTested": false
+    },
+    "firefoxSettings": {
+      "version": "142.0",
+      "temporaryInstall": true,
+      "offAfterReload": true,
+      "history": true,
+      "nativePopupInitialTab": "Hygiene",
+      "additionalVersion": "161.0.1",
+      "additionalVersionResult": "Passed with geckodriver 0.37.1 and --allow-system-access in a temporary loopback-only session.",
+      "nativePopupKeyboard": {
+        "versions": [
+          "142.0",
+          "161.0.1"
+        ],
+        "automaticInitialFocus": "Hygiene",
+        "arrowKeys": true,
+        "activationOnNavigation": false,
+        "extraRunsPerVersion": 2
+      }
+    },
+    "screenReader": {
+      "method": "NVDA Speech Viewer with silent synthesizer and phrase counts, no audio or transcript saved",
+      "chromium": {
+        "optionsSave": true,
+        "guideExpanded": true,
+        "escapeReturnedToManageHistory": true,
+        "missingReplyPhraseCountPerFault": [
+          1,
+          1
+        ],
+        "retryFocusReturned": true,
+        "priorSelectedTabNameCounts": {
+          "activity": 2,
+          "overviewAfterHome": 2
+        },
+        "delayedFocusExperiments": [
+          {
+            "delayMs": 25,
+            "activity": 1,
+            "overviewAfterHome": 1
+          },
+          {
+            "delayMs": 150,
+            "activity": 1,
+            "overviewAfterHome": 1
+          }
+        ],
+        "finalDelayMs": 50,
+        "finalBuildSpokenTabCounts": null
+      },
+      "firefox142": {
+        "optionsSave": true,
+        "nativePopupDomFocus": true,
+        "nativePopupTabNamesConfirmed": false
+      },
+      "humanListening": false,
+      "finalBuildLimitation": "Browser foreground was not maintained. DOM keyboard tests passed. Spoken names require confirmation."
+    },
+    "usability": {
+      "planned": 5,
+      "completed": 0,
+      "decision": "deferred",
+      "worksheet": "docs/ONBOARDING_TRIAL.md"
+    },
+    "exportPrivacy": {
+      "sharedReportFormats": [
+        "JSON",
+        "Markdown",
+        "SARIF"
+      ],
+      "droppedHeaders": true,
+      "reviewDayPrecision": [
+        2,
+        3
+      ],
+      "localReviewTimesUnchanged": true,
+      "allFormatsVerified": false,
+      "review": "docs/EXPORT_PRIVACY_REVIEW.md",
+      "applicationOutputsInventoried": true,
+      "offlineCli": [
+        "json",
+        "markdown",
+        "sarif",
+        "bundle",
+        "diff-json",
+        "diff-markdown",
+        "invalid-input"
+      ]
+    }
+  },
+  "performance": {
+    "fixture": "Unpacked Chromium ZIP. Empty temporary profile, unsupported tab, same browser context across all widths. Reads and writes count panel document storage API calls only.",
+    "runs": [
+      {
+        "version": 2,
+        "cycles": 5,
+        "browser": "153.0.8010.12",
+        "launchToWorkerMs": 809,
+        "errors": 0,
+        "samples": [
+          {
+            "pass": 1,
+            "width": 300,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 544,
+            "guideOpenMs": 562,
+            "heapBytesEstimate": 3899709,
+            "reads": 4,
+            "writes": 1
+          },
+          {
+            "pass": 1,
+            "width": 320,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 232,
+            "guideOpenMs": 294,
+            "heapBytesEstimate": 6616328,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 1,
+            "width": 340,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 96,
+            "guideOpenMs": 169,
+            "heapBytesEstimate": 9551512,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 1,
+            "width": 380,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 100,
+            "guideOpenMs": 161,
+            "heapBytesEstimate": 11586423,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 1,
+            "width": 420,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 92,
+            "guideOpenMs": 158,
+            "heapBytesEstimate": 14529198,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 2,
+            "width": 320,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 88,
+            "guideOpenMs": 155,
+            "heapBytesEstimate": 16738829,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 2,
+            "width": 340,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 84,
+            "guideOpenMs": 139,
+            "heapBytesEstimate": 19674128,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 2,
+            "width": 380,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 88,
+            "guideOpenMs": 145,
+            "heapBytesEstimate": 22612439,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 2,
+            "width": 420,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 92,
+            "guideOpenMs": 158,
+            "heapBytesEstimate": 25549354,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 2,
+            "width": 300,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 112,
+            "guideOpenMs": 238,
+            "heapBytesEstimate": 19556382,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 3,
+            "width": 340,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 88,
+            "guideOpenMs": 141,
+            "heapBytesEstimate": 21908688,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 3,
+            "width": 380,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 76,
+            "guideOpenMs": 158,
+            "heapBytesEstimate": 16672814,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 3,
+            "width": 420,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 92,
+            "guideOpenMs": 152,
+            "heapBytesEstimate": 19026743,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 3,
+            "width": 300,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 92,
+            "guideOpenMs": 156,
+            "heapBytesEstimate": 19964156,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 3,
+            "width": 320,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 100,
+            "guideOpenMs": 169,
+            "heapBytesEstimate": 22901367,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 4,
+            "width": 380,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 92,
+            "guideOpenMs": 156,
+            "heapBytesEstimate": 23951554,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 4,
+            "width": 420,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 96,
+            "guideOpenMs": 197,
+            "heapBytesEstimate": 20094207,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 4,
+            "width": 300,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 76,
+            "guideOpenMs": 132,
+            "heapBytesEstimate": 23044824,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 4,
+            "width": 320,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 88,
+            "guideOpenMs": 172,
+            "heapBytesEstimate": 21817326,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 4,
+            "width": 340,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 88,
+            "guideOpenMs": 149,
+            "heapBytesEstimate": 24770287,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 5,
+            "width": 420,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 92,
+            "guideOpenMs": 156,
+            "heapBytesEstimate": 27194090,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 5,
+            "width": 300,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 92,
+            "guideOpenMs": 147,
+            "heapBytesEstimate": 27931868,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 5,
+            "width": 320,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 80,
+            "guideOpenMs": 155,
+            "heapBytesEstimate": 24456328,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 5,
+            "width": 340,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 84,
+            "guideOpenMs": 144,
+            "heapBytesEstimate": 27407115,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 5,
+            "width": 380,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 88,
+            "guideOpenMs": 149,
+            "heapBytesEstimate": 30348438,
+            "reads": 4,
+            "writes": 0
+          }
+        ]
+      },
+      {
+        "version": 2,
+        "cycles": 5,
+        "browser": "153.0.8010.12",
+        "launchToWorkerMs": 568,
+        "errors": 0,
+        "samples": [
+          {
+            "pass": 1,
+            "width": 300,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 356,
+            "guideOpenMs": 428,
+            "heapBytesEstimate": 3578982,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 1,
+            "width": 320,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 112,
+            "guideOpenMs": 172,
+            "heapBytesEstimate": 6732052,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 1,
+            "width": 340,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 104,
+            "guideOpenMs": 190,
+            "heapBytesEstimate": 7958633,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 1,
+            "width": 380,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 80,
+            "guideOpenMs": 146,
+            "heapBytesEstimate": 10386170,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 1,
+            "width": 420,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 104,
+            "guideOpenMs": 162,
+            "heapBytesEstimate": 11364046,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 2,
+            "width": 320,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 104,
+            "guideOpenMs": 181,
+            "heapBytesEstimate": 10512576,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 2,
+            "width": 340,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 80,
+            "guideOpenMs": 164,
+            "heapBytesEstimate": 13460321,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 2,
+            "width": 380,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 84,
+            "guideOpenMs": 164,
+            "heapBytesEstimate": 12941855,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 2,
+            "width": 420,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 88,
+            "guideOpenMs": 145,
+            "heapBytesEstimate": 15893554,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 2,
+            "width": 300,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 88,
+            "guideOpenMs": 154,
+            "heapBytesEstimate": 18828813,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 3,
+            "width": 340,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 84,
+            "guideOpenMs": 142,
+            "heapBytesEstimate": 18373866,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 3,
+            "width": 380,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 92,
+            "guideOpenMs": 157,
+            "heapBytesEstimate": 21308809,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 3,
+            "width": 420,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 96,
+            "guideOpenMs": 155,
+            "heapBytesEstimate": 21062436,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 3,
+            "width": 300,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 88,
+            "guideOpenMs": 156,
+            "heapBytesEstimate": 23997451,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 3,
+            "width": 320,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 104,
+            "guideOpenMs": 199,
+            "heapBytesEstimate": 24786752,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 4,
+            "width": 380,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 108,
+            "guideOpenMs": 186,
+            "heapBytesEstimate": 27143349,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 4,
+            "width": 420,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 104,
+            "guideOpenMs": 190,
+            "heapBytesEstimate": 30078284,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 4,
+            "width": 300,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 92,
+            "guideOpenMs": 189,
+            "heapBytesEstimate": 29752616,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 4,
+            "width": 320,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 88,
+            "guideOpenMs": 160,
+            "heapBytesEstimate": 32107025,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 4,
+            "width": 340,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 124,
+            "guideOpenMs": 184,
+            "heapBytesEstimate": 35043440,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 5,
+            "width": 420,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 92,
+            "guideOpenMs": 183,
+            "heapBytesEstimate": 34501988,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 5,
+            "width": 300,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 80,
+            "guideOpenMs": 130,
+            "heapBytesEstimate": 37453721,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 5,
+            "width": 320,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 88,
+            "guideOpenMs": 148,
+            "heapBytesEstimate": 40389636,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 5,
+            "width": 340,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 92,
+            "guideOpenMs": 155,
+            "heapBytesEstimate": 43324791,
+            "reads": 4,
+            "writes": 0
+          },
+          {
+            "pass": 5,
+            "width": 380,
+            "overflow": false,
+            "grants": 0,
+            "firstContentfulPaintMs": 104,
+            "guideOpenMs": 161,
+            "heapBytesEstimate": 42171901,
+            "reads": 4,
+            "writes": 0
+          }
+        ]
+      }
+    ],
+    "summary": {
+      "firstContentfulPaintMs": {
+        "median": 92,
+        "p95": 232,
+        "max": 544
+      },
+      "guideOpenMs": {
+        "median": 158,
+        "p95": 294,
+        "max": 562
+      },
+      "count": 50,
+      "reads": 200,
+      "writes": 1
+    },
+    "afterCollection": {
+      "version": 2,
+      "cycles": 5,
+      "measurement": "after-collection",
+      "browser": "153.0.8010.12",
+      "launchToWorkerMs": 495,
+      "errors": 0,
+      "samples": [
+        {
+          "document": 1,
+          "afterCollectionBytes": 2719136,
+          "documents": 1,
+          "nodes": 3475,
+          "jsEventListeners": 269
+        },
+        {
+          "document": 5,
+          "afterCollectionBytes": 2722152,
+          "documents": 1,
+          "nodes": 3475,
+          "jsEventListeners": 269
+        },
+        {
+          "document": 10,
+          "afterCollectionBytes": 2726824,
+          "documents": 1,
+          "nodes": 3475,
+          "jsEventListeners": 269
+        },
+        {
+          "document": 15,
+          "afterCollectionBytes": 2722152,
+          "documents": 1,
+          "nodes": 3475,
+          "jsEventListeners": 269
+        },
+        {
+          "document": 20,
+          "afterCollectionBytes": 2722152,
+          "documents": 1,
+          "nodes": 3475,
+          "jsEventListeners": 269
+        },
+        {
+          "document": 25,
+          "afterCollectionBytes": 2722152,
+          "documents": 1,
+          "nodes": 3475,
+          "jsEventListeners": 269
+        }
+      ]
+    },
+    "measuredOn": "2026-12-17"
+  },
+  "model": {
+    "version": "1.2.0",
+    "featureVersion": "1.0.0",
+    "featureCount": 14,
+    "sha256OfTypeScript": "94794f499d323193d24b3e91a4a01cb0cf33e606e3ef2d1af9f1c2504c709706",
+    "trained": false,
+    "promoted": false,
+    "productionMetrics": null
+  },
+  "published": false,
+  "followUpBaseline": {
+    "sha256": "d315dbb4384a90ffecc2ba9724d9f32073e7076b75bc9e53ccd8d65cd198a7b9",
+    "entries": 439,
+    "initialByteMismatches": 0
+  },
+  "resumeBaseline": {
+    "sha256": "360f205bec078709fe0fc24921316b3bbbb1f051539d50994b48487b42ca9180",
+    "entries": 445,
+    "initialByteMismatches": 0
+  },
+  "followUp20261222": {
+    "date": "2026-12-22",
+    "decision": "hold",
+    "inputZipSha256": "af0553597964cb30deeb28131cb4cdc6d5fec195262e3799aaf2c20827de8aea",
+    "inputEntries": 455,
+    "brave": {
+      "fileVersion": "159.1.101.67",
+      "syntheticOnly": true,
+      "realSiteCause": null,
+      "precedingGrade": "A",
+      "codes": [
+        "missing_response",
+        "invalid_response",
+        "stale_state",
+        "background_unavailable",
+        "permission_error",
+        "timeout"
+      ],
+      "reloadCalls": 0,
+      "localStateChanged": false
+    },
+    "privateRecovery": {
+      "chromium": {
+        "browser": "153.0.8010.12",
+        "normal": true,
+        "failedRemoval": true,
+        "repeatedFailures": true,
+        "workerRestart": true
+      },
+      "brave": {
+        "browser": "159.0.8154.113",
+        "normal": true,
+        "failedRemoval": true,
+        "repeatedFailures": true,
+        "workerRestart": true
+      },
+      "failedMaintenanceRetries": 3,
+      "retryRecovered": true,
+      "permanentFailureTested": false
+    },
+    "populatedPanel": {
+      "width": 320,
+      "findings": 250,
+      "media": 40,
+      "heap": "post-GC JS MiB",
+      "browser": "153.0.8010.12",
+      "budget": {
+        "queueMs": 3000,
+        "filterMs": 1200,
+        "heapMiB": 96,
+        "retainedGrowthMiB": 16
+      },
+      "samples": [
+        {
+          "queueMs": 144,
+          "filterMs": 13,
+          "resetMs": 88,
+          "filtered": 1,
+          "heapMiB": 3.9
+        },
+        {
+          "queueMs": 84,
+          "filterMs": 14,
+          "resetMs": 88,
+          "filtered": 1,
+          "heapMiB": 3.9
+        },
+        {
+          "queueMs": 93,
+          "filterMs": 14,
+          "resetMs": 85,
+          "filtered": 1,
+          "heapMiB": 3.9
+        },
+        {
+          "queueMs": 87,
+          "filterMs": 13,
+          "resetMs": 89,
+          "filtered": 1,
+          "heapMiB": 3.9
+        },
+        {
+          "queueMs": 84,
+          "filterMs": 14,
+          "resetMs": 94,
+          "filtered": 1,
+          "heapMiB": 4
+        }
+      ],
+      "growth": 0.1
+    },
+    "privacy": {
+      "credentialFamilyAllowlist": true,
+      "singleCaseDefault": "envelope-md",
+      "allFormatsVerified": false
+    },
+    "nvdaListeningCompleted": false,
+    "trialCompleted": 0,
+    "modelPromoted": false,
+    "verification": {
+      "unitPassed": 1429,
+      "unitFiles": 98,
+      "artifactsPassed": 26,
+      "typecheck": true,
+      "lint": true,
+      "firefoxLint": true,
+      "firstPlaywrightPasses": 39,
+      "firstTimeout": "cookie-provenance",
+      "isolatedCookieRerunsPassed": 3,
+      "finalPlaywrightPassed": 40
+    },
+    "changedPaths": [
+      "docs/EXPORT_PRIVACY_REVIEW.md",
+      "docs/LAUNCH_REVIEW.md",
+      "docs/LOCAL_SUPPORT.md",
+      "docs/PRIVACY_POLICY.md",
+      "docs/launch-evidence.json",
+      "scripts/check-local-recovery.mjs",
+      "scripts/check-populated-panel.mjs",
+      "scripts/check-private-cleanup.mjs",
+      "src/background/index.ts",
+      "src/background/lifecycle.ts",
+      "src/cli.ts",
+      "src/leads/export/export.ts",
+      "src/leads/store/lead-store.ts",
+      "src/shared/export.ts",
+      "src/sidepanel/sidepanel.css",
+      "src/sidepanel/sidepanel.html",
+      "src/sidepanel/sidepanel.ts",
+      "tests/e2e/evidence-details.spec.ts",
+      "tests/e2e/media-exposure.spec.ts",
+      "tests/leads/credential-export-ui.test.ts",
+      "tests/leads/sanitized-case-export.test.ts",
+      "tests/reporting/handoff-privacy.test.ts"
+    ]
+  },
+  "defensiveAccuracy": {
+    "date": "2026-12-22",
+    "inputZipSha256": "01f695ac33747ceaef861e7c17f631f40e1d213981381715d230eb67878adae1",
+    "decision": "hold",
+    "modelAudit": "docs/review-model-audit.json",
+    "modelArtifactChanged": false,
+    "trainingRowsChanged": false,
+    "productionAccuracy": null,
+    "precisionControls": {
+      "specificRuleChecks": 12,
+      "positiveControls": 12,
+      "negativeControls": 12,
+      "misses": 0,
+      "falseAlerts": 0
+    },
+    "verification": {
+      "unitPassed": 1448,
+      "unitFiles": 100,
+      "playwrightPassed": 40,
+      "artifactTestsPassed": 26,
+      "typecheck": true,
+      "lint": true,
+      "firefoxLint": true,
+      "privateCleanup": [
+        {
+          "browser": "159.0.8154.113",
+          "normal": true,
+          "failedRemoval": true,
+          "repeatedFailures": true,
+          "workerRestart": true
+        },
+        {
+          "browser": "153.0.8010.12",
+          "normal": true,
+          "failedRemoval": true,
+          "repeatedFailures": true,
+          "workerRestart": true
+        }
+      ],
+      "braveSyntheticRecovery": true,
+      "affectedProfileReproduced": false
+    },
+    "changedPaths": [
+      "NOTICE",
+      "docs/DEFENSIVE_ACCURACY_PLAN.md",
+      "docs/LAUNCH_REVIEW.md",
+      "docs/PRIVACY_POLICY.md",
+      "docs/launch-evidence.json",
+      "docs/review-model-audit.json",
+      "package-lock.json",
+      "package.json",
+      "scripts/ml/audit-review-model.ts",
+      "src/background/privacy-notices.ts",
+      "src/content/privacy-observer.ts",
+      "src/leads/ml/inference.ts",
+      "src/leads/ranking/queue-view.ts",
+      "src/options/options.html",
+      "src/shared/privacy-alerts.ts",
+      "src/shared/privacy-notice-view.ts",
+      "src/sidepanel/sidepanel.html",
+      "src/sidepanel/sidepanel.ts",
+      "tests/background/privacy-notices.test.ts",
+      "tests/background/privacy-observer.test.ts",
+      "tests/e2e/privacy-notices.spec.ts",
+      "tests/leads/queue-view-v5c.test.ts",
+      "tests/ml/ml-shadow.test.ts",
+      "tests/ml/model-audit.test.ts",
+      "tests/rules/precision-corpus.test.ts"
+    ]
+  }
+}

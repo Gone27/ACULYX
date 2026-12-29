@@ -12,15 +12,14 @@ jobs:
     name: Typecheck, Test, Build & Verify Packaging
     runs-on: ubuntu-latest
     permissions:
-      contents: write
-      security-events: write
+      contents: read
       actions: read
-      id-token: write
-      attestations: write
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -41,9 +40,30 @@ jobs:
         run: npm run lint
 
       - name: Unit, scope, and fuzz tests
-        run: npx vitest run
+        shell: bash
+        run: |
+          set -euo pipefail
+          npx vitest run 2>&1 | node scripts/check-test-output.mjs
 
-      - name: Build all extension distributions (Chrome, Firefox, Hunter)
+      - name: Report precision fixtures per V4 item
+        shell: bash
+        run: |
+          set -uo pipefail
+          result=0
+          for item in {1..8}; do
+            echo "::group::P0b item ${item}"
+            npx --no-install vitest run tests/leads/detectors.test.ts tests/rules/cookies.test.ts tests/rules/engine.test.ts --testNamePattern="P0b-${item} " --reporter=verbose 2>&1 | node scripts/check-test-output.mjs || result=1
+            echo "::endgroup::"
+          done
+          exit "$result"
+
+      - name: Replay pinned offline header fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm run benchmark:replay 2>&1 | node scripts/check-test-output.mjs
+
+      - name: Build all extension distributions (Chrome, Firefox)
         run: npm run build:all
 
       - name: Verify release tag and manifest version consistency
@@ -56,7 +76,6 @@ jobs:
             'manifest.firefox.json',
             'dist/manifest.json',
             'dist-firefox/manifest.json',
-            'dist-hunter/manifest.json',
           ];
           for (const m of manifests) {
             const mv = JSON.parse(fs.readFileSync(m, 'utf8')).version;
@@ -73,7 +92,10 @@ jobs:
           EOF
 
       - name: Post-build artifact security & syntax checks
-        run: npm run test:artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm run test:artifacts 2>&1 | node scripts/check-test-output.mjs
 
       - name: Firefox AMO web-ext linter verification
         run: npm run lint:amo
@@ -84,9 +106,105 @@ jobs:
       - name: Verify all four release packages (source, full, chrome, firefox)
         run: npm run verify:pack -- --target all --dir release-dist
 
+      - name: Verify CLI & generate SARIF
+        run: npx tsx src/cli.ts --input tests/fixtures/cli-sample.json --format sarif > aculyx.sarif
+
+      - name: Archive SARIF report artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && hashFiles('aculyx.sarif') != ''
+        with:
+          name: aculyx-sarif-report
+          path: aculyx.sarif
+          retention-days: 14
+
+  upload_sarif:
+    name: Upload SARIF to Code Scanning
+    needs: [validate]
+    runs-on: ubuntu-latest
+    if: always() && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
+    permissions:
+      security-events: write
+      actions: read
+    steps:
+      - name: Download SARIF report artifact
+        uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3 # v4.3.0
+        with:
+          name: aculyx-sarif-report
+
+      - name: Upload SARIF report to GitHub Code Scanning
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        if: hashFiles('aculyx.sarif') != ''
+        continue-on-error: true
+        with:
+          sarif_file: aculyx.sarif
+          category: aculyx-headers
+
+  e2e:
+    name: End-to-End Extension Tests (Chromium & Firefox)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Playwright Browsers (Chromium & Firefox)
+        run: npx playwright install --with-deps chromium firefox
+
+      - name: Run E2E tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          xvfb-run --auto-servernum -- npm run test:e2e 2>&1 | node scripts/check-test-output.mjs
+
+  release:
+    name: Attest & Publish Release Packages
+    needs: [validate, e2e]
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push'
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      actions: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.0.2
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build all extension distributions (Chrome, Firefox)
+        run: npm run build:all
+
+      - name: Pack release archives to disposable output directory
+        run: npm run pack -- --output-dir release-dist
+
+      - name: Verify all four release packages (source, full, chrome, firefox)
+        run: npm run verify:pack -- --target all --dir release-dist
+
       - name: Generate cryptographically verifiable artifact attestations
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        if: github.event_name == 'push'
         with:
           subject-path: |
             release-dist/ACULYX-source.zip
@@ -113,49 +231,7 @@ jobs:
 
       - name: Archive release package artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: github.event_name == 'push'
         with:
           name: aculyx-release-packages
           path: release-dist/
           retention-days: 30
-
-      - name: Verify CLI & generate SARIF
-        run: npx tsx src/cli.ts --input tests/fixtures/cli-sample.json --format sarif > aculyx.sarif
-
-      - name: Archive SARIF report artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always() && hashFiles('aculyx.sarif') != ''
-        with:
-          name: aculyx-sarif-report
-          path: aculyx.sarif
-          retention-days: 14
-
-      - name: Upload SARIF report to GitHub Code Scanning
-        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
-        if: always() && hashFiles('aculyx.sarif') != ''
-        continue-on-error: true
-        with:
-          sarif_file: aculyx.sarif
-          category: aculyx-headers
-
-  e2e:
-    name: End-to-End Extension Tests (Chromium & Firefox)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 22
-          cache: 'npm'
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Install Playwright Browsers (Chromium & Firefox)
-        run: npx playwright install --with-deps chromium firefox
-
-      - name: Run E2E tests
-        run: xvfb-run --auto-servernum -- npm run test:e2e

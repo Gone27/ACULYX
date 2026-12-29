@@ -39,12 +39,55 @@ export const SHARED_EXCLUDE_DIRS = new Set([
   '.git',
   '.agents',
   '.system_generated',
+  'dist-hunter',
   'test-results',
   'playwright-report',
   'coverage',
   '.vite-temp',
   '.idea',
   '.vscode',
+  '.ssh',
+  '.aws',
+  '.gnupg',
+  '.azure',
+  '.kube',
+  '.docker',
+  'gcloud',
+]);
+
+/**
+ * Explicit allowlist of top-level directories and files permitted in source/full workspace packages.
+ * Unrecognized files, untracked cloud configs, logs, and stray dumps are excluded fail-closed.
+ */
+export const ALLOWED_ROOT_DIRS = new Set([
+  '.github',
+  'docs',
+  'icons',
+  'scripts',
+  'src',
+  'tests',
+]);
+
+export const ALLOWED_ROOT_FILES = new Set([
+  '.eslintrc.cjs',
+  '.gitattributes',
+  '.gitignore',
+  'CHANGELOG.md',
+  'CONTRIBUTING.md',
+  'eslint.config.mjs',
+  'fixes.json',
+  'LICENSE',
+  'manifest.firefox.json',
+  'manifest.json',
+  'NOTICE',
+  'package-lock.json',
+  'package.json',
+  'playwright.config.ts',
+  'PROJECT.md',
+  'README.md',
+  'SECURITY.md',
+  'tsconfig.json',
+  'vite.config.ts',
 ]);
 
 /**
@@ -52,39 +95,77 @@ export const SHARED_EXCLUDE_DIRS = new Set([
  */
 export const SENSITIVE_FILE_NAMES = new Set([
   '.env',
-  'ORIGINAL_REQUEST.md',
-  '.DS_Store',
-  'Thumbs.db',
+  '.envrc',
+  '.npmrc',
+  '.pypirc',
+  '.netrc',
+  '.git-credentials',
+  '.dockercfg',
+  '.htpasswd',
+  'credentials.json',
+  'accesstokens.json',
+  'azureprofile.json',
+  'application_default_credentials.json',
+  'kubeconfig',
+  'original_request.md',
+  '.ds_store',
+  'thumbs.db',
   'desktop.ini',
 ]);
 
+const SENSITIVE_FILE_SUFFIXES = ['.local', '.log', '.zip', '.pem', '.key', '.p12', '.pfx', '.kdbx', '.ppk', '.jks', '.keystore'];
+const SSH_PRIVATE_KEY_RE = /^id_(?:rsa|ed25519|ecdsa|dsa)(?:\..+)?$/i;
+
 export function isExcludedFile(relPath, target = 'source') {
   // Normalize to forward slashes for matching
-  const normalized = relPath.replace(/\\/g, '/');
+  const normalized = relPath.replace(/\\/g, '/').replace(/\/+$/, '');
+  if (!normalized) return false;
   const parts = normalized.split('/');
-  const baseName = parts[parts.length - 1];
+  const baseName = parts[parts.length - 1] || '';
+  const lowerBase = baseName.toLowerCase();
 
-  // 1. Directory exclusion
-  for (const part of parts.slice(0, -1)) {
+  // Private review data and offline artifacts must never ship with source or builds.
+  if (parts.some(part => /^(?:\.aculyx-review-registry|group-[a-f0-9]{16}|__pycache__)$/i.test(part)) ||
+      /^(?:aculyx-local-reviews.*\.json|reviews-.*\.csv|review-(?:candidate|report).*\.json)$/.test(lowerBase) ||
+      lowerBase.endsWith('.pyc')) return true;
+
+  // 1. Directory exclusion (including nested .config/gcloud)
+  if (normalized === '.config/gcloud' || normalized.startsWith('.config/gcloud/') || normalized.includes('/.config/gcloud/')) {
+    return true;
+  }
+  const dirParts = relPath.endsWith('/') ? parts : parts.slice(0, -1);
+  for (const part of dirParts) {
     if (SHARED_EXCLUDE_DIRS.has(part)) {
       return true;
     }
   }
 
   // 2. Sensitive file names
-  if (SENSITIVE_FILE_NAMES.has(baseName)) {
+  if (
+    SENSITIVE_FILE_NAMES.has(baseName) ||
+    SENSITIVE_FILE_NAMES.has(lowerBase) ||
+    SSH_PRIVATE_KEY_RE.test(baseName)
+  ) {
     return true;
   }
 
-  // 3. Dot-env variants, local overrides, temporary archives, and logs
-  if (baseName.startsWith('.env.') || baseName.endsWith('.local') || baseName.endsWith('.log') || baseName.endsWith('.zip')) {
+  // 3. Dot-env variants, local overrides, keys/certificates, temporary archives, and logs
+  if (
+    lowerBase.startsWith('.env.') ||
+    SENSITIVE_FILE_SUFFIXES.some((suffix) => lowerBase.endsWith(suffix))
+  ) {
     return true;
   }
 
-  // 4. Target-specific rules
-  if (target === 'source') {
-    const topDir = parts[0];
-    if (topDir === 'dist' || topDir === 'dist-firefox' || topDir === 'dist-hunter') {
+  // 4. Target-specific rules and root allowlist for workspace archives
+  if (target === 'source' || target === 'full') {
+    const topName = parts[0];
+    if (relPath.endsWith('/') || parts.length > 1) {
+      const allowedFull = target === 'full' && (topName === 'dist' || topName === 'dist-firefox');
+      if (!ALLOWED_ROOT_DIRS.has(topName) && !allowedFull) {
+        return true;
+      }
+    } else if (!ALLOWED_ROOT_FILES.has(topName)) {
       return true;
     }
   }
@@ -126,8 +207,8 @@ export function collectFiles(sourceDir, target) {
   }
 
   walk(sourceDir);
-  // Sort deterministically for reproducible packaging
-  collected.sort((a, b) => a.relPath.localeCompare(b.relPath));
+  // Sort deterministically by UTF-16 code point order (locale-independent) for reproducible packaging
+  collected.sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0));
   return collected;
 }
 

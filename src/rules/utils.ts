@@ -151,29 +151,150 @@ export function parseVaryTokens(varyHeader: string | undefined): Set<string> {
 
 // ─── Header normalisation & Redaction ─────────────────────────────────────────
 
+const SET_COOKIE_NEXT_PAIR_RE = /^[\t ]*[^=;\s,][^=;,\r\n]*=[^;]*/;
+const EXPIRES_WEEKDAY_RE = /^expires\s*=\s*(?:mon|tue|wed|thu|fri|sat|sun)(?:day|nesday|rsday|urday)?$/i;
+const EXPIRES_DATE_TAIL_RE = /^[\t ]*\d{1,2}[-\s][A-Za-z]{3}/;
+
+interface ParsedSetCookieList {
+  entries: string[];
+  ambiguous: boolean;
+}
+
 /**
- * Redact the secret cookie value from a Set-Cookie header string,
- * preserving the cookie name and all attributes (Path, Domain, SameSite, Secure, HttpOnly, etc.).
- * e.g. "session=V2_CANARY; Path=/; Secure; HttpOnly" -> "session=[REDACTED]; Path=/; Secure; HttpOnly"
+ * Stateful Set-Cookie splitter supporting newline-joined and comma-folded headers.
+ * Only treats `,` as a date delimiter when immediately inside `Expires=<Weekday>, <DD Mon...>`.
+ * Any valid cookie pair after a non-date comma (even if named `Path`, `Domain`, `Expires`, etc.)
+ * starts a new entry; unparseable comma tails mark `ambiguous` so callers fail closed.
  */
-export function redactSetCookieHeader(headerValue: string): string {
-  if (!headerValue) return headerValue;
-  const eqIdx = headerValue.indexOf('=');
-  const semiIdx = headerValue.indexOf(';');
+function parseSetCookieList(headerValue: string): ParsedSetCookieList {
+  if (!headerValue) return { entries: [], ambiguous: false };
+  const entries: string[] = [];
+  let ambiguous = false;
+
+  for (const rawLine of headerValue.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    let entryStart = 0;
+    let segStart = 0;
+
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (ch === ';') {
+        segStart = i + 1;
+        continue;
+      }
+      if (ch !== ',') continue;
+
+      const currentSeg = line.slice(segStart, i).trim();
+      const tail = line.slice(i + 1);
+      const isDateComma =
+        EXPIRES_WEEKDAY_RE.test(currentSeg) && EXPIRES_DATE_TAIL_RE.test(tail);
+      if (isDateComma) {
+        continue;
+      }
+
+      if (SET_COOKIE_NEXT_PAIR_RE.test(tail)) {
+        const piece = line.slice(entryStart, i).trim();
+        if (piece) entries.push(piece);
+        entryStart = i + 1;
+        segStart = i + 1;
+      } else if (tail.includes('=')) {
+        ambiguous = true;
+      }
+    }
+
+    const lastPiece = line.slice(entryStart).trim();
+    if (lastPiece) entries.push(lastPiece);
+  }
+
+  return { entries, ambiguous };
+}
+
+/**
+ * Split a Set-Cookie header value that may hold newline-joined or comma-folded
+ * cookie definitions without splitting inside `Expires=Day, DD Mon YYYY ...`.
+ */
+export function splitSetCookieEntries(headerValue: string): string[] {
+  return parseSetCookieList(headerValue).entries;
+}
+
+function redactSingleSetCookie(entry: string): string {
+  const eqIdx = entry.indexOf('=');
+  const semiIdx = entry.indexOf(';');
 
   if (eqIdx !== -1 && (semiIdx === -1 || eqIdx < semiIdx)) {
-    const name = headerValue.slice(0, eqIdx).trim();
-    const attrs = semiIdx !== -1 ? headerValue.slice(semiIdx) : '';
+    const name = entry.slice(0, eqIdx).trim();
+    const attrs = semiIdx !== -1 ? entry.slice(semiIdx) : '';
     return `${name}=[REDACTED]${attrs}`;
   }
 
   if (semiIdx !== -1) {
-    const name = headerValue.slice(0, semiIdx).trim();
-    const attrs = headerValue.slice(semiIdx);
+    const name = entry.slice(0, semiIdx).trim();
+    const attrs = entry.slice(semiIdx);
     return `${name}=[REDACTED]${attrs}`;
   }
 
-  return `${headerValue.trim()}=[REDACTED]`;
+  return `${entry.trim()}=[REDACTED]`;
+}
+
+/**
+ * Check whether a Cookie or Set-Cookie header string retains any unredacted cookie value.
+ * Uses the stateful Set-Cookie splitter so attribute-named cookies (`Path`, `Expires`, etc.)
+ * and ambiguous comma tails fail closed.
+ */
+export function hasUnredactedCookieHeaderValue(headerStr: string, isSetCookie: boolean = false): boolean {
+  if (!headerStr) return false;
+  const trimmedWhole = headerStr.trim();
+  if (trimmedWhole === '[REDACTED]' || trimmedWhole === '[redacted]') {
+    return false;
+  }
+
+  if (isSetCookie) {
+    const { entries, ambiguous } = parseSetCookieList(headerStr);
+    if (ambiguous || entries.length === 0) return true;
+    for (const entry of entries) {
+      const semiIdx = entry.indexOf(';');
+      const firstPart = semiIdx !== -1 ? entry.slice(0, semiIdx) : entry;
+      const eqIdx = firstPart.indexOf('=');
+      if (eqIdx === -1) return true;
+      const val = firstPart.slice(eqIdx + 1).trim();
+      if (val !== '' && val !== '[REDACTED]' && val !== '[redacted]') {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  const parts = headerStr.split(';');
+  for (const part of parts) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const eqIdx = trimmed.indexOf('=');
+    if (eqIdx !== -1) {
+      const val = trimmed.slice(eqIdx + 1).trim();
+      if (val !== '' && val !== '[REDACTED]' && val !== '[redacted]') {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Redact all secret cookie values from a Set-Cookie header string,
+ * preserving cookie names and attributes (Path, Domain, SameSite, Secure, HttpOnly, etc.).
+ * Fails closed (`[REDACTED]`) if comma/attribute structure is ambiguous.
+ */
+export function redactSetCookieHeader(headerValue: string): string {
+  if (!headerValue) return headerValue;
+  const { entries, ambiguous } = parseSetCookieList(headerValue);
+  if (ambiguous || entries.length === 0) return '[REDACTED]';
+  const redacted = entries.map(redactSingleSetCookie).join(', ');
+  if (hasUnredactedCookieHeaderValue(redacted, true)) {
+    return '[REDACTED]';
+  }
+  return redacted;
 }
 
 /**
@@ -197,17 +318,87 @@ export function redactCookieHeader(headerValue: string): string {
 }
 
 /**
- * Redact sensitive header values (Set-Cookie, Cookie, Authorization, Proxy-Authorization).
+ * Shared by browser capture, CLI, and storage persistence guard.
+ * Layered defense covering known credential header names and credential-shaped values;
+ * unrecognized arbitrary opaque custom secret formats cannot be guaranteed safe by enumeration.
  */
+export const AUTHENTICATION_HEADER_NAME = /(?:(?:proxy-)?authorization|set-authorization|(?:x-)?(?:api[-_]?key|apikey|api[-_]?token|auth[-_]?token|access[-_]?token|access[-_]?key|refresh[-_]?token|session[-_]?token|id[-_]?token|bearer[-_]?token|oauth[-_]?token|csrf[-_]?token|xsrf[-_]?token|user[-_]?token|secret[-_]?token|secret[-_]?key|credential[-_]?token|private[-_]?token|private[-_]?key|client[-_]?secret|service[-_]?key|signing[-_]?key|encryption[-_]?key|master[-_]?key|webhook[-_]?secret|api[-_]?secret|app[-_]?secret|auth[-_]?secret|session[-_]?id|token|secret)|x-amz-security-token|x-goog-api-key|x-supabase-api-key|sb-(?:access|refresh)-token|x-hasura-admin-secret|x-algolia-api-key|dd-api-key|x-datadog-api-key|x-newrelic-key|x-sentry-auth|x-stripe-secret|(?:stripe|x-hub|x-patreon|x-vercel)-signature(?:-256)?|x-auth|x-jwt|x-bearer|x-csrf|x-xsrf|x-secret(?:[-_a-z0-9]+)?|x-[a-z0-9_-]*(?:session|refresh|access|auth|bearer|credential|private|service|signing|master|client)[-_]?(?:token|key|secret))/i;
+const authenticationHeader = new RegExp('^' + AUTHENTICATION_HEADER_NAME.source + '$', 'i');
+
+const NON_CREDENTIAL_STRUCTURAL_HEADERS = new Set([
+  'content-security-policy',
+  'content-security-policy-report-only',
+  'permissions-policy',
+  'reporting-endpoints',
+  'report-to',
+  'nel',
+  'link',
+  'cache-control',
+  'strict-transport-security',
+  'access-control-allow-origin',
+  'access-control-allow-methods',
+  'access-control-allow-headers',
+  'access-control-expose-headers',
+  'access-control-max-age',
+  'access-control-allow-credentials',
+  'x-content-type-options',
+  'x-frame-options',
+  'cross-origin-opener-policy',
+  'cross-origin-embedder-policy',
+  'cross-origin-resource-policy',
+  'referrer-policy',
+  'content-type',
+  'content-length',
+  'content-encoding',
+  'content-disposition',
+  'etag',
+  'last-modified',
+  'expires',
+  'date',
+  'vary',
+  'via',
+  'server',
+  'x-powered-by',
+]);
+
+const CREDENTIAL_SHAPE_VALUE_RE =
+  /(?:^\s*(?:bearer\s+\S{8,}|basic\s+[a-z0-9+/=]{8,}|digest\s+.+|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|(?:gh[pous]_|github_pat_|glpat-|hf_|npm_|pypi-|sk-(?:proj|ant)-|sk_live_|sk_test_|rk_live_|xox[baprs]-|ya29\.|SG\.[A-Za-z0-9_-]{12,}|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,})\S*)|-----BEGIN\s+(?:[A-Z0-9-]+\s+)*(?:PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----)/i;
+
+export function isAuthenticationHeader(name: string): boolean {
+  return authenticationHeader.test(name.trim());
+}
+
+export function hasCredentialValueShape(name: string, value: string): boolean {
+  const lower = name.trim().toLowerCase();
+  if (lower === 'set-cookie' || lower === 'cookie' || NON_CREDENTIAL_STRUCTURAL_HEADERS.has(lower)) {
+    return false;
+  }
+  return CREDENTIAL_SHAPE_VALUE_RE.test(value);
+}
+
+export function hasUnredactedSensitiveHeaderValue(name: string, value: string): boolean {
+  const lower = name.trim().toLowerCase();
+  if (lower === 'set-cookie' || lower === 'cookie') {
+    return hasUnredactedCookieHeaderValue(value, lower === 'set-cookie');
+  }
+  if (value === '[REDACTED]' || value === '[redacted]') {
+    return false;
+  }
+  if (isAuthenticationHeader(lower)) {
+    return value.trim().length > 0;
+  }
+  return hasCredentialValueShape(lower, value);
+}
+
 export function redactHeaderValue(name: string, value: string): string {
-  const lower = name.toLowerCase();
+  const lower = name.trim().toLowerCase();
   if (lower === 'set-cookie') {
     return redactSetCookieHeader(value);
   }
   if (lower === 'cookie') {
     return redactCookieHeader(value);
   }
-  if (lower === 'authorization' || lower === 'proxy-authorization') {
+  if (isAuthenticationHeader(lower) || hasCredentialValueShape(lower, value)) {
     return '[REDACTED]';
   }
   return value;
@@ -215,7 +406,7 @@ export function redactHeaderValue(name: string, value: string): string {
 
 /**
  * Build a lowercase-keyed header map from the raw WebRequest header array.
- * Sensitive values (Set-Cookie, Cookie, Authorization) are automatically redacted.
+ * Sensitive values (Set-Cookie, Cookie, Authorization, credential headers) are automatically redacted.
  * Repeated headers are joined with comma separation per RFC 9110 §5.3, except Set-Cookie.
  */
 export function normalizeHeaders(
@@ -227,7 +418,7 @@ export function normalizeHeaders(
       const lower = name.toLowerCase();
       const redacted = redactHeaderValue(name, value);
       if (lower === 'set-cookie') {
-        map[lower] = redacted;
+        map[lower] = map[lower] !== undefined ? `${map[lower]}, ${redacted}` : redacted;
       } else if (map[lower] !== undefined) {
         map[lower] = `${map[lower]}, ${redacted}`;
       } else {
@@ -246,9 +437,15 @@ export function normalizeHeaders(
 export function extractSetCookieHeaders(
   raw: chrome.webRequest.HttpHeader[]
 ): string[] {
-  return raw
-    .filter((h) => h.name.toLowerCase() === 'set-cookie' && h.value != null)
-    .map((h) => redactSetCookieHeader(h.value as string));
+  const result: string[] = [];
+  for (const h of raw) {
+    if (h.name.toLowerCase() === 'set-cookie' && h.value != null) {
+      for (const entry of splitSetCookieEntries(h.value)) {
+        result.push(redactSingleSetCookie(entry));
+      }
+    }
+  }
+  return result;
 }
 
 // ─── Two-capture-point diff ───────────────────────────────────────────────────
@@ -336,8 +533,13 @@ export function isSensitiveCookie(
   if (alwaysIgnore.includes(name) || alwaysIgnore.includes(lowerName)) return { isSensitive: false, reason: 'override' };
   if (alwaysSensitive.includes(name) || alwaysSensitive.includes(lowerName)) return { isSensitive: true, reason: 'override' };
 
-  // Prefix checks per RFC 6265bis §4.1.3 are strictly case-sensitive
-  if (name.startsWith('__Host-') || name.startsWith('__Secure-') || name.startsWith('__Http-') || name.startsWith('__Host-Http-')) {
+  // RFC 6265bis §5.4 / §5.7: Prefix matching is ASCII case-insensitive.
+  if (
+    lowerName.startsWith('__host-') ||
+    lowerName.startsWith('__secure-') ||
+    lowerName.startsWith('__http-') ||
+    lowerName.startsWith('__host-http-')
+  ) {
     return { isSensitive: true, reason: 'prefix' };
   }
   // A CSRF/XSRF marker does not make a *session* cookie harmless (e.g. "xsrf_session").

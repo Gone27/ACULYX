@@ -18,7 +18,31 @@ export type EvidenceTier = 'observed' | 'strong' | 'weak' | 'whisper';
 
 export type LeadPotential = 'critical' | 'high' | 'medium' | 'low' | 'info';
 
-export type LeadFamily = 'F1' | 'F2' | 'F3' | 'F4' | 'F5' | 'F6' | 'F7' | 'F8';
+export type KnownLeadFamily = 'F1' | 'F2' | 'F3' | 'F4' | 'F5' | 'F6' | 'F7' | 'F8';
+
+export type LeadFamily = KnownLeadFamily | 'unknown' | (string & {});
+
+export const KNOWN_LEAD_FAMILIES: ReadonlySet<string> = new Set<KnownLeadFamily>([
+  'F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8',
+]);
+
+const FUTURE_FAMILY_RE = /^F[1-9]\d{0,2}$/;
+
+/**
+ * Validates and normalizes a Lead family identifier without coercing unknown future
+ * families (e.g. 'F9') into 'F8'. Returns `{ valid: false, family: 'unknown' }`
+ * for missing or malformed values.
+ */
+export function normalizeLeadFamily(rawFamily: unknown): { valid: boolean; family: LeadFamily } {
+  if (typeof rawFamily !== 'string') {
+    return { valid: false, family: 'unknown' };
+  }
+  const trimmed = rawFamily.trim().slice(0, 16);
+  if (KNOWN_LEAD_FAMILIES.has(trimmed) || FUTURE_FAMILY_RE.test(trimmed)) {
+    return { valid: true, family: trimmed };
+  }
+  return { valid: false, family: 'unknown' };
+}
 
 export type LeadSensor = 'S1' | 'S2' | 'S3' | 'S4' | 'S5';
 
@@ -103,6 +127,7 @@ export interface MlShadowAssessment {
 }
 
 export interface Lead {
+  explain?: import('./explanation').RuleExplanation | undefined;
   id: string;
   ruleId: string;
   family: LeadFamily;
@@ -123,6 +148,7 @@ export interface Lead {
   priority?: number | undefined;
   novelty?: boolean | undefined;
   pinned?: boolean | undefined;
+  triageReason?: import('../shared/reporting/disposition').FalsePositiveReason | undefined;
   triageState?: 'open' | 'triaged' | 'false_positive' | 'resolved' | undefined;
   remediation?: string | undefined;
   facts?: LeadFacts | undefined;
@@ -218,8 +244,11 @@ export interface ReconMemory {
 
 export interface HunterProbeRequest {
   targetUrl: string;
-  method: 'GET' | 'HEAD' | 'OPTIONS';
+  method: 'GET' | 'HEAD' | 'OPTIONS' | 'POST';
   headers?: Record<string, string>;
+  /** POST is permitted only for this exact fixed operation and body. */
+  operation?: 'graphql-introspection' | undefined;
+  body?: string | undefined;
   reason: string;
   leadId?: string;
 }

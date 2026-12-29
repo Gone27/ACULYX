@@ -8,9 +8,10 @@ import {
   incognitoTabIds,
 } from '../../src/background/capture';
 import { CapturePolicy } from '../../src/background/capture-policy';
-import type { Hop, ApiHop, SettingsV2 } from '../../src/shared/types';
+import type { Hop, ApiHop, SettingsV2, TabState } from '../../src/shared/types';
 import { SettingsService } from '../../src/shared/settings';
 import { DEFAULT_SETTINGS } from '../../src/shared/constants';
+import { assertNoSensitiveSecrets } from '../../src/shared/storage';
 
 type Listener = (...args: unknown[]) => void;
 
@@ -800,6 +801,291 @@ describe('redirect response capture', () => {
       expect(harvested[0]?.tabId).toBe(10);
       expect(harvested[0]?.params).toContain('target');
       expect(harvested[0]?.params).toContain('debug');
+    });
+  });
+
+  describe('Priority 1 capture redaction & scope/incognito boundary regressions (CAP-01..CAP-04)', () => {
+    it('CAP-01: redacts all comma-folded and newline-folded Set-Cookie entries while preserving Expires dates', () => {
+      CapturePolicy.setSnapshotForTesting({
+        ready: true,
+        revision: 20,
+        mode: 'all-sites',
+        broadGrantActive: true,
+        grantedOrigins: new Set(),
+      });
+
+      const hops: Hop[] = [];
+      registerCaptureListeners((_tabId, hop) => hops.push(hop));
+
+      const foldedCookie =
+        'first=FIRST_SECRET_CANARY_111; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/, second=SECOND_SECRET_CANARY_222; Path=/; HttpOnly';
+
+      listeners['onResponseStarted']?.({
+        type: 'main_frame',
+        tabId: 12,
+        requestId: 'req-folded-cookie',
+        url: 'https://example.com/folded',
+        statusCode: 200,
+        responseHeaders: [
+          { name: 'Set-Cookie', value: foldedCookie },
+          { name: 'Set-Cookie', value: 'third=THIRD_CANARY_333; Secure\nfourth=FOURTH_CANARY_444; Path=/' },
+        ],
+        fromCache: false,
+        timeStamp: 800,
+      });
+
+      expect(hops).toHaveLength(1);
+      const serialized = JSON.stringify(hops[0]);
+      expect(serialized).not.toContain('FIRST_SECRET_CANARY_111');
+      expect(serialized).not.toContain('SECOND_SECRET_CANARY_222');
+      expect(serialized).not.toContain('THIRD_CANARY_333');
+      expect(serialized).not.toContain('FOURTH_CANARY_444');
+      const setCookieRaw = hops[0]?.rawHeaders.filter((h) => h.name.toLowerCase() === 'set-cookie') ?? [];
+      expect(setCookieRaw.length).toBeGreaterThanOrEqual(2);
+
+      const unsafeTabState: TabState = {
+        tabId: 12,
+        url: 'https://example.com/folded',
+        origin: 'https://example.com',
+        hops: [
+          {
+            requestId: 'bad-hop',
+            url: 'https://example.com/folded',
+            status: 200,
+            headers: {
+              'set-cookie': 'a=[REDACTED]; Expires=Wed, 21 Oct 2026 07:28:00 GMT, b=UNREDACTED_SECOND_CANARY',
+            },
+            rawHeaders: [],
+            fromCache: false,
+            isHstsUpgrade: false,
+            capturedAt: 'onResponseStarted',
+            headersDiffer: false,
+            timestamp: 801,
+          },
+        ],
+        findings: [],
+        cookies: [],
+        grade: 'A',
+        score: 100,
+        scoreVersion: '1.0.0',
+        scoreBreakdown: [],
+        coverage: {
+          hopsExpected: 1,
+          hopsCaptured: 1,
+          hasCache: false,
+          hasServiceWorker: false,
+          serviceWorkerStatus: 'not-controlled',
+          serviceWorkerUrl: null,
+          isRestricted: false,
+          metaCspFound: false,
+          metaCspPolicies: [],
+        },
+        subdomainTrust: { hasEscalationPath: false, vectors: [] },
+        monitoredByUser: true,
+        updatedAt: 801,
+        scopeStatus: 'unknown',
+        isIncognito: false,
+      };
+      expect(() => assertNoSensitiveSecrets(unsafeTabState)).toThrow(/set-cookie/i);
+
+      // CAP-NEW-01: Attribute-named later cookies (Path, Expires, Domain, SameSite, Secure) must split & redact cleanly
+      const attrHops: Hop[] = [];
+      registerCaptureListeners((_tabId, hop) => attrHops.push(hop));
+      listeners['onResponseStarted']?.({
+        type: 'main_frame',
+        tabId: 12,
+        requestId: 'req-attr-collision',
+        url: 'https://example.com/attr-collision',
+        statusCode: 200,
+        responseHeaders: [
+          { name: 'Set-Cookie', value: 'a=FIRST_SEC; Path=/, Path=PATH_CANARY_901; Secure' },
+          {
+            name: 'Set-Cookie',
+            value: 'b=FIRST_EXP; Expires=Wed, 21 Oct 2026 07:28:00 GMT, Expires=EXP_CANARY_902; Domain=.example.com, Domain=DOM_CANARY_903; Path=/',
+          },
+          { name: 'Set-Cookie', value: 'c=FIRST_SS; Secure, SameSite=SS_CANARY_904; HttpOnly' },
+        ],
+        fromCache: false,
+        timeStamp: 805,
+      });
+      expect(attrHops).toHaveLength(1);
+      const attrSerialized = JSON.stringify(attrHops[0]);
+      for (const secret of ['FIRST_SEC', 'PATH_CANARY_901', 'FIRST_EXP', 'EXP_CANARY_902', 'DOM_CANARY_903', 'FIRST_SS', 'SS_CANARY_904']) {
+        expect(attrSerialized).not.toContain(secret);
+      }
+
+      const baseUnsafeHop = unsafeTabState.hops[0];
+      if (!baseUnsafeHop) throw new Error('Expected unsafe hop');
+      const unredactedAttrState: TabState = {
+        ...unsafeTabState,
+        hops: [
+          {
+            ...baseUnsafeHop,
+            headers: {
+              'set-cookie': 'a=[REDACTED]; Path=/, Path=LEAKED_ATTR_COOKIE_VAL; Secure',
+            },
+          },
+        ],
+      };
+      expect(() => assertNoSensitiveSecrets(unredactedAttrState)).toThrow(/set-cookie/i);
+    });
+
+    it('CAP-02: redacts unrecognized credential header names and PEM/credential-shaped header values', () => {
+      CapturePolicy.setSnapshotForTesting({
+        ready: true,
+        revision: 21,
+        mode: 'all-sites',
+        broadGrantActive: true,
+        grantedOrigins: new Set(),
+      });
+
+      const apiHops: ApiHop[] = [];
+      registerCaptureListeners(() => undefined, (apiHop) => apiHops.push(apiHop));
+
+      listeners['onResponseStarted']?.({
+        type: 'xmlhttprequest',
+        tabId: 13,
+        requestId: 'req-cred-hdr',
+        url: 'https://example.com/api/session',
+        statusCode: 200,
+        responseHeaders: [
+          { name: 'X-Session-Token', value: 'SESS_TOK_CANARY_001' },
+          { name: 'X-Refresh-Token', value: 'REF_TOK_CANARY_002' },
+          { name: 'X-Custom-Diagnostic', value: 'Bearer BEARER_VAL_CANARY_003' },
+          { name: 'X-Private-Key', value: '-----BEGIN RSA PRIVATE KEY-----\nPEM_CANARY_004\n-----END RSA PRIVATE KEY-----' },
+          { name: 'X-Custom-Vault', value: '-----BEGIN EC PRIVATE KEY-----\nEC_PEM_CANARY_005\n-----END EC PRIVATE KEY-----' },
+          { name: 'X-Client-Secret', value: 'CLIENT_SEC_CANARY_006' },
+          { name: 'X-Service-Key', value: 'SVC_KEY_CANARY_007' },
+        ],
+        fromCache: false,
+        timeStamp: 810,
+      });
+
+      expect(apiHops).toHaveLength(1);
+      const serialized = JSON.stringify(apiHops[0]);
+      for (const canary of [
+        'SESS_TOK_CANARY_001',
+        'REF_TOK_CANARY_002',
+        'BEARER_VAL_CANARY_003',
+        'PEM_CANARY_004',
+        'EC_PEM_CANARY_005',
+        'CLIENT_SEC_CANARY_006',
+        'SVC_KEY_CANARY_007',
+      ]) {
+        expect(serialized).not.toContain(canary);
+      }
+
+      const unsafeState: TabState = {
+        tabId: 13,
+        url: 'https://example.com/api/session',
+        origin: 'https://example.com',
+        hops: [
+          {
+            requestId: 'bad-cred-hdr',
+            url: 'https://example.com/api/session',
+            status: 200,
+            headers: { 'x-private-key': '-----BEGIN RSA PRIVATE KEY----- SECRET_KEY_CANARY' },
+            rawHeaders: [{ name: 'X-Private-Key', value: '-----BEGIN RSA PRIVATE KEY----- SECRET_KEY_CANARY' }],
+            fromCache: false,
+            isHstsUpgrade: false,
+            capturedAt: 'onResponseStarted',
+            headersDiffer: false,
+            timestamp: 811,
+          },
+        ],
+        findings: [],
+        cookies: [],
+        grade: 'A',
+        score: 100,
+        scoreVersion: '1.0.0',
+        scoreBreakdown: [],
+        coverage: {
+          hopsExpected: 1,
+          hopsCaptured: 1,
+          hasCache: false,
+          hasServiceWorker: false,
+          serviceWorkerStatus: 'not-controlled',
+          serviceWorkerUrl: null,
+          isRestricted: false,
+          metaCspFound: false,
+          metaCspPolicies: [],
+        },
+        subdomainTrust: { hasEscalationPath: false, vectors: [] },
+        monitoredByUser: true,
+        updatedAt: 811,
+        scopeStatus: 'unknown',
+        isIncognito: false,
+      };
+      expect(() => assertNoSensitiveSecrets(unsafeState)).toThrow(/X-Private-Key|x-private-key/i);
+    });
+
+    it('CAP-03 & CAP-04: rejects unknown targets in sync/async CapturePolicy.evaluate and skips known incognito tabs early', async () => {
+      CapturePolicy.setSnapshotForTesting({
+        ready: true,
+        revision: 22,
+        mode: 'all-sites',
+        broadGrantActive: true,
+        grantedOrigins: new Set(),
+        activeScopeProfile: {
+          id: 'p1',
+          name: 'Strict Target',
+          rules: [{ type: 'include', pattern: 'target.example' }],
+        },
+        activeScopeUnresolved: false,
+      });
+
+      expect(CapturePolicy.isCaptureAllowedAtBoundary('https://unlisted.other.com/page')).toBe(false);
+      expect(CapturePolicy.isCaptureAllowedAtBoundary('https://target.example/page')).toBe(true);
+
+      const getSettingsSpy = vi.spyOn(SettingsService, 'getSettings').mockResolvedValue({
+        ...DEFAULT_SETTINGS,
+        monitoringMode: 'all-sites',
+        activeScopeProfileId: 'p1',
+        scopeProfiles: [{ id: 'p1', name: 'Strict Target', rules: [{ type: 'include', pattern: 'target.example' }] }],
+      });
+      (globalThis as unknown as { chrome: { permissions: { getAll: () => Promise<{ origins: string[] }>; contains: () => Promise<boolean> } } }).chrome.permissions = {
+        getAll: () => Promise.resolve({ origins: ['<all_urls>'] }),
+        contains: () => Promise.resolve(true),
+      };
+      try {
+        const asyncDenied = await CapturePolicy.evaluate('https://unlisted.other.com/async');
+        expect(asyncDenied.allowed).toBe(false);
+        expect(asyncDenied.reason).toBe('out-of-scope');
+        const asyncAllowed = await CapturePolicy.evaluate('https://target.example/async');
+        expect(asyncAllowed.allowed).toBe(true);
+      } finally {
+        getSettingsSpy.mockRestore();
+      }
+
+      const hops: Hop[] = [];
+      registerCaptureListeners((_tabId, hop) => hops.push(hop));
+      incognitoTabIds.add(88);
+      try {
+        listeners['onHeadersReceived']?.({
+          type: 'main_frame',
+          tabId: 88,
+          requestId: 'incog-early-1',
+          url: 'https://target.example/private',
+          statusCode: 200,
+          responseHeaders: [],
+          timeStamp: 820,
+        });
+        expect(captureMap.has('incog-early-1')).toBe(false);
+
+        listeners['onResponseStarted']?.({
+          type: 'main_frame',
+          tabId: 88,
+          requestId: 'incog-early-1',
+          url: 'https://target.example/private',
+          statusCode: 200,
+          responseHeaders: [],
+          fromCache: false,
+          timeStamp: 821,
+        });
+        expect(hops).toHaveLength(0);
+      } finally {
+        incognitoTabIds.delete(88);
+      }
     });
   });
 });

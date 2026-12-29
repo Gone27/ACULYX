@@ -86,6 +86,16 @@ test.describe('Cookie Setter-Route Provenance E2E', () => {
         return (raw as { state?: TabStateSummary | null }).state ?? null;
       }
 
+      // A service worker handle can appear before settings and tab state are hydrated.
+      // Wait for the background's startupReady response before navigating the fixture.
+      const ready = await extPage.evaluate(async () => {
+        const response = await chrome.runtime.sendMessage<unknown, { type?: string; unavailable?: boolean }>(
+          { type: 'REQUEST_STATE', tabId: -1 },
+        );
+        return response.type === 'STATE_RESPONSE' && response.unavailable !== true;
+      });
+      expect(ready).toBe(true);
+
       // Step 1: Visit setter route (/cookie-test)
       const page = await context.newPage();
       await page.goto(setterUrl, { waitUntil: 'networkidle' });
@@ -99,8 +109,8 @@ test.describe('Cookie Setter-Route Provenance E2E', () => {
 
       await expect.poll(async () => {
         const st = await getTabState(tabId);
-        return st?.cookies.some((c) => c.name === 'test_session' && c.evidenceSource === 'set-cookie-header') ?? false;
-      }, { timeout: 6_000 }).toBe(true);
+        return st === null ? 'no-state' : st.cookies.find(c => c.name === 'test_session')?.evidenceSource ?? 'no-cookie';
+      }, { timeout: 6_000 }).toBe('set-cookie-header');
 
       const setterState = await getTabState(tabId);
       const setterCook = setterState?.findings.find((f) => f.ruleId === 'COOK-004');

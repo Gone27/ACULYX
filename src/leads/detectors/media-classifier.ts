@@ -59,6 +59,8 @@ const OFFICE_MIME_TO_SUBTYPE: Readonly<Record<string, string>> = {
   'application/vnd.oasis.opendocument.presentation-template': 'otp',
   'application/rtf': 'rtf',
   'text/rtf': 'rtf',
+  'text/csv': 'csv',
+  'application/csv': 'csv',
 };
 
 const AUDIO_MIMES = new Set([
@@ -120,10 +122,12 @@ const OFFICE_EXTS = new Set([
   'doc', 'docx', 'docm', 'dot', 'dotx', 'dotm',
   'xls', 'xlsx', 'xlsm', 'xlsb', 'xlt', 'xltx',
   'ppt', 'pptx', 'pptm', 'pps', 'ppsx', 'pot', 'potx',
-  'odt', 'ott', 'ods', 'ots', 'odp', 'otp', 'rtf',
+  'odt', 'ott', 'ods', 'ots', 'odp', 'otp', 'rtf', 'csv',
 ]);
 const SIDECAR_EXTS = new Set(['vtt', 'srt', 'ttml', 'dfxp']);
 const ARCHIVE_EXTS = new Set(['zip', 'tar', 'gz', 'tgz', '7z', 'bz2', 'bak', 'sql']);
+const CONFIG_LOG_EXTS = new Set(['env', 'log']);
+const DOTENV_FILENAME_RE = /^\.env(?:\.[a-z0-9_-]{1,32})?$/i;
 
 const SENSITIVE_NAME_HINT_RE = /(?:invoice|payroll|salary|medical|patient|confidential|private|contract|agreement|passport|ssn|tax|statement|audit|internal|secret|draft|backup|dump)/i;
 const UUID_SEGMENT_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -223,6 +227,7 @@ function classifyExtension(ext: string): MediaResourceClass | undefined {
   if (IMAGE_EXTS.has(lc)) return 'image';
   if (SIDECAR_EXTS.has(lc)) return 'sidecar';
   if (ARCHIVE_EXTS.has(lc)) return 'archive';
+  if (CONFIG_LOG_EXTS.has(lc)) return 'config';
   return undefined;
 }
 
@@ -232,9 +237,14 @@ export function extractSuffixFromFilename(filename: string): {
 } {
   if (!filename || filename.length > 512) return {};
   const trimmed = filename.trim();
-  // Reject control characters / NUL bytes (e.g. %00 spoofing) as well as dotfiles and trailing dots.
+  // Reject control characters / NUL bytes (e.g. %00 spoofing) as well as trailing dots.
   if (trimmed.includes('\0') || /[\x00-\x1f]/.test(trimmed)) return {};
-  if (trimmed.startsWith('.') || trimmed.endsWith('.')) return {};
+  if (trimmed.endsWith('.')) return {};
+  // Explicit allowlisted dotenv filenames (.env, .env.production, etc.) before rejecting arbitrary dotfiles.
+  if (DOTENV_FILENAME_RE.test(trimmed)) {
+    return { ext: 'env', resourceClass: 'config' };
+  }
+  if (trimmed.startsWith('.')) return {};
   const dotIdx = trimmed.lastIndexOf('.');
   if (dotIdx <= 0 || dotIdx === trimmed.length - 1) return {};
   const ext = trimmed.slice(dotIdx + 1).toLowerCase();
@@ -476,6 +486,12 @@ export function classifyMediaCandidate(
 ): ClassifiedMediaCandidate | null {
   const sanitized = sanitizeMediaCandidate(candidate.rawUrl);
   if (!sanitized) return null;
+  if (
+    candidate.expiryBucketHint !== undefined &&
+    (sanitized.expiryBucket === 'unknown' || sanitized.expiryBucket === 'none')
+  ) {
+    sanitized.expiryBucket = candidate.expiryBucketHint;
+  }
 
   const rawMime = responseHint?.mimeType ?? candidate.declaredMime;
   const normalizedMime = normalizeMediaMime(rawMime);
@@ -501,8 +517,7 @@ export function classifyMediaCandidate(
   if (
     mimeResult.resourceClass !== undefined &&
     effectiveSuffix.resourceClass !== undefined &&
-    mimeResult.resourceClass !== effectiveSuffix.resourceClass &&
-    mimeResult.resourceClass !== 'archive'
+    mimeResult.resourceClass !== effectiveSuffix.resourceClass
   ) {
     classificationConflict = true;
   }
@@ -685,6 +700,7 @@ const RULE_PRIORITY_ORDER: readonly string[] = [
   'MEDIA-TOKEN-001',
   'MEDIA-QRY-004',
   'MEDIA-CONTEXT-001',
+  'MEDIA-DATA-001',
   'MEDIA-CLASS-002',
   'MEDIA-CLASS-001',
   'MEDIA-OBS-001',
@@ -763,6 +779,20 @@ export function evaluateMediaRules(classified: ClassifiedMediaCandidate): MediaR
       detail: `Suffix/MIME disagreement (${classified.suffixClass ?? 'unknown'} vs ${classified.normalizedMime ?? 'unknown'}); retained as unknown`,
     });
   } else {
+    const isCsvExport =
+      classified.suffixClass === 'csv' ||
+      classified.normalizedMime === 'text/csv' ||
+      classified.normalizedMime === 'application/csv';
+    if (isCsvExport) {
+      matchedRules.push({
+        ruleId: 'MEDIA-DATA-001',
+        category: 'class',
+        detail:
+          classified.normalizedMime === 'text/csv' || classified.normalizedMime === 'application/csv'
+            ? `Tabular CSV data export observed via MIME (${classified.normalizedMime})`
+            : 'Tabular CSV data export observed via suffix (.csv)',
+      });
+    }
     if (classified.hasMimeClassification === true) {
       matchedRules.push({
         ruleId: 'MEDIA-CLASS-002',

@@ -1,6 +1,6 @@
 /**
- * Offline reproducible training, calibration, baseline comparison, and artifact packaging
- * for ACULYX local shadow review-priority ML model.
+ * Offline reproducible synthetic fixture training, monotonic weight fitting, uncalibrated
+ * ranking-score check, and artifact packaging for ACULYX local shadow review-priority ML model.
  *
  * Run: `node scripts/ml/train-review-priority.mjs`
  */
@@ -9,17 +9,27 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { CORPUS_VERSION, FEATURE_SCHEMA_VERSION, FEATURE_NAMES, FEATURE_MONOTONICITY, LABELED_CORPUS } from './corpus.mjs';
+import {
+  CORPUS_VERSION,
+  CORPUS_NATURE,
+  GENERALIZATION_CLAIM,
+  FEATURE_SCHEMA_VERSION,
+  FEATURE_NAMES,
+  FEATURE_MONOTONICITY,
+  LABELED_CORPUS,
+} from './corpus.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '../..');
 
-export const MODEL_VERSION = '1.1.0';
+export const MODEL_VERSION = '1.2.0';
+export const CALIBRATION_STATUS = 'uncalibrated-ranking-score';
+export const EVALUATION_SCOPE = 'synthetic-fixture-check-only';
 export const LOW_ABSTENTION_THRESHOLD = 0.38;
 export const HIGH_ABSTENTION_THRESHOLD = 0.62;
 
-function sigmoid(z) {
+export function sigmoid(z) {
   if (z >= 0) {
     const e = Math.exp(-z);
     return 1 / (1 + e);
@@ -44,8 +54,37 @@ export function wilson95CI(successes, total) {
   };
 }
 
-function vectorizeRow(row) {
-  return FEATURE_NAMES.map((name) => Number(row.features[name] ?? 0));
+export function vectorizeRow(row) {
+  if (row?.features === null || typeof row?.features !== 'object') {
+    throw new Error(`Missing feature map for row "${row?.id ?? 'unknown'}"`);
+  }
+  const names = Object.keys(row.features);
+  if (names.length !== FEATURE_NAMES.length || names.some((name, i) => name !== FEATURE_NAMES[i])) {
+    throw new Error(`Feature schema/order mismatch for row "${row.id ?? 'unknown'}"`);
+  }
+  return FEATURE_NAMES.map((name) => {
+    const value = row.features[name];
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 1) {
+      throw new Error(`Invalid [0,1] feature "${name}" for row "${row.id ?? 'unknown'}"`);
+    }
+    return value;
+  });
+}
+
+export function scoreFeatureVector(vector, weights, bias) {
+  if (vector.length !== weights.length || vector.some((v) => !Number.isFinite(v) || v < 0 || v > 1)) {
+    throw new Error('Invalid feature vector or weight dimensions');
+  }
+  let logit = bias;
+  for (let i = 0; i < vector.length; i++) logit += weights[i] * vector[i];
+  return sigmoid(logit);
+}
+
+export function priorityForRawScore(score, low = LOW_ABSTENTION_THRESHOLD, high = HIGH_ABSTENTION_THRESHOLD) {
+  if (!Number.isFinite(score) || !Number.isFinite(low) || !Number.isFinite(high) || low < 0 || high > 1 || low >= high) {
+    throw new Error('Invalid score or thresholds');
+  }
+  return score >= high ? 'elevated' : score <= low ? 'standard' : 'uncertain';
 }
 
 function verifySplitIsolation(rows) {
@@ -59,7 +98,7 @@ function verifySplitIsolation(rows) {
   }
 }
 
-function trainLogisticRegression(trainRows, { epochs = 900, lr = 0.35, l2 = 0.02 } = {}) {
+export function trainLogisticRegression(trainRows, { epochs = 900, lr = 0.35, l2 = 0.02 } = {}) {
   const weights = new Array(FEATURE_NAMES.length).fill(0);
   let bias = 0;
 
@@ -69,13 +108,12 @@ function trainLogisticRegression(trainRows, { epochs = 900, lr = 0.35, l2 = 0.02
   }
 
   const n = supervised.length;
+  const examples = supervised.map(row => ({ x: vectorizeRow(row), y: row.label === 'high-review' ? 1 : 0 }));
   for (let epoch = 0; epoch < epochs; epoch++) {
     const gradW = new Array(FEATURE_NAMES.length).fill(0);
     let gradB = 0;
 
-    for (const row of supervised) {
-      const x = vectorizeRow(row);
-      const y = row.label === 'high-review' ? 1 : 0;
+    for (const { x, y } of examples) {
       let z = bias;
       for (let i = 0; i < x.length; i++) z += weights[i] * x[i];
       const pred = sigmoid(z);
@@ -120,8 +158,6 @@ function evaluateSplit(rows, predictorFn) {
   let abstainedOnLabeled = 0;
   let uncertainLabelRows = 0;
   let abstainedOnUncertain = 0;
-  let brierSum = 0;
-  let brierCount = 0;
 
   for (const row of rows) {
     const res = predictorFn(row);
@@ -132,10 +168,6 @@ function evaluateSplit(rows, predictorFn) {
     }
 
     const y = row.label === 'high-review' ? 1 : 0;
-    if (typeof res.score === 'number') {
-      brierSum += (res.score - y) ** 2;
-      brierCount++;
-    }
 
     if (res.priority === 'uncertain') {
       abstainedOnLabeled++;
@@ -170,8 +202,9 @@ function evaluateSplit(rows, predictorFn) {
     fp,
     fn,
     tn,
-    abstained: abstainedOnLabeled,
+    abstainedOnLabeled,
     abstainedOnUncertain,
+    totalModelAbstentions: abstainedOnLabeled + abstainedOnUncertain,
     coverageOnLabeled,
     precision: Math.round(precision * 1000) / 1000,
     precision95CI: wilson95CI(tp, predPosTotal),
@@ -180,7 +213,6 @@ function evaluateSplit(rows, predictorFn) {
     f1: Math.round(f1 * 1000) / 1000,
     fpr: Math.round(fpr * 1000) / 1000,
     fnr: Math.round(fnr * 1000) / 1000,
-    brierScore: brierCount > 0 ? Math.round((brierSum / brierCount) * 10000) / 10000 : null,
   };
 }
 
@@ -206,12 +238,8 @@ export function runPipeline({ writeOutputs = true } = {}) {
 
   const mlPredict = (row) => {
     const x = vectorizeRow(row);
-    let z = bias;
-    for (let i = 0; i < x.length; i++) z += weights[i] * x[i];
-    const score = sigmoid(z);
-    let priority = 'uncertain';
-    if (score >= HIGH_ABSTENTION_THRESHOLD) priority = 'elevated';
-    else if (score <= LOW_ABSTENTION_THRESHOLD) priority = 'standard';
+    const score = scoreFeatureVector(x, weights, bias);
+    const priority = priorityForRawScore(score);
     return { priority, score };
   };
 
@@ -221,13 +249,12 @@ export function runPipeline({ writeOutputs = true } = {}) {
   const baselineHoldout = evaluateSplit(holdoutRows, (r) => ({ priority: deterministicBaselinePredict(r), score: r.features.isHighOrCriticalPotential }));
   const mlHoldout = evaluateSplit(holdoutRows, mlPredict);
 
-  const beatsBaseline =
-    mlHoldout.f1 >= baselineHoldout.f1 + 0.1 &&
-    (mlHoldout.brierScore ?? 1) < (baselineHoldout.brierScore ?? 1);
+  // Synthetic fixture plumbing gate only (NOT a production generalization or calibration claim)
+  const fixtureCheckPassed = mlHoldout.f1 >= baselineHoldout.f1 + 0.1;
 
-  if (!beatsBaseline) {
+  if (!fixtureCheckPassed) {
     throw new Error(
-      `ML model rejected by Phase 4 acceptance gate: holdout F1 ML=${mlHoldout.f1} vs baseline=${baselineHoldout.f1}`,
+      `ML model failed synthetic fixture sanity check: fixture F1 ML=${mlHoldout.f1} vs baseline=${baselineHoldout.f1}`,
     );
   }
 
@@ -235,14 +262,16 @@ export function runPipeline({ writeOutputs = true } = {}) {
     modelVersion: MODEL_VERSION,
     featureSchemaVersion: FEATURE_SCHEMA_VERSION,
     corpusVersion: CORPUS_VERSION,
-    trainedAt: '2026-12-03',
+    trainedAt: '2026-12-06',
     license: 'Apache-2.0',
+    scoreCalibration: CALIBRATION_STATUS,
+    evaluationScope: EVALUATION_SCOPE,
     featureNames: FEATURE_NAMES,
     weights,
     bias,
     lowThreshold: LOW_ABSTENTION_THRESHOLD,
     highThreshold: HIGH_ABSTENTION_THRESHOLD,
-    holdoutMetrics: mlHoldout,
+    syntheticFixtureMetrics: mlHoldout,
   };
 
   const artifactSha256 = computeArtifactChecksum(corePayload);
@@ -254,6 +283,7 @@ export function runPipeline({ writeOutputs = true } = {}) {
     const tsSource = `/**
  * Auto-generated by scripts/ml/train-review-priority.mjs — DO NOT HAND-EDIT.
  * Checksummed local shadow review-priority model artifact (${MODEL_VERSION}).
+ * Outputs uncalibrated ranking scores for experimental shadow mode only.
  */
 
 import type { MlFeatureName } from './features';
@@ -264,12 +294,14 @@ export interface MlModelArtifact {
   readonly corpusVersion: string;
   readonly trainedAt: string;
   readonly license: string;
+  readonly scoreCalibration: string;
+  readonly evaluationScope: string;
   readonly featureNames: readonly MlFeatureName[];
   readonly weights: readonly number[];
   readonly bias: number;
   readonly lowThreshold: number;
   readonly highThreshold: number;
-  readonly holdoutMetrics: {
+  readonly syntheticFixtureMetrics: {
     readonly totalRows: number;
     readonly labeledRows: number;
     readonly uncertainLabelRows: number;
@@ -277,8 +309,9 @@ export interface MlModelArtifact {
     readonly fp: number;
     readonly fn: number;
     readonly tn: number;
-    readonly abstained: number;
+    readonly abstainedOnLabeled: number;
     readonly abstainedOnUncertain: number;
+    readonly totalModelAbstentions: number;
     readonly coverageOnLabeled: number;
     readonly precision: number;
     readonly precision95CI: { readonly low: number; readonly high: number };
@@ -287,7 +320,6 @@ export interface MlModelArtifact {
     readonly f1: number;
     readonly fpr: number;
     readonly fnr: number;
-    readonly brierScore: number | null;
   };
   readonly artifactSha256: string;
 }
@@ -299,8 +331,13 @@ export const SHADOW_MODEL_ARTIFACT: MlModelArtifact = ${JSON.stringify(fullArtif
     const manifestPath = path.join(ROOT_DIR, 'scripts', 'ml', 'manifest.json');
     const manifest = {
       corpusVersion: CORPUS_VERSION,
+      corpusNature: CORPUS_NATURE,
       featureSchemaVersion: FEATURE_SCHEMA_VERSION,
       modelVersion: MODEL_VERSION,
+      calibrationStatus: CALIBRATION_STATUS,
+      evaluationScope: EVALUATION_SCOPE,
+      productionGeneralizationValidated: false,
+      disclaimer: GENERALIZATION_CLAIM,
       artifactSha256,
       splitIsolationVerified: true,
       splits: {
@@ -308,21 +345,22 @@ export const SHADOW_MODEL_ARTIFACT: MlModelArtifact = ${JSON.stringify(fullArtif
         val: { count: valRows.length, templates: [...new Set(valRows.map((r) => r.siteTemplateId))] },
         holdout: { count: holdoutRows.length, templates: [...new Set(holdoutRows.map((r) => r.siteTemplateId))] },
       },
-      validationComparison: { baseline: baselineVal, model: mlVal },
-      holdoutComparison: { baseline: baselineHoldout, model: mlHoldout },
-      acceptedForShadowStage: beatsBaseline,
+      syntheticValidationFixture: { baseline: baselineVal, model: mlVal },
+      syntheticHoldoutFixture: { baseline: baselineHoldout, model: mlHoldout },
+      syntheticFixtureCheckPassed: fixtureCheckPassed,
     };
     fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
   }
 
-  return { fullArtifact, baselineVal, mlVal, baselineHoldout, mlHoldout, beatsBaseline };
+  return { fullArtifact, baselineVal, mlVal, baselineHoldout, mlHoldout, fixtureCheckPassed };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
   const result = runPipeline({ writeOutputs: true });
-  console.log('=== ACULYX Phase 3/4 Holdout Benchmark ===');
-  console.log('Baseline holdout:', JSON.stringify(result.baselineHoldout));
-  console.log('Trained ML holdout:', JSON.stringify(result.mlHoldout));
-  console.log('Accepted for shadow stage:', result.beatsBaseline);
+  console.log('=== ACULYX Synthetic Fixture Sanity Check (NOT a Generalization Benchmark) ===');
+  console.log('Calibration status:', CALIBRATION_STATUS);
+  console.log('Baseline synthetic fixture:', JSON.stringify(result.baselineHoldout));
+  console.log('Trained ML synthetic fixture:', JSON.stringify(result.mlHoldout));
+  console.log('Synthetic fixture check passed (shadow-only):', result.fixtureCheckPassed);
   console.log('Artifact SHA-256:', result.fullArtifact.artifactSha256);
 }

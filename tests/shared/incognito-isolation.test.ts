@@ -119,16 +119,31 @@ describe('Incognito Isolation & Storage Resilience (WS4)', () => {
     expect(mockSessionStore[`${STORAGE_KEYS.TAB_PREFIX}4`]).toBeUndefined();
   });
 
-  it('deleteAllHistory removes all keys with HISTORY_PREFIX', async () => {
+  it('deleteAllHistory removes HISTORY_PREFIX, legacy history:, and AUTH_DIFF_PREFIX while preserving baselines, graphs, and settings', async () => {
     mockLocalStore[`${STORAGE_KEYS.HISTORY_PREFIX}https://a.com`] = [{ timestamp: 1, score: 90, grade: 'A' }];
-    mockLocalStore[`${STORAGE_KEYS.HISTORY_PREFIX}https://b.com`] = [{ timestamp: 2, score: 80, grade: 'B' }];
+    mockLocalStore[`history:https://legacy.example`] = [{ timestamp: 1, score: 85, grade: 'B' }];
+    mockLocalStore[`${STORAGE_KEYS.AUTH_DIFF_PREFIX}https://a.com`] = [{ timestamp: 2, changed: true }];
+    mockLocalStore[`${STORAGE_KEYS.AUTH_BASELINE_PREFIX}https://a.com`] = { cookies: ['sid'] };
+    mockLocalStore[`${STORAGE_KEYS.GRAPH_PREFIX}a.com`] = { apexDomain: 'a.com', nodes: [] };
     mockLocalStore[STORAGE_KEYS.SETTINGS] = { monitoringMode: 'per-site' };
 
     await LocalStorage.deleteAllHistory();
 
     expect(mockLocalStore[`${STORAGE_KEYS.HISTORY_PREFIX}https://a.com`]).toBeUndefined();
-    expect(mockLocalStore[`${STORAGE_KEYS.HISTORY_PREFIX}https://b.com`]).toBeUndefined();
+    expect(mockLocalStore['history:https://legacy.example']).toBeUndefined();
+    expect(mockLocalStore[`${STORAGE_KEYS.AUTH_DIFF_PREFIX}https://a.com`]).toBeUndefined();
+    expect(mockLocalStore[`${STORAGE_KEYS.AUTH_BASELINE_PREFIX}https://a.com`]).toBeDefined();
+    expect(mockLocalStore[`${STORAGE_KEYS.GRAPH_PREFIX}a.com`]).toBeDefined();
     expect(mockLocalStore[STORAGE_KEYS.SETTINGS]).toBeDefined();
+
+    // Verify empty storage succeeds cleanly without calling remove
+    await LocalStorage.deleteAllHistory();
+  });
+
+  it('deleteAllHistory propagates storage read errors without crashing silently', async () => {
+    const getSpy = vi.spyOn(chrome.storage.local, 'get').mockRejectedValueOnce(new Error('storage failure'));
+    await expect(LocalStorage.deleteAllHistory()).rejects.toThrow('storage failure');
+    getSpy.mockRestore();
   });
 
   it('deleteOriginData purges history, auth diffs, and graph nodes for the target origin', async () => {

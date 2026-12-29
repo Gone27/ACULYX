@@ -136,12 +136,16 @@ function checkSameSiteMissing(
   };
 }
 
-function checkHostPrefix(cookie: CookieRecord): Finding | null {
-  // RFC 6265bis §4.1.3: Prefix matching is strictly case-sensitive.
-  if (!cookie.name.startsWith('__Host-')) return null;
+export function checkHostPrefix(cookie: CookieRecord): Finding | null {
+  // RFC 6265bis §5.4 / §5.7: Cookie prefix matching is ASCII case-insensitive.
+  if (!cookie.name.toLowerCase().startsWith('__host-')) return null;
   const violations: string[] = [];
   if (!cookie.secure) violations.push('Secure flag missing');
-  if (cookie.path !== '/') violations.push(`Path is "${cookie.path}" (must be /)`);
+  if (cookie.pathAttributePresent === false) {
+    violations.push('Path attribute missing (must explicitly specify Path=/)');
+  } else if (cookie.path !== '/') {
+    violations.push(`Path is "${cookie.path}" (must be /)`);
+  }
   if (cookie.domainAttributePresent === true) {
     violations.push('Domain attribute must be absent');
   }
@@ -163,8 +167,8 @@ function checkHostPrefix(cookie: CookieRecord): Finding | null {
 }
 
 function checkSecurePrefix(cookie: CookieRecord): Finding | null {
-  // RFC 6265bis §4.1.3: Prefix matching is strictly case-sensitive.
-  if (!cookie.name.startsWith('__Secure-')) return null;
+  // RFC 6265bis §5.4 / §5.7: Cookie prefix matching is ASCII case-insensitive.
+  if (!cookie.name.toLowerCase().startsWith('__secure-')) return null;
   if (cookie.secure) return null;
   return {
     ruleId: 'COOK-006',
@@ -183,15 +187,20 @@ function checkSecurePrefix(cookie: CookieRecord): Finding | null {
 }
 
 function checkHttpPrefix(cookie: CookieRecord): Finding | null {
-  // Prefix matching is strictly case-sensitive.
-  const hostHttp = cookie.name.startsWith('__Host-Http-');
-  const http = hostHttp || cookie.name.startsWith('__Http-');
+  // RFC 6265bis §5.4 / §5.7: Cookie prefix matching is ASCII case-insensitive.
+  const lowerName = cookie.name.toLowerCase();
+  const hostHttp = lowerName.startsWith('__host-http-');
+  const http = hostHttp || lowerName.startsWith('__http-');
   if (!http) return null;
   const violations: string[] = [];
   if (!cookie.secure) violations.push('Secure flag missing');
   if (!cookie.httpOnly) violations.push('HttpOnly flag missing');
   if (hostHttp) {
-    if (cookie.path !== '/') violations.push(`Path is "${cookie.path}" (must be /)`);
+    if (cookie.pathAttributePresent === false) {
+      violations.push('Path attribute missing (must explicitly specify Path=/)');
+    } else if (cookie.path !== '/') {
+      violations.push(`Path is "${cookie.path}" (must be /)`);
+    }
     if (cookie.domainAttributePresent === true) violations.push('Domain attribute must be absent');
   }
   if (violations.length === 0) return null;

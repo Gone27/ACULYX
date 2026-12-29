@@ -210,7 +210,7 @@ describe('Bounded Rule Precision Audit', () => {
   });
 
   describe('CSP Bypass Host Caveats', () => {
-    it('provides honest caveats and informational outcome on bypass-prone hosts', () => {
+    it('provides honest caveats and low-severity review outcome on bypass-prone hosts', () => {
       const hop = makeHop({
         'content-security-policy': "script-src 'self' https://cdnjs.cloudflare.com",
       });
@@ -218,7 +218,9 @@ describe('Bounded Rule Precision Audit', () => {
       const bypassFinding = findings.find((f) => f.ruleId === 'CSP-009');
       expect(bypassFinding).toBeDefined();
       if (bypassFinding !== undefined) {
-        expect(bypassFinding.severity).toBe('info');
+        expect(bypassFinding.severity).toBe('low');
+        expect(bypassFinding.outcome).toBe('fail');
+        expect(bypassFinding.outcome).not.toBe('pass');
         expect(bypassFinding.confidence).toBe('heuristic');
         expect(bypassFinding.limitations?.[0]).toContain('Passive heuristic analysis only');
       }

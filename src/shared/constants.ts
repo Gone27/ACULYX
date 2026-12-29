@@ -2,6 +2,8 @@ import type { Grade, SettingsV2, Severity } from './types';
 
 // ─── Versioning ───────────────────────────────────────────────────────────────
 
+export const REVIEW_DATA_KEY = 'aculyx_review_dispositions_v1';
+
 /** Bump when either score model changes so persisted history remains comparable. */
 export const SCORE_VERSION = '1.8.0';
 
@@ -106,8 +108,9 @@ export const DEFAULT_SETTINGS: SettingsV2 = {
   reducedMotion: 'system',
   leadsEnabled: true,
   mediaDetectionEnabled: true,
-  mlShadowEnabled: true,
+  mlShadowEnabled: false,
   deepModeEnabled: false,
+  operatingMode: 'normal',
   hunterConfig: {
     enabled: false,
     maxRequestsPerSecond: 1,

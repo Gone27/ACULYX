@@ -8,6 +8,7 @@ export type Grade = 'A' | 'B' | 'C' | 'D' | 'F' | '?';
 export type Category = 'header' | 'cookie' | 'transport' | 'cors';
 export type CapturePoint = 'onHeadersReceived' | 'onResponseStarted';
 export type MonitoringMode = 'per-site' | 'all-sites' | 'off';
+export type OperatingMode = 'normal' | 'hunter';
 export type ServiceWorkerStatus = 'unknown' | 'controlled' | 'not-controlled';
 
 // ─── Subdomain trust analysis ─────────────────────────────────────────────────
@@ -35,6 +36,8 @@ export interface SubdomainTrustAnalysis {
 
 /** One hop in a redirect chain or the final response. */
 export interface Hop {
+  /** Absent on records captured before HAR export was introduced. */
+  requestMethod?: string;
   requestId: string;
   url: string;
   status: number;
@@ -84,6 +87,8 @@ export interface CookieRecord {
   /** True only when the observed Set-Cookie header explicitly had Domain=. */
   domainAttributePresent: boolean | null;
   path: string;
+  /** True when observed Set-Cookie explicitly declared Path=; false when omitted; null/undefined when jar-only. */
+  pathAttributePresent?: boolean | null;
   secure: boolean;
   httpOnly: boolean;
   sameSite: 'strict' | 'lax' | 'none' | '';
@@ -290,6 +295,8 @@ export interface SettingsV2 {
   /** Enable local ML review-priority shadow scoring (diagnostic only, no UI escalation). */
   mlShadowEnabled?: boolean;
   deepModeEnabled?: boolean;
+  /** Unified extension operating mode ('normal' by default, 'hunter' requires explicit activation + host permission). */
+  operatingMode?: OperatingMode;
   hunterConfig?: import('../leads/types').HunterConfig;
   legacyAllowedOrigins?: string[];
   /** Legacy fields for backward compatibility */
@@ -305,6 +312,8 @@ export interface SettingsV2 {
    * fixed endpoint to check whether the credential was accepted.
    */
   credentialLivenessEnabled?: boolean;
+  /** Monotonic generation incremented on full reset to invalidate stale open settings editors. */
+  resetGeneration?: number;
 }
 
 export type Settings = SettingsV2;

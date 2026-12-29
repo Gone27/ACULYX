@@ -3,7 +3,7 @@
  * main-world-hooks.ts - Sensor 3 (S3)
  *
  * Runs in the MAIN execution world (opt-in Deep Mode).
- * Hooks DOM sinks (innerHTML, outerHTML, insertAdjacentHTML, document.write, eval, setTimeout(string), location=),
+ * Hooks DOM sinks (innerHTML, outerHTML, insertAdjacentHTML, document.write, setTimeout(string), location=),
  * window.postMessage calls & listeners, and Storage.prototype.setItem in-memory.
  *
  * Relays detected events via CustomEvent ('__ACULYX_MAIN_WORLD_EVENT__') to isolated content script.
@@ -229,13 +229,6 @@ export function installMainWorldHooks(): void {
         checkTaint(arg, 'document.writeln');
       }
       return origDocWriteln.apply(this, args);
-    };
-
-    // window.eval
-    const origEval = window.eval;
-    window.eval = function (code: string) {
-      checkTaint(code, 'window.eval');
-      return origEval.call(this, code);
     };
 
     // setTimeout with string handler

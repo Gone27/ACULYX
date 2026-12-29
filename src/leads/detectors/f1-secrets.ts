@@ -1,3 +1,4 @@
+import { assignmentExplanation } from '../explanation';
 import type { Lead } from '../types';
 import { maskSecret, maskLocation } from '../sieve/mask';
 import { attachSecretFacts } from '../verify/facts';
@@ -14,6 +15,60 @@ export interface SecretCandidateEmit {
  * Raw token is passed ONLY here, while still in detection memory.
  * It must NOT be stored in Lead, LeadFacts, evidence, messages, or test snapshots. */
 export type SecretCandidateCallback = (candidate: SecretCandidateEmit) => void;
+
+interface SourceRange { start: number; end: number }
+
+/** Find balanced object scopes while ignoring braces inside strings and comments. */
+function findObjectRanges(source: string): SourceRange[] {
+  const starts: Array<{ index: number; isObject: boolean }> = [];
+  const ranges: SourceRange[] = [];
+  let quote: string | null = null;
+  let escaped = false;
+  let lineComment = false;
+  let blockComment = false;
+  for (let i = 0; i < source.length; i++) {
+    const char = source[i] ?? '';
+    const next = source[i + 1] ?? '';
+    if (lineComment) { if (char === '\n' || char === '\r') lineComment = false; continue; }
+    if (blockComment) {
+      if (char === '*' && next === '/') { blockComment = false; i++; }
+      continue;
+    }
+    if (quote !== null) {
+      if (escaped) escaped = false;
+      else if (char === '\\') escaped = true;
+      else if (char === quote) quote = null;
+      continue;
+    }
+    if (char === '/' && next === '/') { lineComment = true; i++; continue; }
+    if (char === '/' && next === '*') { blockComment = true; i++; continue; }
+    if (char === "'" || char === '"' || char === '`') quote = char;
+    else if (char === '{') {
+      const prefix = source.slice(0, i).trimEnd();
+      const previous = prefix[prefix.length - 1] ?? '';
+      // Restrict association to object literals (including JSON roots and returned
+      // objects), not function, class, or control-flow blocks.
+      const isObject = prefix.length === 0 || ['=', '(', ':', ',', '['].includes(previous) || /\breturn$/.test(prefix);
+      starts.push({ index: i, isObject });
+    }
+    else if (char === '}') {
+      const start = starts.pop();
+      if (start?.isObject === true) ranges.push({ start: start.index, end: i });
+    }
+  }
+  return ranges;
+}
+
+function hasUnambiguousAwsPair(source: string, keyIndex: number, ranges: SourceRange[]): boolean {
+  const scope = ranges
+    .filter(({ start, end }) => start < keyIndex && keyIndex < end)
+    .sort((a, b) => (a.end - a.start) - (b.end - b.start))[0];
+  if (scope === undefined) return false;
+  const objectText = source.slice(scope.start, scope.end + 1);
+  const ids = objectText.match(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g) ?? [];
+  const secrets = objectText.match(/(?:aws_secret_access_key|aws_secret|secret_key|secretAccessKey|secret)\s*[:=]\s*["']?[A-Za-z0-9/+=]{40}["']?/gi) ?? [];
+  return ids.length === 1 && secrets.length === 1;
+}
 
 export function calculateEntropy(str: string): number {
   const len = str.length;
@@ -34,6 +89,10 @@ export function isPlaceholder(val: string): boolean {
   const trimmed = val.trim();
   if (trimmed.length === 0) return true;
   if (/<[^>]+>/.test(trimmed)) return true;
+  // Narrow template placeholder patterns ({{...}}, ${...}, %PLACEHOLDER%, __PLACEHOLDER__)
+  if (/^\{\{[^{}\r\n]{1,128}\}\}$/.test(trimmed) || /^\$\{[^{}\r\n]{1,128}\}$/.test(trimmed) || /^%[A-Z0-9_]{2,64}%$/.test(trimmed) || /^__[A-Z0-9_]{2,64}__$/.test(trimmed)) {
+    return true;
+  }
   if (/^(.)\1{5,}$/.test(trimmed)) return true;
 
   if (trimmed.startsWith('xox')) {
@@ -210,11 +269,13 @@ export function detectSecrets(
 
   // 2. SEC-001: VENDOR-PREFIXED SECRETS
   // AWS Access Key ID
-  const awsMatches = code.match(/\b(AKIA|ASIA)[0-9A-Z]{16}\b/g);
-  if (awsMatches) {
-    for (const match of awsMatches) {
+  const awsMatches = Array.from(code.matchAll(/\b(AKIA|ASIA)[0-9A-Z]{16}\b/g));
+  const awsObjectRanges = findObjectRanges(code);
+  if (awsMatches.length > 0) {
+    for (const awsMatch of awsMatches) {
+      const match = awsMatch[0];
       if (isPlaceholder(match)) continue;
-      const isPaired = /(?:aws_secret_access_key|aws_secret|secret_key|secretAccessKey|secret)\s*[:=]\s*["']?([A-Za-z0-9/+=]{40})["']?/i.test(code);
+      const isPaired = awsMatch.index !== undefined && hasUnambiguousAwsPair(code, awsMatch.index, awsObjectRanges);
       leads.push({
         id: nextLeadId('SEC-AWS'),
         ruleId: 'SEC-001',
@@ -1017,16 +1078,25 @@ export function detectSecrets(
     }
   }
 
-  // 4. SEC-003: GENERIC CONTEXT SECRETS (Quoted JSON keys, assignments, template literals)
+  // 4. SEC-003: GENERIC CONTEXT SECRETS (Quoted JSON keys, assignments, template literals, and bounded dotenv lines)
   // Linear-time, bounded non-backtracking matcher to prevent ReDoS on adversarial code inputs.
-  const genericAssignRegex = /(?:["']([a-zA-Z0-9_$-]{1,64})["']|\b([a-zA-Z0-9_$-]{1,64}))\s*[:=]\s*["'`]([^"'`\r\n]{8,256})["'`]/g;
+  const genericAssignRegex = /(?:["']([a-zA-Z0-9_$-]{1,64})["']|(?<![a-zA-Z0-9_$-])([a-zA-Z0-9_$-]{1,64}))\s*[:=]\s*["'`]([^"'`\r\n]{8,256})["'`]/g;
   const SECRET_KEYWORD_RE = /(?:^|[-_])(?:secret|token|passw(?:or)?d|api[-_]?key|private[-_]?key|client[-_]?secret|signing[-_]?key|encryption[-_]?key)(?:[-_]|$)/i;
+  const UUID_VALUE_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const READABLE_CAMEL_CASE_RE = /^(?:[A-Z][a-z]*|[a-z]+)(?:[A-Z][a-z]*)+$/;
 
-  let assignMatch: RegExpExecArray | null;
-  while ((assignMatch = genericAssignRegex.exec(code)) !== null) {
-    const rawKey = assignMatch[1] ?? assignMatch[2];
-    if (rawKey === undefined || rawKey.length === 0) continue;
+  const isReadableWordConstant = (candidate: string): boolean => {
+    if (!/^[A-Za-z]+$/.test(candidate) || !READABLE_CAMEL_CASE_RE.test(candidate)) {
+      return false;
+    }
+    const words = candidate.match(/[A-Z][a-z]*|^[a-z]+/g);
+    if (!words || words.length < 2) return false;
+    const multiLetterWords = words.filter((w) => w.length >= 2);
+    const avgLen = words.reduce((sum, w) => sum + w.length, 0) / words.length;
+    return multiLetterWords.length >= 2 && avgLen >= 2.5 && words.some((w) => /[a-z]{2,}/.test(w));
+  };
 
+  const tryEmitGenericSecret = (rawKey: string, val: string, contextPrefix: string): void => {
     const keyLower = rawKey.toLowerCase();
     // Exclude URL/path/config descriptors
     if (
@@ -1042,19 +1112,18 @@ export function detectSecrets(
       keyLower.endsWith('_prefix') ||
       keyLower.endsWith('_suffix')
     ) {
-      continue;
+      return;
     }
 
     // Verify key matches secret keyword either directly or via split camelCase
     const isKeyword = SECRET_KEYWORD_RE.test(rawKey) ||
       SECRET_KEYWORD_RE.test(rawKey.replace(/([a-z0-9])([A-Z])/g, '$1_$2'));
-    if (!isKeyword) continue;
+    if (!isKeyword) return;
 
-    const val = assignMatch[3];
-    if (val === undefined || val.length === 0 || isPlaceholder(val)) continue;
-    if (val.length < 8) continue;
-
+    if (val.length === 0 || isPlaceholder(val)) return;
     const valTrim = val.trim();
+    if (valTrim.length < 8 || valTrim.length > 256) return;
+
     if (
       valTrim.startsWith('http://') ||
       valTrim.startsWith('https://') ||
@@ -1063,7 +1132,7 @@ export function detectSecrets(
       valTrim.startsWith('../') ||
       valTrim.startsWith('data:')
     ) {
-      continue;
+      return;
     }
 
     if (valTrim.startsWith('/')) {
@@ -1082,34 +1151,49 @@ export function detectSecrets(
         /^\/[a-z0-9_-]+$/.test(valTrim);
 
       if (isPathStructure) {
-        continue;
+        return;
       }
     }
 
     // High-entropy secret tokens do not contain spaces or tabs
     if (valTrim.includes(' ') || valTrim.includes('\t')) {
-      continue;
+      return;
     }
 
+    // Skip readable-word CamelCase/PascalCase constant identifiers (e.g. "ThisIsAVeryLongConstantName")
+    if (isReadableWordConstant(valTrim)) {
+      return;
+    }
+
+    const isUuid = UUID_VALUE_RE.test(valTrim);
     const entropy = calculateEntropy(valTrim);
     const minEntropy = valTrim.startsWith('/') ? 3.2 : 2.8;
     if ((valTrim.length >= 16 && entropy > minEntropy) || (valTrim.length >= 8 && !valTrim.startsWith('/') && entropy > 3.0)) {
       leads.push({
         id: nextLeadId('SEC-GEN'),
         ruleId: 'SEC-003',
+        explain: assignmentExplanation,
         family: 'F1',
-        tier: 'weak',
-        potential: 'high',
-        confidence: 0.65,
-        title: `High-Entropy Secret Assignment Detected (${rawKey})`,
-        needs: ['manual confirmation of secret purpose'],
-        doesNotProve: ['production credential status'],
+        tier: isUuid ? 'whisper' : 'weak',
+        potential: isUuid ? 'low' : 'high',
+        confidence: isUuid ? 0.3 : 0.65,
+        title: isUuid
+          ? `UUID-Shaped Value in Secret/Token Field (${rawKey})`
+          : `High-Entropy Secret Assignment Detected (${rawKey})`,
+        needs: isUuid
+          ? ['confirm whether this UUID is a non-secret identifier or a revocable credential']
+          : ['manual confirmation of secret purpose'],
+        doesNotProve: isUuid
+          ? ['production credential status', 'that a UUID grants authenticated access']
+          : ['production credential status'],
         evidence: {
           preview: maskSecret(valTrim),
           location: maskLocation(url),
-          context: `Key: ${rawKey}, high entropy (${entropy.toFixed(2)}) assignment`,
+          context: isUuid
+            ? `${contextPrefix} ${rawKey}, UUID-shaped value (low-signal identifier)`
+            : `${contextPrefix} ${rawKey}, high entropy (${entropy.toFixed(2)}) assignment`,
         },
-        tags: ['generic', 'secret', 'entropy'],
+        tags: isUuid ? ['generic', 'secret', 'uuid', 'low-signal'] : ['generic', 'secret', 'entropy'],
         scopeStatus,
         timestamp: Date.now(),
         origin,
@@ -1117,6 +1201,36 @@ export function detectSecrets(
         sourceSensor: 'S2',
       });
     }
+  };
+
+  let assignMatch: RegExpExecArray | null;
+  while ((assignMatch = genericAssignRegex.exec(code)) !== null) {
+    const rawKey = assignMatch[1] ?? assignMatch[2];
+    const val = assignMatch[3];
+    if (rawKey === undefined || rawKey.length === 0 || val === undefined) continue;
+    tryEmitGenericSecret(rawKey, val, 'Key:');
+  }
+
+  // 4b. Bounded dotenv unquoted key=value parser (supports optional `export`, `#` comments, excludes JS identifiers/statements)
+  const dotenvLines = code.split(/\r?\n/, 4096);
+  const DOTENV_LINE_RE = /^[ \t]*(?:export[ \t]+)?([A-Z][A-Z0-9_]{1,63}|[a-z][a-z0-9]*(?:_[a-z0-9]+)+)[ \t]*=[ \t]*([^"'`\s#][^\r\n]*)$/;
+  for (const line of dotenvLines) {
+    if (line.length === 0 || line.length > 512) continue;
+    const m = DOTENV_LINE_RE.exec(line);
+    if (!m) continue;
+    const rawKey = m[1];
+    const rawVal = m[2];
+    if (rawKey === undefined || rawVal === undefined) continue;
+    const cleanedVal = rawVal.replace(/[ \t]+#.*$/, '').trim();
+    // Skip JS statements/expressions (trailing semicolons/commas, call/object syntax, plain camelCase identifiers)
+    if (
+      cleanedVal.length < 8 ||
+      /[;,(){}[\]=>]/.test(cleanedVal) ||
+      /^[a-z]+(?:[A-Z][a-z0-9]+)+$/.test(cleanedVal)
+    ) {
+      continue;
+    }
+    tryEmitGenericSecret(rawKey, cleanedVal, 'Dotenv key:');
   }
 
   // 5. SEC-004: JWT IN STATIC SOURCE (including unsigned alg=none tokens with empty signature)

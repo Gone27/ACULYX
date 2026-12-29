@@ -52,6 +52,11 @@ test.describe('Sidepanel UI Redesign E2E Suite', () => {
     tempDirs.push(testExtDir);
     fs.cpSync(extensionPath, testExtDir, { recursive: true });
 
+    const manifestPath = path.join(testExtDir, 'manifest.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as { host_permissions?: string[] };
+    manifest.host_permissions = ['https://test.example/*'];
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+
     let context;
     try {
       context = await chromium.launchPersistentContext('', {
@@ -147,7 +152,7 @@ test.describe('Sidepanel UI Redesign E2E Suite', () => {
 
       // ─── 4. Radar Legibility, Defensive Paint & Empty States ────────
       const radarSvg = sidepanelPage.locator('#sidepanel-radar-svg');
-      await expect(radarSvg).toBeVisible();
+      await expect(radarSvg).toBeHidden();
       const ringsGroup = sidepanelPage.locator('#sp-radar-rings');
       await expect(ringsGroup).toBeAttached();
 
@@ -163,11 +168,11 @@ test.describe('Sidepanel UI Redesign E2E Suite', () => {
       // Zero-leads empty state
       const emptyState = sidepanelPage.locator('.radar-empty-state');
       await expect(emptyState).toBeVisible();
-      await expect(emptyState).toContainText(/No leads detected/i);
+      await expect(emptyState).toContainText(/No leads to plot/i);
 
       // Verify Info option exists in severity filter
       const sevFilter = sidepanelPage.locator('#radar-severity-filter');
-      await expect(sevFilter).toBeVisible();
+      await expect(sevFilter).toBeHidden();
       await expect(sevFilter.locator('option[value="info"]')).toBeAttached();
 
       // ─── 5. In-Panel Settings Route & Lifecycle ────────────────────
@@ -260,6 +265,20 @@ test.describe('Sidepanel UI Redesign E2E Suite', () => {
       expect(layoutStyles.panelMinHeight).toBe('0px');
       expect(layoutStyles.panelOverflowY).toBe('auto');
 
+      // The previous save deliberately selected all sites without broad permission.
+      await settingsBtn.click();
+      await expect(sidepanelPage.locator('#sp-mode-all-sites')).toBeChecked();
+      await sidepanelPage.locator('#sp-mode-per-site').check();
+      await sidepanelPage.locator('#sp-settings-save-btn').click();
+      await expect(settingsOverlay).toBeHidden();
+
+      // Supply a permitted page, since restricted pages have no dashboard evidence.
+      await sidepanelPage.addInitScript(() => {
+        Object.assign(chrome.tabs, { query: () => Promise.resolve([{ id: 42, url: 'https://test.example/' }]) });
+      });
+      await sidepanelPage.reload();
+      await expect(sidepanelPage.locator('#sp-capture-status')).toHaveText('Monitoring this site');
+
       // Inject test leads via production runtime messaging (zero test hooks in production code)
       const mockLeads = [
         {
@@ -325,24 +344,30 @@ test.describe('Sidepanel UI Redesign E2E Suite', () => {
           const all = await clients.matchAll();
           for (const c of all) {
             c.postMessage({
-              type: 'LEAD_STATE_UPDATE',
+              type: 'LEAD_STATE_UPDATE', tabId: 42,
               origin: 'https://test.example',
               leads: leads,
             });
           }
         }
         void chrome.runtime.sendMessage({
-          type: 'LEAD_STATE_UPDATE',
+          type: 'LEAD_STATE_UPDATE', tabId: 42,
           origin: 'https://test.example',
           leads: leads,
         });
       }, mockLeads);
 
-      // Verify Recent Findings rendered (latest 3)
+      // Highest severity appears first.
+      await expect(radarSvg).toBeVisible();
+      await expect(sevFilter).toBeVisible();
       const recentItems = sidepanelPage.locator('.recent-finding-item');
       await expect(recentItems).toHaveCount(3);
-      await expect(recentItems.first()).toContainText('Missing Subresource Integrity on CDN Script');
-      await expect(recentItems.last()).toContainText('Exposed Hardcoded AWS API Key In Script');
+      await expect(recentItems.first()).toContainText('Exposed Hardcoded AWS API Key In Script');
+      await expect(recentItems.last()).toContainText('Missing Subresource Integrity on CDN Script');
+
+      await recentItems.first().press('Enter');
+      await expect(sidepanelPage.locator('#sp-lead-card-LD-E2E-1')).toBeFocused();
+      await sidepanelPage.getByRole('tab', { name: 'Overview' }).click();
 
       // Verify Radar Blips rendered and empty state is properly hidden
       await expect(emptyState).toBeHidden();

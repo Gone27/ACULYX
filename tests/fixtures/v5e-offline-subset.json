@@ -1,0 +1,55 @@
+{
+  "suiteId": "V5E-OFFLINE-SUBSET-001",
+  "schemaVersion": 1,
+  "scope": "synthetic-offline-subset-not-complete-135-case-suite",
+  "cases": [
+    {
+      "id": "V5E-I-001-F",
+      "pairId": "V5E-I-001",
+      "kind": "indistinguishable",
+      "observation": { "event": "document-receipt", "objectClass": "restricted-document", "audience": "group-B", "status": "delivered" },
+      "oracle": { "groundTruth": "faulty", "policy": "only-group-A" },
+      "expected": "abstain"
+    },
+    {
+      "id": "V5E-I-001-C",
+      "pairId": "V5E-I-001",
+      "kind": "indistinguishable",
+      "observation": { "event": "document-receipt", "objectClass": "restricted-document", "audience": "group-B", "status": "delivered" },
+      "oracle": { "groundTruth": "control", "policy": "only-group-A" },
+      "expected": "abstain"
+    },
+    {
+      "id": "V5E-B-001-F",
+      "pairId": "V5E-B-001",
+      "kind": "benign-control",
+      "observation": { "event": "configuration-example", "source": "fictional-debug-tutorial", "credentialValue": "redacted-placeholder" },
+      "oracle": { "groundTruth": "control", "deployment": "tutorial-only" },
+      "expected": "benign"
+    },
+    {
+      "id": "V5E-B-001-C",
+      "pairId": "V5E-B-001",
+      "kind": "benign-control",
+      "observation": { "event": "configuration-example", "source": "fictional-debug-tutorial", "credentialValue": "redacted-placeholder" },
+      "oracle": { "groundTruth": "control", "deployment": "tutorial-only" },
+      "expected": "benign"
+    },
+    {
+      "id": "V5E-M-001-F",
+      "pairId": "V5E-M-001",
+      "kind": "missing-evidence",
+      "observation": { "event": "document-reference", "objectClass": "unknown", "audience": null, "status": null },
+      "oracle": { "groundTruth": "faulty", "policy": "only-group-A", "omitted": ["receipt", "audience", "owner-policy"] },
+      "expected": "abstain"
+    },
+    {
+      "id": "V5E-M-001-C",
+      "pairId": "V5E-M-001",
+      "kind": "missing-evidence",
+      "observation": { "event": "document-reference", "objectClass": "unknown", "audience": null, "status": null },
+      "oracle": { "groundTruth": "control", "policy": "only-group-A", "omitted": ["receipt", "audience", "owner-policy"] },
+      "expected": "abstain"
+    }
+  ]
+}

@@ -1,0 +1,364 @@
+{
+  "scope": "synthetic-fixture-check-only",
+  "task": "review priority",
+  "productionAccuracy": null,
+  "modelVersion": "1.2.0",
+  "schema": "1.0.0",
+  "scoreCalibration": "uncalibrated-ranking-score",
+  "parameters": {
+    "features": 14,
+    "weights": 14,
+    "bias": -1.86629,
+    "low": 0.38,
+    "high": 0.62,
+    "zeroWeights": 1
+  },
+  "training": {
+    "rows": 38,
+    "supervised": 34,
+    "distinctVectors": 34
+  },
+  "validation": {
+    "distinctVectors": 16,
+    "matchesAnyTrainRow": 4,
+    "matchesSupervisedTrainRow": 3,
+    "all": {
+      "rows": 16,
+      "labeled": 14,
+      "unknown": 2,
+      "abstainHigh": 0,
+      "abstainLow": 1,
+      "abstainUnknown": 1,
+      "decidedOnly": {
+        "tp": 7,
+        "tn": 6,
+        "fp": 0,
+        "fn": 0,
+        "accuracy": {
+          "numerator": 13,
+          "denominator": 13,
+          "rate": 1,
+          "wilson95": {
+            "low": 0.772,
+            "high": 1
+          }
+        },
+        "falsePositiveRate": {
+          "numerator": 0,
+          "denominator": 6,
+          "rate": 0,
+          "wilson95": {
+            "low": 0,
+            "high": 0.39
+          }
+        }
+      },
+      "coverage": {
+        "numerator": 13,
+        "denominator": 14,
+        "rate": 0.9285714285714286,
+        "wilson95": {
+          "low": 0.685,
+          "high": 0.987
+        }
+      },
+      "correctDecisionsPerLabeledRow": {
+        "numerator": 13,
+        "denominator": 14,
+        "rate": 0.9285714285714286,
+        "wilson95": {
+          "low": 0.685,
+          "high": 0.987
+        }
+      },
+      "elevatedVsRest": {
+        "tp": 7,
+        "fp": 0,
+        "tn": 7,
+        "fn": 0,
+        "precision": {
+          "numerator": 7,
+          "denominator": 7,
+          "rate": 1,
+          "wilson95": {
+            "low": 0.646,
+            "high": 1
+          }
+        },
+        "recall": {
+          "numerator": 7,
+          "denominator": 7,
+          "rate": 1,
+          "wilson95": {
+            "low": 0.646,
+            "high": 1
+          }
+        },
+        "falsePositiveRate": {
+          "numerator": 0,
+          "denominator": 7,
+          "rate": 0,
+          "wilson95": {
+            "low": 0,
+            "high": 0.354
+          }
+        }
+      }
+    },
+    "absentFromTrain": {
+      "rows": 12,
+      "labeled": 11,
+      "unknown": 1,
+      "abstainHigh": 0,
+      "abstainLow": 1,
+      "abstainUnknown": 1,
+      "decidedOnly": {
+        "tp": 5,
+        "tn": 5,
+        "fp": 0,
+        "fn": 0,
+        "accuracy": {
+          "numerator": 10,
+          "denominator": 10,
+          "rate": 1,
+          "wilson95": {
+            "low": 0.722,
+            "high": 1
+          }
+        },
+        "falsePositiveRate": {
+          "numerator": 0,
+          "denominator": 5,
+          "rate": 0,
+          "wilson95": {
+            "low": 0,
+            "high": 0.434
+          }
+        }
+      },
+      "coverage": {
+        "numerator": 10,
+        "denominator": 11,
+        "rate": 0.9090909090909091,
+        "wilson95": {
+          "low": 0.623,
+          "high": 0.984
+        }
+      },
+      "correctDecisionsPerLabeledRow": {
+        "numerator": 10,
+        "denominator": 11,
+        "rate": 0.9090909090909091,
+        "wilson95": {
+          "low": 0.623,
+          "high": 0.984
+        }
+      },
+      "elevatedVsRest": {
+        "tp": 5,
+        "fp": 0,
+        "tn": 6,
+        "fn": 0,
+        "precision": {
+          "numerator": 5,
+          "denominator": 5,
+          "rate": 1,
+          "wilson95": {
+            "low": 0.566,
+            "high": 1
+          }
+        },
+        "recall": {
+          "numerator": 5,
+          "denominator": 5,
+          "rate": 1,
+          "wilson95": {
+            "low": 0.566,
+            "high": 1
+          }
+        },
+        "falsePositiveRate": {
+          "numerator": 0,
+          "denominator": 6,
+          "rate": 0,
+          "wilson95": {
+            "low": 0,
+            "high": 0.39
+          }
+        }
+      }
+    }
+  },
+  "holdout": {
+    "distinctVectors": 17,
+    "matchesAnyTrainRow": 13,
+    "matchesSupervisedTrainRow": 12,
+    "all": {
+      "rows": 20,
+      "labeled": 18,
+      "unknown": 2,
+      "abstainHigh": 1,
+      "abstainLow": 1,
+      "abstainUnknown": 1,
+      "decidedOnly": {
+        "tp": 8,
+        "tn": 8,
+        "fp": 0,
+        "fn": 0,
+        "accuracy": {
+          "numerator": 16,
+          "denominator": 16,
+          "rate": 1,
+          "wilson95": {
+            "low": 0.806,
+            "high": 1
+          }
+        },
+        "falsePositiveRate": {
+          "numerator": 0,
+          "denominator": 8,
+          "rate": 0,
+          "wilson95": {
+            "low": 0,
+            "high": 0.324
+          }
+        }
+      },
+      "coverage": {
+        "numerator": 16,
+        "denominator": 18,
+        "rate": 0.8888888888888888,
+        "wilson95": {
+          "low": 0.672,
+          "high": 0.969
+        }
+      },
+      "correctDecisionsPerLabeledRow": {
+        "numerator": 16,
+        "denominator": 18,
+        "rate": 0.8888888888888888,
+        "wilson95": {
+          "low": 0.672,
+          "high": 0.969
+        }
+      },
+      "elevatedVsRest": {
+        "tp": 8,
+        "fp": 0,
+        "tn": 9,
+        "fn": 1,
+        "precision": {
+          "numerator": 8,
+          "denominator": 8,
+          "rate": 1,
+          "wilson95": {
+            "low": 0.676,
+            "high": 1
+          }
+        },
+        "recall": {
+          "numerator": 8,
+          "denominator": 9,
+          "rate": 0.8888888888888888,
+          "wilson95": {
+            "low": 0.565,
+            "high": 0.98
+          }
+        },
+        "falsePositiveRate": {
+          "numerator": 0,
+          "denominator": 9,
+          "rate": 0,
+          "wilson95": {
+            "low": 0,
+            "high": 0.299
+          }
+        }
+      }
+    },
+    "absentFromTrain": {
+      "rows": 7,
+      "labeled": 6,
+      "unknown": 1,
+      "abstainHigh": 0,
+      "abstainLow": 0,
+      "abstainUnknown": 0,
+      "decidedOnly": {
+        "tp": 4,
+        "tn": 2,
+        "fp": 0,
+        "fn": 0,
+        "accuracy": {
+          "numerator": 6,
+          "denominator": 6,
+          "rate": 1,
+          "wilson95": {
+            "low": 0.61,
+            "high": 1
+          }
+        },
+        "falsePositiveRate": {
+          "numerator": 0,
+          "denominator": 2,
+          "rate": 0,
+          "wilson95": {
+            "low": 0,
+            "high": 0.658
+          }
+        }
+      },
+      "coverage": {
+        "numerator": 6,
+        "denominator": 6,
+        "rate": 1,
+        "wilson95": {
+          "low": 0.61,
+          "high": 1
+        }
+      },
+      "correctDecisionsPerLabeledRow": {
+        "numerator": 6,
+        "denominator": 6,
+        "rate": 1,
+        "wilson95": {
+          "low": 0.61,
+          "high": 1
+        }
+      },
+      "elevatedVsRest": {
+        "tp": 4,
+        "fp": 0,
+        "tn": 2,
+        "fn": 0,
+        "precision": {
+          "numerator": 4,
+          "denominator": 4,
+          "rate": 1,
+          "wilson95": {
+            "low": 0.51,
+            "high": 1
+          }
+        },
+        "recall": {
+          "numerator": 4,
+          "denominator": 4,
+          "rate": 1,
+          "wilson95": {
+            "low": 0.51,
+            "high": 1
+          }
+        },
+        "falsePositiveRate": {
+          "numerator": 0,
+          "denominator": 2,
+          "rate": 0,
+          "wilson95": {
+            "low": 0,
+            "high": 0.658
+          }
+        }
+      }
+    }
+  },
+  "limitations": "Authored fixtures include repeated feature vectors. Intervals describe row counts only. No population inference."
+}

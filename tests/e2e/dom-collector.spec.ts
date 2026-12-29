@@ -42,6 +42,44 @@ test.describe('P0 DOM Collector Content Script E2E Verification', () => {
     }
   });
 
+  test('discards a pending grant when settings reset before the reply in a real browser document', async ({ page }) => {
+    // Exercise the built script with a synthetic worker. No page or server data is needed.
+    await page.setContent('<main>Local permission test</main>');
+    await page.evaluate(() => {
+      const counts = { gates: 0, selectors: 0, timing: 0, otherMessages: 0, resets: 0 };
+      let changed: ((changes: object, area: string) => void) | undefined;
+      Object.defineProperty(window, 'privacyCounts', { value: counts });
+      Object.defineProperty(document, 'querySelectorAll', { value: () => { counts.selectors++; return []; } });
+      Object.defineProperty(performance, 'getEntriesByType', { value: () => { counts.timing++; return []; } });
+      Reflect.set(window, 'chrome', {
+        storage: { onChanged: { addListener: (cb: typeof changed) => { changed = cb; } } },
+        runtime: { sendMessage: (message: { type: string; requestId: string; routeGeneration: number }) => {
+          if (message.type !== 'GET_COLLECTOR_GATE') {
+            counts.otherMessages++;
+            return Promise.resolve(undefined);
+          }
+          counts.gates++;
+          return Promise.resolve().then(() => {
+            if (changed) {
+              changed({ settings: { newValue: { monitoringMode: 'off' } } }, 'local');
+              counts.resets++;
+            }
+            return {
+              type: 'GET_COLLECTOR_GATE_RESPONSE', leadsAllowed: true, mediaAllowed: true, hydrationAllowed: false,
+              approval: {
+                requestId: message.requestId, binding: 'de31095c-d07e-4341-9483-128e829e83be',
+                generation: 1, routeGeneration: message.routeGeneration, revision: 1, expiresAt: Date.now() + 2000,
+              },
+            };
+          });
+        } },
+      });
+    });
+    await page.addScriptTag({ path: path.join(extensionPath, 'content/dom-collector.js') });
+    const result = await page.evaluate(() => Reflect.get(window, 'privacyCounts') as Record<string, number>);
+    expect(result).toEqual({ gates: 1, resets: 1, selectors: 0, timing: 0, otherMessages: 0 });
+  });
+
   test('executes standalone classic dom-collector in browser page, extracting leads with zero injection failures', async () => {
     const { server, baseUrl } = await startServer(3460, '127.0.0.1');
 

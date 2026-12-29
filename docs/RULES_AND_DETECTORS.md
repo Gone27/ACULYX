@@ -1,6 +1,6 @@
 # ACULYX Rules & Detectors Complete Reference
 
-**Version:** `2.0.6` (`SCORE_VERSION` / `weights.json`: `1.8.0`, `MEDIA_SPEC_VERSION`: `1.0`, ML Artifact: `1.1.0`)
+**Version:** `2.0.6` (`SCORE_VERSION` / `weights.json`: `1.8.0`, `MEDIA_SPEC_VERSION`: `1.0`, ML Artifact: `1.2.0`)
 
 This document consolidates every flagging rule in ACULYX across HTTP response headers, cookies, subdomain trust analysis, Lead Radar (`F1`–`F8` + passive Media & Document inventory), attack-surface chains (`CH-001`–`CH-007`), passive self-check verdicts, scoring/grading math, safe evidence redaction, and local shadow-mode ML review priority.
 
@@ -151,7 +151,7 @@ When multiple enforcing `Content-Security-Policy` headers / comma-separated poli
 | `LEAK-001` | `headers/info-leak.ts` | `header` | `low` *(heuristic)* | `3` | Checks `server`, `x-powered-by`, `x-aspnet-version`, `x-aspnetmvc-version`, `x-generator`. Fires if a `-version` header matches `/[0-9]+\.[0-9]+/`, or any listed header matches `PRODUCT_VERSION_PATTERN` (product name like Apache/nginx/PHP/Express/IIS/etc. + version). |
 | `CORS-001` | `headers/cors.ts` | `cors` | `high` / `medium` / `info` | `6` *(when fail)* / `0` *(pass)* | Runs on API hops OR non-HTML responses (`content-type` excludes `text/html` and `''`). Fires `medium` (`heuristic`, `fail`/`partial-coverage`) if `ACAC: true` and `ACAO` reflects cross-origin `requestOrigin`; fires `high` (with `ACAC: true`) or `medium` (without) (`deterministic`) if `ACAO` includes `'null'`; fires `info` (`pass`, `0` penalty) when `ACAO` includes `'*'`. |
 | `CORS-002` | `headers/cors.ts` | `cors` | `low` | `2` | Single explicit cross-origin HTTP/HTTPS `ACAO` value (not `*`, not `null`, not same-origin, and no `CORS-001` fired), while `Vary` lacks both `origin` and `*`. |
-| `CACHE-001` | `headers/cache-cookie.ts` | `header` | `medium` / `info` | `5` *(2.5 rounded `3` if cached fail)* / `0` *(pass)* | Triggered **only** when response `Set-Cookie` sets at least one cookie that is `HttpOnly` or matches `isSensitiveCookie()`. If `Cache-Control` has `no-store`, no finding. If `private` (not `=0`) or `no-cache` (not `=0`), emits `info` (`pass`, `0` penalty). If absent or missing those directives, emits `medium` (`fail`/`partial-coverage`). |
+| `CACHE-001` | `headers/cache-cookie.ts` | `header` | `medium` / `info` | `5` *(2.5 rounded `3` if cached fail)* / `0` *(pass)* | Triggered **only** when response `Set-Cookie` sets at least one cookie that is `HttpOnly` or matches `isSensitiveCookie()`. If `Cache-Control` has `no-store`, no finding (storage prohibited). If `private` (not `=0`), emits `info` (`pass`, `0` penalty) noting shared caching is prevented while local storage persists. If `no-cache` without `no-store`/`private`, or missing those directives, emits `medium` (`fail`/`partial-coverage`) because `no-cache` allows storage with revalidation rather than prohibiting storage. |
 | `DUP-001` | `rules/utils.ts` | `header` | `info` | `0` *(Quality: `1`)* | Any of `strict-transport-security`, `x-frame-options`, `referrer-policy`, `x-content-type-options`, `x-xss-protection` appears >= 2 times in `rawHeaders` with differing trimmed values. |
 | `REDIR-001` | `rules/engine.ts` | `header` | `info` | `0` | Any redirect transition (`hop[i-1] -> hop[i]`) drops a previously non-empty header from: `content-security-policy`, `strict-transport-security`, `x-frame-options`, `x-content-type-options`, `referrer-policy`, `permissions-policy`, `cross-origin-opener-policy`, `cross-origin-resource-policy`, `cross-origin-embedder-policy`. (`provenance: 'redirect'`, `outcome: 'partial-coverage'`, `scoreEligible: false`). |
 
@@ -185,7 +185,7 @@ Implemented in `src/rules/cookies/cookies.ts`, `src/rules/utils.ts` (`isSensitiv
 Evaluated in exact precedence order:
 1. **User `alwaysIgnore` override** (`reason: 'override'` → `false`).
 2. **User `alwaysSensitive` override** (`reason: 'override'` → `true`).
-3. **Strict case-sensitive RFC 6265bis prefixes** (`__Host-`, `__Secure-`, `__Http-`, `__Host-Http-`) (`reason: 'prefix'` → `true`).
+3. **ASCII case-insensitive RFC 6265bis §5.4 prefixes** (`__Host-`, `__Secure-`, `__Http-`, `__Host-Http-`) (`reason: 'prefix'` → `true`).
 4. **Combined CSRF + session token** (e.g. `xsrf_session`: contains `csrf`/`xsrf` AND `session`/`sess`/`sid`/`auth`/`jwt`) (`reason: 'regex'` → `true`).
 5. **Known harmless/CSRF exemption (`NON_SENSITIVE_COOKIE_RE`)**: `ga`, `gid`, `gat`, `gcl`, `fbp`, `fbc`, `theme`, `dark`, `light`, `lang`, `locale`, `country`, `currency`, `timezone`, `tz`, `sidebar`, `banner`, `notice`, `consent`, `cookie_consent`, `optout`, `optimizely`, `amplitude`, `intercom`, `csrf`, `xsrf`, `csrftoken` (`reason: 'regex'` → `false`).
 6. **Sensitive token/session regex (`SENSITIVE_COOKIE_RE` & camelCase split)** (`session`, `sessionid`, `sess`, `sessid`, `auth`, `authtoken`, `token`, `jwt`, `sid`, `uid`, `login`, `logged_in`, `remember`, `remember_me`, `sso`, `connect.sid`, `phpsessid`, `jsessionid`, `asp.net_sessionid`, `rack.session`, `express:sess`, `wordpress_logged_in*`, `credential`, `secret`, `password`, `access_token`, `id_token`) + standalone names (`sessionid`, `sessid`, `ssid`, `userid`, `authtoken`, `sessiontoken`, `refreshtoken`, `accesstoken`, `idtoken`, `bearer`, `.aspxauth`, `.aspnetcore.cookies|identity.application|session*`, `uid`).
@@ -200,9 +200,9 @@ Every cookie finding is annotated via `applyCookieProvenance` (`Set-Cookie` head
 | `COOK-002` | `cookie` | `medium` | `deterministic` or `heuristic` | `7` | `!cookie.httpOnly`, `cookie.setByJs !== true`, and `isSensitive === true`. Confidence is `'heuristic'` when matched by `regex` only. |
 | `COOK-003` | `cookie` | `high` | `deterministic` | `10` | `cookie.sameSite === 'none'` and `!cookie.secure` (RFC 6265bis §8.8 violation). |
 | `COOK-004` | `cookie` | `medium` / `info` | `heuristic` / `deterministic` | `0` | `cookie.sameSite === ''`. If `isSensitive === true`, severity `medium` (`fail`, `heuristic`); if non-sensitive, severity `info` (`pass`, `deterministic`). Note `weights.json` penalty for `COOK-004` is `0`. |
-| `COOK-005` | `cookie` | `high` | `deterministic` | `10` | Cookie name starts with `__Host-` (case-sensitive) and violates any of: `!cookie.secure`, `cookie.path !== '/'`, or `cookie.domainAttributePresent === true`. |
-| `COOK-006` | `cookie` | `high` | `deterministic` | `10` | Cookie name starts with `__Secure-` (case-sensitive) and `!cookie.secure`. |
-| `COOK-007` | `cookie` | `high` | `deterministic` | `10` | Cookie name starts with `__Http-` or `__Host-Http-` (case-sensitive) and misses `Secure` or `HttpOnly` (or, for `__Host-Http-`, violates `Path === '/'` or no `Domain`). |
+| `COOK-005` | `cookie` | `high` | `deterministic` | `10` | Cookie name starts with `__Host-` (ASCII case-insensitive) and violates any of: `!cookie.secure`, `cookie.path !== '/'`, or `cookie.domainAttributePresent === true`. |
+| `COOK-006` | `cookie` | `high` | `deterministic` | `10` | Cookie name starts with `__Secure-` (ASCII case-insensitive) and `!cookie.secure`. |
+| `COOK-007` | `cookie` | `high` | `deterministic` | `10` | Cookie name starts with `__Http-` or `__Host-Http-` (ASCII case-insensitive) and misses `Secure` or `HttpOnly` (or, for `__Host-Http-`, violates `Path === '/'` or no `Domain`). |
 | `COOK-008` | `cookie` | `low` | `heuristic` | `3` | `isSensitive === true`, non-session (`!cookie.session && cookie.expiresAt !== null`), and `cookie.expiresAt - now > 365 days`. |
 | `COOK-009` | `cookie` | `medium` | `heuristic` | `5` | `cookie.sameSite === 'none'`, `isSensitive === true`, and `cookie.secure === true` (since non-Secure `SameSite=None` is already caught by `COOK-003`). |
 | `COOKIE-REJECTED` | `cookie` | `info` | `deterministic` | `0` | In `src/background/correlate.ts`: `Set-Cookie` from an HTTP response was not found in Chrome's accessible cookie jar after bounded verification (skips permission-withheld parent-domain cookies when no protocol rejection attribute is violated; capped at `MAX_UNOBSERVED_FINDINGS`). |
@@ -220,7 +220,7 @@ Implemented in `src/rules/headers/subdomain-trust.ts`. Evaluates whether a compr
 | `SUB-003` | `cors` | `high` | `12` | `Access-Control-Allow-Origin` is `'*'` OR is a URL whose `registrableDomain(host) === regDomain` while `allowedHostname !== hostname`. |
 | `SUB-003H` | `cors` | `medium` | `3` | `Access-Control-Allow-Origin` is absent, **and** `Vary` includes `origin` (`possible dynamic reflection` heuristic). |
 | `SUB-004` | `header` | `high` | `10` | `X-Frame-Options` is absent, CSP `frame-ancestors` is present, and `frame-ancestors` includes `'*'` or matches `*.<regDomain>` / `<regDomain>` / `<sub.regDomain>`. |
-| `SUB-005` | `cookie` | `medium` | `4` | Any sensitive cookie (`isSensitiveCookie`) does not begin with `'__Host-'` (cookie-tossing heuristic). |
+| `SUB-005` | `cookie` | `medium` | `4` | Any sensitive cookie (`isSensitiveCookie`) does not begin with `'__Host-'` (ASCII case-insensitive cookie-tossing heuristic). |
 | `SUB-006` | `header` | `medium` | `4` | `Cross-Origin-Opener-Policy` is absent or does not contain `'same-origin'`. |
 | `SUB-007` | `header` | `low` | `2` | `Origin-Agent-Cluster` is absent or does not contain `'?1'`. |
 | `SUB-008` | `header` | `info` | `0` | Page hostname `isSubdomain` (neither apex nor `www.<regDomain>`) AND `hasEscalationPath === false` (certified isolated from main domain). |
@@ -362,8 +362,8 @@ All matched values undergo placeholder filtering (`isPlaceholder()` checks `<tag
 | `COR-001` (No `Vary`) | Cross-origin reflected `Origin` without `Vary: Origin` (or `*`). | `strong` | `medium` | `0.85` |
 | `COR-002` (Methods) | Cross-origin `ACAO` with `ACAC: true` and `Access-Control-Allow-Methods` containing `PUT`/`DELETE`/`PATCH`. | `observed` | `medium` | `0.9` |
 | `COR-002` (Exposed Headers) | Cross-origin `ACAO` with `Access-Control-Expose-Headers` matching `authorization`, `cookie`, `set-cookie`, or `x-auth-token`. | `observed` | `high` | `0.95` |
-| `CSP-101` | CSP (`content-security-policy` or `-report-only`) allows `herokuapp.com`, `appspot.com`, `github.io`, `netlify.app`, `vercel.app`, `cloudfront.net`, `s3.amazonaws.com`, `cdnjs.cloudflare.com`, or `unpkg.com`. | `strong` | `medium` | `0.8` |
-| `CAC-001` | `Authorization` or `Set-Cookie` present AND `Cache-Control` includes `public` or `s-maxage` without `no-store`. | `strong` | `medium` | `0.85` |
+| `CSP-101` | Effective script-loading CSP directives (`script-src-elem` -> `script-src` -> `default-src`, `worker-src` -> `child-src` -> `script-src` -> `default-src`, `object-src` -> `default-src`) allowlist by hostname/subdomain boundary `herokuapp.com`, `appspot.com`, `github.io`, `netlify.app`, `vercel.app`, `cloudfront.net`, `s3.amazonaws.com`, `cdnjs.cloudflare.com`, or `unpkg.com` (ignores `script-src-attr` and non-script directives like `img-src`). | `whisper` | `low` | `0.45` |
+| `CAC-001` | `Cache-Control` includes `public` or `s-maxage` without `no-store`, combined with verified authenticated request & sensitive response context (`strong`/`medium`/`0.85`), response-side `Authorization` without request auth proof (`weak`/`low`/`0.50`), or `Set-Cookie` alone without request auth proof (`weak`/`low`/`0.50`). | `strong` / `weak` | `medium` / `low` | `0.85` / `0.5` |
 | `INF-001` | Any header in `INFRA_DISCLOSURE_HEADERS` (`x-backend-server`, `x-real-ip`, `x-forwarded-server`, `x-upstream`, `server`, `location`, `link`, `x-envoy-upstream-service-time`, `x-debug-token`, `x-powered-by`, `x-application-context`) contains an RFC1918 IP or internal hostname (`.internal`, `.corp`, `.local`, `.svc.cluster.local`, `.lan`). | `observed` | `low` | `0.7` |
 | `INF-002` | Presence of `server-timing`, `via`, `x-backend-server`, `x-debug-token` (value redacted), `x-jenkins`, or `x-powered-by`. | `observed` | `info` | `1.0` |
 
@@ -394,8 +394,8 @@ Body analysis is capped at `MAX_BODY_BYTES = 512 * 1024` (512 KiB UTF-8 via `bou
 
 Implemented in `src/leads/media-contracts.ts`, `src/leads/detectors/media-classifier.ts`, and `src/background/leads-handler.ts` (`handleMediaInventory`).
 
-- **Taxonomy & Boundaries**: Stored in `F8` with `subtype: 'media-resource'` and typed `resourceClass` (`image`, `audio`, `video`, `manifest`, `pdf`, `office`, `sidecar`, `archive`, `unknown`). **Passive inventory only**: zero background fetches, zero manifest/file parsing, zero CSS `url()` inspection (`MEDIA_CSS_URL_SUPPORTED = false`), zero primary header/cookie score impact, and raw URLs are stripped before storage (`identity` SHA-256 + redacted `sanitizedUrl`).
-- **Limits (`MEDIA_LIMITS`)**: `maxUrlCodeUnits = 4096`, `maxRawPerDocument = 2000`, `maxRetainedPerDocument = 500` across per-bucket quotas (`documents: 150`, `manifestsAndSidecars: 125`, `audioVideo: 100`, `images: 75`, `unknownOther: 50`).
+- **Taxonomy & Boundaries**: Stored in `F8` with `subtype: 'media-resource'` and typed `resourceClass` (`image`, `audio`, `video`, `manifest`, `pdf`, `office` including `.csv`, `sidecar`, `archive` including `.sql`/`.bak`/`.zip`, `config` for `.env`/`.log`, `unknown`). **Passive inventory only**: zero background fetches, zero manifest/file parsing, zero CSS `url()` inspection (`MEDIA_CSS_URL_SUPPORTED = false`), zero primary header/cookie score impact, and raw URLs are stripped before storage (`identity` SHA-256 + redacted `sanitizedUrl`).
+- **Limits (`MEDIA_LIMITS`)**: `maxUrlCodeUnits = 4096`, cumulative `maxRawPerDocument = 2000` (with fair `rawImageWorkCapPerDocument = 400` so image floods cannot starve documents/manifests across SPA batches), and `maxRetainedPerDocument = 500` across per-bucket quotas (`documents: 150`, `manifestsAndSidecars: 125`, `audioVideo: 100`, `images: 75`, `unknownOther: 50`).
 
 ### Rule Evaluation & Precedence (`evaluateMediaRules` / `leads-handler.ts`)
 
@@ -481,10 +481,10 @@ Implemented in `src/rules/utils.ts` and `src/leads/sieve/mask.ts`:
 
 Implemented in `src/leads/ml/features.ts`, `model-artifact.ts`, and `inference.ts`:
 
-- **Shadow-Only Constraint**: Runs locally when `applyShadowMlToLeads(leads, enabled)` is enabled. It emits `mlShadowAssessment` with `shadowOnly: true` and label `"ML shadow review hint — not a verified exposure"`, **without** rendering a UI pill or modifying primary scores, grades, verdicts, or ranking order.
+- **Shadow-Only Constraint**: Opt-in local shadow mode (`mlShadowEnabled` defaults to `false`). When enabled via `applyShadowMlToLeads(leads, enabled)`, it emits `mlShadowAssessment` with `shadowOnly: true` and label `"ML shadow review hint — not a verified exposure"`, **without** rendering a UI pill or modifying primary scores, grades, verdicts, or ranking order.
 - **14 Sanitized Numeric Features (`ML_FEATURE_SCHEMA_VERSION = '1.0.0'`)**:
   `isScopeInScope`, `isScopeOutOfScope`, `isObservedTier`, `isWhisperOrWeak`, `confidenceScore`, `isHighOrCriticalPotential`, `isSecretOrAuthOrBodyFamily`, `hasMediaObservation`, `mediaIsDocumentOrManifest`, `mediaIsBareImage`, `hasSensitiveContextOrTokenClue`, `hasClassificationOrDispositionConflict`, `hasCorrelatedRelationOrChain`, `hasRichSanitizedContext` (strictly reads sanitized metadata — never raw URLs or secrets).
-- **Logistic Model & Fail-Closed Integrity (`1.1.0`)**:
-  - Computes `score = round(sigmoid(bias + w·x) * 1000) / 1000` (`bias = -1.86629`, weights verified against SHA-256 checksum `6eed0ee6cf69e9f6ef8b5efc8b411f55925b8e160a2153fb33818b8ea7e58447`, `MAX_ABS_WEIGHT = 25`, and `ML_FEATURE_MONOTONICITY` sign constraints enforced during both training and artifact validation).
+- **Logistic Model & Fail-Closed Integrity (`1.2.0`, Uncalibrated Ranking Score)**:
+  - Trained only on synthetic authored fixture templates (`scripts/ml/corpus.mjs`, `evaluationScope: 'synthetic-fixture-check-only'`, `productionGeneralizationValidated: false`). Outputs uncalibrated sigmoid ranking scores `score = round(sigmoid(bias + w·x) * 1000) / 1000` verified against SHA-256 checksum, `MAX_ABS_WEIGHT = 25`, `scoreCalibration: 'uncalibrated-ranking-score'`, and `ML_FEATURE_MONOTONICITY` sign constraints enforced during both training and artifact validation.
   - Decision thresholds: `score >= 0.62` (`highThreshold`) -> `'elevated'`; `score <= 0.38` (`lowThreshold`) -> `'standard'`; in between -> `'uncertain'`.
-  - If validation fails (schema/version/weights/monotonicity/checksum mismatch or malformed lead), falls back deterministically (`status: 'fallback'`, `'elevated'`/`0.75` for `critical`/`high`, else `'uncertain'`/`0.5`).
+  - If validation fails (schema/version/metadata/weights/monotonicity/checksum mismatch or malformed lead), falls back deterministically (`status: 'fallback'`, `'elevated'`/`0.75` for `critical`/`high`, else `'uncertain'`/`0.5`).

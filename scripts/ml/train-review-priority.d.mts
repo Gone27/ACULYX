@@ -1,3 +1,7 @@
+export function trainLogisticRegression(
+  rows: Array<{ features: Record<string, number>; label: 'high-review' | 'low-review' }>,
+): { weights: number[]; bias: number };
+
 export interface EvalMetrics {
   totalRows: number;
   labeledRows: number;
@@ -6,8 +10,9 @@ export interface EvalMetrics {
   fp: number;
   fn: number;
   tn: number;
-  abstained: number;
+  abstainedOnLabeled: number;
   abstainedOnUncertain: number;
+  totalModelAbstentions: number;
   coverageOnLabeled: number;
   precision: number;
   precision95CI: { low: number; high: number };
@@ -16,7 +21,6 @@ export interface EvalMetrics {
   f1: number;
   fpr: number;
   fnr: number;
-  brierScore: number | null;
 }
 
 export function wilson95CI(successes: number, total: number): { low: number; high: number };
@@ -27,5 +31,5 @@ export function runPipeline(options?: { writeOutputs?: boolean }): {
   mlVal: EvalMetrics;
   baselineHoldout: EvalMetrics;
   mlHoldout: EvalMetrics;
-  beatsBaseline: boolean;
+  fixtureCheckPassed: boolean;
 };

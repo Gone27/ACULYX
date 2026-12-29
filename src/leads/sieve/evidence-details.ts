@@ -1,4 +1,5 @@
-import type { Lead } from '../types';
+import { readExplanation } from '../explanation';
+import { normalizeLeadFamily, type Lead } from '../types';
 import { redactAllSecrets } from '../../shared/reporting/report-builder';
 import {
   sanitizeEvidenceExcerpt,
@@ -50,7 +51,7 @@ export function buildEvidenceDetailsContainerId(leadId: string, cardIndex: numbe
  */
 export function buildEvidenceDetailsViewModel(lead: Lead): EvidenceDetailsViewModel {
   const evidence = lead.evidence;
-  const family = typeof lead.family === 'string' ? lead.family : 'F8';
+  const family = normalizeLeadFamily(lead.family).family;
   const ruleId = typeof lead.ruleId === 'string' ? lead.ruleId : 'unknown';
   const isCredentialMasked = family === 'F1';
 
@@ -75,13 +76,19 @@ export function buildEvidenceDetailsViewModel(lead: Lead): EvidenceDetailsViewMo
         )
       : undefined;
 
-  const hasDetails =
+  const explanation = readExplanation(lead.explain, ruleId);
+  const hasDetails = explanation !== undefined ||
     isCredentialMasked ||
     context !== undefined ||
     extractedNames.length > 0 ||
     excerptResult !== undefined;
 
   const items: EvidenceDetailItem[] = [];
+  if (explanation) {
+    for (const [label, value] of [['Observed', explanation.observed], ['Inference', explanation.inferred],
+      ['Unverified', explanation.notVerified], ['Possible explanations', explanation.likelyConfusions],
+      ['Manual review', explanation.howToVerify]] as const) items.push({ label, value, multiline: false });
+  }
   if (rawPreview.length > 0) {
     items.push({
       label: isCredentialMasked ? 'Masked preview' : 'Preview',

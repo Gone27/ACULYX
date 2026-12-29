@@ -10,10 +10,18 @@ import https from 'node:https';
 import dns from 'node:dns';
 import packageInfo from '../package.json';
 import fixesData from '../fixes.json';
+import { SCORE_VERSION } from './shared/constants';
+import { maskLocation } from './leads/sieve/mask';
+import { redactAllSecrets } from './shared/reporting/report-builder';
+import { sanitizeFindingForExport, sanitizeTrustForExport } from './shared/export';
 import { runRules } from './rules/engine';
+import { isAuthenticationHeader } from './rules/utils';
 import type { CookieRecord, Finding, Hop, Grade, ScoreBreakdown, SubdomainTrustAnalysis, BaselineMetadata } from './shared/types';
 
+type ImportSource = 'imported HAR' | 'imported ACULYX HAR with partial header coverage';
+
 interface CliInput {
+  importSource?: ImportSource;
   url: string;
   status?: number;
   headers: Record<string, string>;
@@ -27,16 +35,18 @@ interface FixSuggestion {
 }
 
 export interface CliReport {
+  importSource?: ImportSource;
+  freshCapture?: false;
   generatedAt: string;
   target: string;
-  score: number;
-  grade: Grade;
-  qualityScore: number;
-  qualityGrade: Grade;
+  score: number | null;
+  grade: Grade | null;
+  qualityScore: number | null;
+  qualityGrade: Grade | null;
   scoreVersion: string;
   scoreBreakdown: ScoreBreakdown[];
   findings: Array<Finding & { fix?: FixSuggestion }>;
-  subdomainTrust: SubdomainTrustAnalysis;
+  subdomainTrust: SubdomainTrustAnalysis | null;
   metadata?: BaselineMetadata;
 }
 
@@ -53,26 +63,31 @@ export interface SarifLog {
 const ruleFixes = fixesData.rules as Record<string, FixSuggestion>;
 const severityOrder = ['critical', 'high', 'medium', 'low', 'info'] as const;
 
+function isPrivateHeader(name: string): boolean {
+  return name === 'cookie' || name === 'set-cookie' || isAuthenticationHeader(name);
+}
+
+function safeHeaderValue(name: string, value: string): string {
+  if (isPrivateHeader(name)) return '[redacted]';
+  // A header can contain multiple URL references, including network paths without a scheme.
+  const cleaned = value.replace(/\/\/[^/?#\s<>"']+@/g, '//');
+  if (name === 'location' || name === 'content-location' || name === 'referer') return maskLocation(cleaned);
+  if (!/[?#]|\/\//.test(cleaned)) return cleaned;
+  return redactAllSecrets(cleaned.replace(/([?&][^=&#\s"'<>]+=)[^&#\s"'<>]+/g, '$1[REDACTED]'));
+}
+
 export function redactHeaders(headers: Record<string, string>): Record<string, string> {
-  const result: Record<string, string> = {};
-  for (const [name, value] of Object.entries(headers)) {
-    const lower = name.toLowerCase();
-    if (lower === 'set-cookie' || lower === 'authorization' || lower === 'proxy-authorization') {
-      result[lower] = '[redacted]';
-    } else {
-      result[lower] = value;
-    }
-  }
-  return result;
+  return Object.fromEntries(Object.entries(headers).map(([name, value]) => {
+    const lower = name.trim().toLowerCase();
+    return [lower, safeHeaderValue(lower, value)];
+  }));
 }
 
 export function redactResponseHeaders(source: Headers): Record<string, string> {
   const headers: Record<string, string> = {};
   source.forEach((value, name) => {
-    const lower = name.toLowerCase();
-    headers[lower] = (lower === 'set-cookie' || lower === 'authorization' || lower === 'proxy-authorization')
-      ? '[redacted]'
-      : value;
+    const lower = name.trim().toLowerCase();
+    headers[lower] = safeHeaderValue(lower, value);
   });
   return headers;
 }
@@ -83,11 +98,11 @@ function redactHarHeaders(value: unknown): Record<string, string> {
   for (const headerValue of value) {
     const header = requireRecord(headerValue, 'HAR response header');
     if (typeof header.name !== 'string' || typeof header.value !== 'string') continue;
-    const name = header.name.toLowerCase();
-    const sanitizedValue = name === 'set-cookie' ? '[redacted]' : header.value;
+    const name = header.name.trim().toLowerCase();
+    const sanitizedValue = safeHeaderValue(name, header.value);
     headers[name] = headers[name] === undefined
       ? sanitizedValue
-      : name === 'set-cookie'
+      : isPrivateHeader(name)
         ? '[redacted]'
         : `${headers[name]}, ${sanitizedValue}`;
   }
@@ -113,7 +128,7 @@ export function selectHarInput(harData: unknown, targetUrl: string): CliInput {
     return typeof request.url === 'string' && normalizeMatchUrl(request.url) === wantedUrl;
   });
   const selected = matches[matches.length - 1];
-  if (selected === undefined) throw new Error(`No HAR response matched ${wantedUrl}.`);
+  if (selected === undefined) throw new Error('No HAR response matched the selected URL.');
 
   const entry = requireRecord(selected, 'HAR entry');
   const request = requireRecord(entry.request, 'HAR request');
@@ -144,6 +159,9 @@ export function selectHarInput(harData: unknown, targetUrl: string): CliInput {
     : [];
 
   return {
+    importSource: typeof log._aculyx === 'object' && log._aculyx !== null &&
+      (log._aculyx as Record<string, unknown>).kind === 'sanitized-navigation'
+      ? 'imported ACULYX HAR with partial header coverage' : 'imported HAR',
     url: requestUrl,
     status: response.status,
     headers,
@@ -206,7 +224,8 @@ function validateInput(input: CliInput): { url: URL; status: number; headers: Re
   const headers: Record<string, string> = {};
   for (const [name, value] of Object.entries(input.headers)) {
     if (typeof value !== 'string') throw new Error(`Header ${name} must have a string value.`);
-    headers[name.toLowerCase()] = name.toLowerCase() === 'set-cookie' ? '[redacted]' : value;
+    const lower = name.trim().toLowerCase();
+    headers[lower] = safeHeaderValue(lower, value);
   }
   if (!Array.isArray(input.cookies ?? [])) throw new Error('cookies must be an array of cookie attributes.');
   const cookies = (input.cookies ?? []).map((cookie) => normalizeCookie(cookie, url.hostname));
@@ -215,13 +234,22 @@ function validateInput(input: CliInput): { url: URL; status: number; headers: Re
 
 export function buildCliReport(input: CliInput): CliReport {
   const validated = validateInput(input);
+  // Match HAR entries with the exact URL first. Everything downstream uses the same masked location.
+  const reportUrl = maskLocation(validated.url.href);
+  if (input.importSource === 'imported ACULYX HAR with partial header coverage') {
+    return {
+      importSource: input.importSource, freshCapture: false, generatedAt: new Date().toISOString(), target: reportUrl,
+      score: null, grade: null, qualityScore: null, qualityGrade: null, scoreVersion: SCORE_VERSION,
+      scoreBreakdown: [], findings: [], subdomainTrust: null,
+    };
+  }
   const rawHeaders = Object.entries(validated.headers).map(([name, value]) => ({
     name,
     value: name === 'set-cookie' ? '[redacted]' : value,
   }));
   const hop: Hop = {
     requestId: 'cli',
-    url: validated.url.href,
+    url: reportUrl,
     status: validated.status,
     headers: validated.headers,
     rawHeaders,
@@ -240,8 +268,9 @@ export function buildCliReport(input: CliInput): CliReport {
   });
 
   return {
+    ...(input.importSource === 'imported HAR' ? { importSource: input.importSource, freshCapture: false as const } : {}),
     generatedAt: new Date().toISOString(),
-    target: validated.url.href,
+    target: reportUrl,
     score: result.score,
     grade: result.grade,
     qualityScore: result.qualityScore,
@@ -250,9 +279,10 @@ export function buildCliReport(input: CliInput): CliReport {
     scoreBreakdown: result.breakdown,
     findings: result.findings.map((finding) => {
       const fix = ruleFixes[finding.ruleId];
-      return fix ? { ...finding, fix } : finding;
+      const clean = sanitizeFindingForExport(finding);
+      return fix ? { ...clean, fix } : clean;
     }),
-    subdomainTrust: result.subdomainTrust,
+    subdomainTrust: sanitizeTrustForExport(result.subdomainTrust),
     metadata: {
       schemaVersion: '2',
       rulesetVersion: result.scoreVersion,
@@ -264,9 +294,14 @@ export function buildCliReport(input: CliInput): CliReport {
 }
 
 export function formatMarkdown(report: CliReport): string {
+  if (report.score === null) {
+    return [`# ACULYX capture: ${report.target}`, '', 'Imported from an ACULYX export with partial header coverage.',
+      '', 'Security assessment unavailable because the export omits headers and cookies.', ''].join('\n');
+  }
   const lines = [
     `# ACULYX audit: ${report.target}`,
     '',
+    ...(report.importSource ? [report.importSource, ''] : []),
     `**Grade:** ${report.grade}  `,
     `**Score:** ${report.score}/100  `,
     `**Configuration quality:** ${report.qualityGrade} (${report.qualityScore}/100)  `,
@@ -349,6 +384,7 @@ export function formatSarif(report: CliReport): SarifLog {
         },
       })),
       properties: {
+        ...(report.importSource ? { importSource: report.importSource, freshCapture: false as const } : {}),
         target: report.target,
         score: report.score,
         grade: report.grade,
@@ -375,6 +411,9 @@ export interface FindingDiff {
 }
 
 export function computeFindingDiff(baselineReport: CliReport, currentReport: CliReport): FindingDiff {
+  if (baselineReport.score === null || currentReport.score === null) {
+    throw new Error('A regression comparison requires two scored reports with sufficient header coverage.');
+  }
   const fullKey = (f: Finding) => `${f.ruleId}::${f.sourceUrl ?? ''}::${(f.evidence ?? '').slice(0, 80)}`;
   const ruleKey = (f: Finding) => `${f.ruleId}::${f.sourceUrl ?? ''}`;
 
@@ -424,7 +463,7 @@ export function computeFindingDiff(baselineReport: CliReport, currentReport: Cli
   const warnings: string[] = [];
   const baseHops = baselineReport.metadata?.coverageHopsCaptured;
   const currHops = currentReport.metadata?.coverageHopsCaptured;
-  if (baseHops !== undefined && currHops !== undefined && currHops < baseHops) {
+  if (typeof baseHops === 'number' && Number.isSafeInteger(baseHops) && currHops !== undefined && currHops < baseHops) {
     warnings.push(`comparison incomplete (coverage decreased from ${baseHops} to ${currHops})`);
   }
 
@@ -435,26 +474,30 @@ export function computeFindingDiff(baselineReport: CliReport, currentReport: Cli
     baselineScore: baselineReport.score,
     currentScore: currentReport.score,
     scoreDelta: currentReport.score - baselineReport.score,
-    regressions,
-    fixes,
-    unchanged,
-    changed,
+    regressions: regressions.map(sanitizeFindingForExport),
+    fixes: fixes.map(sanitizeFindingForExport),
+    unchanged: unchanged.map(sanitizeFindingForExport),
+    changed: changed.map(pair => ({
+      before: sanitizeFindingForExport(pair.before), after: sanitizeFindingForExport(pair.after),
+    })),
     warnings,
   };
 }
 
 export interface AuditBundle {
+  importSource?: ImportSource;
+  freshCapture?: false;
   bundleVersion: '1.0.0';
   generatedAt: string;
   target: string;
-  score: number;
-  grade: Grade;
-  qualityScore: number;
-  qualityGrade: Grade;
+  score: number | null;
+  grade: Grade | null;
+  qualityScore: number | null;
+  qualityGrade: Grade | null;
   scoreVersion: string;
   findings: Array<Finding & { fix?: FixSuggestion }>;
   redactedHeaders: Record<string, string>;
-  subdomainTrust: SubdomainTrustAnalysis;
+  subdomainTrust: SubdomainTrustAnalysis | null;
   /** SHA-256 content checksum of the canonical representation of all bundle fields. */
   integrityChecksum: string;
   /** Backward-compatible alias for integrityChecksum. */
@@ -478,10 +521,18 @@ export function computeBundleChecksum(payload: Omit<AuditBundle, 'integrityCheck
 }
 
 export function buildAuditBundle(report: CliReport, headers: Record<string, string>): AuditBundle {
-  // Always guarantee case-insensitive redaction of Set-Cookie and sensitive headers
-  const cleanHeaders = redactHeaders(headers);
+  // Only fixed policy values may leave the process. Custom header names and
+  // arbitrary values can themselves identify a person or an internal project.
+  const cleanHeaders: Record<string, string> = {};
+  for (const [rawName, value] of Object.entries(headers)) {
+    const name = rawName.trim().toLowerCase();
+    if (isPrivateHeader(name)) cleanHeaders[name] = '[redacted]';
+    if (name === 'x-frame-options' && /^(?:deny|sameorigin)$/i.test(value)) cleanHeaders[name] = value;
+    if (name === 'x-content-type-options' && /^nosniff$/i.test(value)) cleanHeaders[name] = value;
+  }
 
   const payload: Omit<AuditBundle, 'integrityChecksum' | 'integrityHash'> = {
+    ...(report.importSource ? { importSource: report.importSource, freshCapture: false as const } : {}),
     bundleVersion: '1.0.0',
     generatedAt: report.generatedAt,
     target: report.target,
@@ -490,9 +541,14 @@ export function buildAuditBundle(report: CliReport, headers: Record<string, stri
     qualityScore: report.qualityScore,
     qualityGrade: report.qualityGrade,
     scoreVersion: report.scoreVersion,
-    findings: report.findings,
+    findings: report.findings.map(item => {
+      const finding = sanitizeFindingForExport(item);
+      // The only accepted fix text is bundled with the application.
+      const fix = Object.hasOwn(ruleFixes, finding.ruleId) ? ruleFixes[finding.ruleId] : undefined;
+      return fix && item.fix !== undefined ? { ...finding, fix } : finding;
+    }),
     redactedHeaders: cleanHeaders,
-    subdomainTrust: report.subdomainTrust,
+    subdomainTrust: report.subdomainTrust ? sanitizeTrustForExport(report.subdomainTrust) : null,
   };
   const integrityChecksum = computeBundleChecksum(payload);
 
@@ -958,6 +1014,8 @@ async function main(args: string[]): Promise<void> {
   const rawInput = await loadInput(options);
   const report = buildCliReport(rawInput);
 
+  if (report.score === null && options.failOn !== 'never') process.exitCode = 2;
+
   if (options.bundle) {
     const bundle = buildAuditBundle(report, rawInput.headers);
     process.stdout.write(`${JSON.stringify(bundle, null, 2)}\n`);
@@ -967,7 +1025,12 @@ async function main(args: string[]): Promise<void> {
   if (options.diff !== undefined) {
     const baselineParsed: unknown = JSON.parse(await readFile(resolve(options.diff), 'utf8'));
     const baselineReport = requireRecord(baselineParsed, 'Baseline report') as unknown as CliReport;
+    if (!Array.isArray(baselineReport.findings) || !Number.isFinite(baselineReport.score) ||
+        typeof baselineReport.generatedAt !== 'string' || !Number.isFinite(Date.parse(baselineReport.generatedAt))) {
+      throw new Error('Invalid baseline report.');
+    }
     const diff = computeFindingDiff(baselineReport, report);
+    diff.baselineDate = new Date(baselineReport.generatedAt).toISOString();
     if (options.format === 'markdown') {
       const md = [
         `# ACULYX Regression Diff: ${diff.target}`,
@@ -1003,14 +1066,41 @@ async function main(args: string[]): Promise<void> {
     : options.format === 'markdown'
       ? formatMarkdown(report)
       : report;
-  process.stdout.write(`${JSON.stringify(output, null, 2)}\n`);
+  process.stdout.write(typeof output === 'string' ? output : `${JSON.stringify(output, null, 2)}\n`);
 
   if (shouldFail(report.findings, options.failOn)) process.exitCode = 1;
 }
 
+// Native error messages may quote input lines, filenames, hostnames or arguments.
+export function cliErrorMessage(error: unknown): string {
+  if (error instanceof SyntaxError) return 'Invalid JSON. Check the input file.';
+  if (error instanceof Error) {
+    if (error.message.startsWith('SSRF Protection:')) return 'Network policy blocked this destination.';
+    if (error.message.startsWith('Unknown argument:')) return 'Unknown argument. Check --help.';
+    if ('code' in error && ['ENOENT', 'EACCES', 'EPERM', 'EISDIR'].includes(String(error.code))) {
+      return 'Could not read a local file. Check its path and permissions.';
+    }
+    if (/^--(url|har|input|diff|fail-on|format) requires a value\.$/.test(error.message)) return error.message;
+    if ([
+      'Invalid baseline report.',
+      'Provide exactly one of --url or --input.',
+      'Choose either --input or --har, not both.',
+      'Input JSON requires a url string.',
+      'Input JSON requires a headers object.',
+      'No HAR response matched the selected URL.',
+      'Cookie values are not accepted. Supply attributes only.',
+      '--format must be json, markdown, or sarif.',
+      '--fail-on must be critical, high, medium, low, info, or never.',
+      '--har requires --url to select the captured request to audit.',
+      'Only http:// and https:// targets can be audited.',
+    ].includes(error.message)) return error.message;
+  }
+  return 'Unable to complete this request. Check the input and options with --help.';
+}
+
 if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   void main(process.argv.slice(2)).catch((error: unknown) => {
-    process.stderr.write(`ACULYX CLI: ${error instanceof Error ? error.message : String(error)}\n`);
+    process.stderr.write(`ACULYX CLI: ${cliErrorMessage(error)}\n`);
     process.exitCode = 2;
   });
 }

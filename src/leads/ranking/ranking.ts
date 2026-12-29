@@ -56,6 +56,70 @@ export function calculateLeadPriority(
   return Math.round(priority * 100) / 100;
 }
 
+export interface LeadPriorityExplanation {
+  score: number;
+  factors: string[];
+  discounts: string[];
+  summary: string;
+}
+
+/**
+ * Produces plain-English priority factors and discounts matching `calculateLeadPriority`.
+ */
+export function explainLeadPriority(
+  lead: Lead,
+  inChain: boolean = false,
+  isNew: boolean = false,
+): LeadPriorityExplanation {
+  const score = calculateLeadPriority(lead, inChain, isNew);
+  if (lead.triageState === 'false_positive') {
+    return {
+      score: 0,
+      factors: [],
+      discounts: ['Marked false positive (priority set to 0)'],
+      summary: 'Priority 0 — Marked false positive',
+    };
+  }
+  const factors: string[] = [`${lead.potential} potential (${POTENTIAL_WEIGHTS[lead.potential] ?? 5})`];
+  const discounts: string[] = [];
+
+  if (lead.tier === 'observed' || lead.tier === 'strong') {
+    factors.push(`${lead.tier} evidence (×${CONFIDENCE_FACTORS[lead.tier]})`);
+  } else {
+    discounts.push(`${lead.tier} evidence (×${CONFIDENCE_FACTORS[lead.tier] ?? 0.5})`);
+  }
+
+  if (lead.scopeStatus === 'in-scope') {
+    factors.push('in-scope (×1.0)');
+  } else if (lead.scopeStatus === 'out-of-scope') {
+    discounts.push('out-of-scope (×0.0)');
+  } else {
+    discounts.push('unknown scope (×0.5)');
+  }
+
+  if (inChain || (lead.chainIds !== undefined && lead.chainIds.length > 0)) {
+    factors.push('chain link (×1.5)');
+  }
+  if (isNew || lead.novelty === true) {
+    factors.push('session novelty (×1.2)');
+  }
+  if (lead.verdict !== undefined) {
+    const vFactor = VERDICT_FACTORS[lead.verdict.status] ?? 1.0;
+    if (vFactor > 1.0) {
+      factors.push(`verdict ${lead.verdict.status} (×${vFactor})`);
+    } else if (vFactor < 1.0) {
+      discounts.push(`verdict ${lead.verdict.status} (×${vFactor})`);
+    }
+  }
+  const parts = [...factors, ...discounts.map((d) => `discount: ${d}`)];
+  return {
+    score,
+    factors,
+    discounts,
+    summary: `Priority ${score}: ${parts.join(', ')}`,
+  };
+}
+
 /**
  * Ranks an array of leads in descending order of calculated priority.
  * Dynamically recomputes priority on every call so mutated scope, triage state,

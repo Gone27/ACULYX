@@ -540,8 +540,17 @@ test.describe('Extension Loading & Storage Redaction E2E', () => {
       });
       expect(hygieneNoHScroll).toBe(true);
 
-      // Switch to Leads tab
-      await leadsTab.click();
+      await hygieneTab.focus();
+      await popupPage.keyboard.press('ArrowLeft');
+      await expect(leadsTab).toBeFocused();
+      await expect(hygieneTab).toHaveAttribute('aria-selected', 'true');
+      await popupPage.keyboard.press('Home');
+      await expect(hygieneTab).toBeFocused();
+      await popupPage.keyboard.press('End');
+      await expect(leadsTab).toBeFocused();
+      await popupPage.keyboard.press('Enter');
+      await expect(leadsTab).toHaveAttribute('tabindex', '0');
+      await expect(hygieneTab).toHaveAttribute('tabindex', '-1');
       await expect(hygieneTab).toHaveAttribute('aria-selected', 'false');
       await expect(leadsTab).toHaveAttribute('aria-selected', 'true');
       await expect(hygienePanel).toBeHidden();

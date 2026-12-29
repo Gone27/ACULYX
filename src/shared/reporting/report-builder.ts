@@ -10,11 +10,12 @@
 
 import type { Finding } from '../types';
 import type { BugBountyReportDraft, ResearcherReviewState } from './types';
-import { sanitizeUrlForStorage, redactHeaderValue } from '../../rules/utils';
+import { sanitizeUrlForStorage, redactHeaderValue, AUTHENTICATION_HEADER_NAME } from '../../rules/utils';
 
 // ─── Secret Redaction Utilities ───────────────────────────────────────────────
 
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+const PRIVATE_HEADER_LINE = new RegExp('\\b(' + AUTHENTICATION_HEADER_NAME.source + ')[ \\t]*:[^\\r\\n]*', 'gi');
 const JWT_RE = /eyJ[a-zA-Z0-9_-]+\.eyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+/g;
 const HEX_TOKEN_RE = /\b[0-9a-f]{32,}\b/gi;
 const CANARY_RE = /\b[a-zA-Z0-9_-]*(?:canary|secret|token|password|passwd|apiKey|api_key)_[a-zA-Z0-9_-]+\b/gi;
@@ -58,18 +59,8 @@ export function redactAllSecrets(text: string): string {
 
   let sanitized = text;
 
-  // 1. Redact Authorization and Proxy-Authorization header lines
-  sanitized = sanitized.replace(
-    /(?:authorization|proxy-authorization)\s*:\s*(?:bearer|basic|token)?\s*[^\r\n]+/gi,
-    (match) => {
-      const colonIdx = match.indexOf(':');
-      if (colonIdx !== -1) {
-        const headerName = match.slice(0, colonIdx).trim();
-        return `${headerName}: [REDACTED]`;
-      }
-      return match;
-    },
-  );
+  // Remove the entire header value, including tokens containing whitespace.
+  sanitized = sanitized.replace(PRIVATE_HEADER_LINE, '$1: [REDACTED]');
 
   // 2. Redact Set-Cookie header lines
   sanitized = sanitized.replace(/set-cookie\s*:\s*[^\r\n]+/gi, (match) => {
@@ -94,6 +85,7 @@ export function redactAllSecrets(text: string): string {
   });
 
   // 4. Redact URL userinfo credentials (with scheme, user-only, or schemeless)
+  sanitized = sanitized.replace(/(^|[\s"'(<=>])\/\/[^/?#\s<>"']+@/g, '$1//');
   sanitized = sanitized.replace(
     /([a-zA-Z0-9+.-]+:\/\/)([^@/\s:]+):([^@/\s]+)@/g,
     '$1[REDACTED]:[REDACTED]@',
@@ -115,7 +107,7 @@ export function redactAllSecrets(text: string): string {
 
   // 6. Redact URL query parameter values in text (including percent-encoded query param names)
   sanitized = sanitized.replace(
-    /([?&][a-zA-Z0-9_.~%-]+[=:])([^&\s"'<>#]+)/g,
+    /([?&][a-zA-Z0-9_.~%+\[\]-]+[=:])([^&\s"'<>#]+)/g,
     '$1[REDACTED]',
   );
 
@@ -355,7 +347,17 @@ export class ReportBuilder {
    */
   static sanitizeDraft(draft: BugBountyReportDraft): BugBountyReportDraft {
     const clean: BugBountyReportDraft = {
-      ...draft,
+      // Never serialize extension fields, local draft IDs, or nested records from storage.
+      severity: ['critical', 'high', 'medium', 'low', 'info', 'pass'].includes(draft.severity) ? draft.severity : 'info',
+      reviewState: ['unreviewed', 'needs-manual-verification', 'verified-by-researcher',
+        'not-reproducible', 'not-a-finding'].includes(draft.reviewState) ? draft.reviewState : 'unreviewed',
+      ...(draft.scopeStatus && ['in-scope', 'out-of-scope', 'unknown'].includes(draft.scopeStatus)
+        ? { scopeStatus: draft.scopeStatus } : {}),
+      ...(Number.isFinite(draft.createdAt) ? { createdAt: draft.createdAt } : {}),
+      ...(Number.isFinite(draft.updatedAt) ? { updatedAt: draft.updatedAt } : {}),
+      ...(Number.isFinite(draft.cvssScore) ? { cvssScore: draft.cvssScore } : {}),
+      ...(typeof draft.ruleId === 'string' && /^[A-Z0-9-]{2,40}$/.test(draft.ruleId) ? { ruleId: draft.ruleId } : {}),
+      ...(typeof draft.cweId === 'string' && /^CWE-\d+$/.test(draft.cweId) ? { cweId: draft.cweId } : {}),
       title: redactAllSecrets(draft.title ?? ''),
       target: sanitizeUrlForReport(draft.target ?? ''),
       summary: redactAllSecrets(draft.summary ?? ''),

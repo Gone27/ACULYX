@@ -8,11 +8,12 @@
  * entirely on persistent storage and session hydration—never keepalive alarms.
  */
 
+import { updateDispositions } from '../shared/reporting/disposition';
 import { MAINTENANCE_ALARM, MAINTENANCE_PERIOD_MINUTES } from '../shared/constants';
-import { SessionStorage, LocalStorage } from '../shared/storage';
+import { SessionStorage, LocalStorage, getStorageResetEpoch, isStorageEpochStale } from '../shared/storage';
 import type { TabState, AuthBaseline } from '../shared/types';
 import { setTabGeneration } from './generations';
-import { incognitoTabIds } from './capture';
+
 
 // ---------------------------------------------------------------------------
 // In-memory store
@@ -41,7 +42,7 @@ export const originAuthBaselines: Map<string, AuthBaseline> = new Map();
  * Runs periodic history pruning sweeps and cleans up expired data.
  * Never uses keepalive alarms.
  */
-export function initLifecycle(): void {
+export function initLifecycle(onMaintenance?: () => void): void {
   if (typeof chrome !== 'undefined' && chrome.alarms !== undefined) {
     if (typeof chrome.alarms.get === 'function') {
       chrome.alarms.get(MAINTENANCE_ALARM, (existingAlarm) => {
@@ -60,6 +61,8 @@ export function initLifecycle(): void {
     if (chrome.alarms.onAlarm !== undefined && typeof chrome.alarms.onAlarm.addListener === 'function') {
       chrome.alarms.onAlarm.addListener((alarm: chrome.alarms.Alarm): void => {
         if (alarm.name === MAINTENANCE_ALARM) {
+          onMaintenance?.();
+          void updateDispositions({ type: 'REVIEW_DATA', action: 'summary' }).catch(() => undefined);
           void LocalStorage.pruneAllHistory();
         }
       });
@@ -82,6 +85,8 @@ export async function hydrateFromSession(): Promise<void> {
   const all = await SessionStorage.getAllTabStates();
 
   for (const state of all) {
+    // An orphaned private record must never be restored as an ordinary tab.
+    if (state.isIncognito === true) continue;
     const existing = tabStates.get(state.tabId);
     if (!existing || (state.updatedAt > existing.updatedAt)) {
       tabStates.set(state.tabId, state);
@@ -89,9 +94,7 @@ export async function hydrateFromSession(): Promise<void> {
     if (state.navigationGeneration !== undefined && state.navigationGeneration > 0) {
       setTabGeneration(state.tabId, state.navigationGeneration);
     }
-    if (state.isIncognito === true) {
-      incognitoTabIds.add(state.tabId);
-    }
+
   }
 
   const baselines = await SessionStorage.getAllAuthBaselines();
@@ -103,4 +106,37 @@ export async function hydrateFromSession(): Promise<void> {
 
   // Initial maintenance sweep on SW startup/hydration
   void LocalStorage.pruneAllHistory();
+}
+
+// Serialize close/startup/alarm events. A failed attempt must not poison later retries.
+let cleanupQueue = Promise.resolve();
+export function sweepPrivateRecords(clearMemory: () => void): Promise<void> {
+  const epoch = getStorageResetEpoch();
+  const run = async (): Promise<void> => {
+    if (isStorageEpochStale(epoch)) return;
+    const area = chrome.storage?.session;
+    if (area === undefined || typeof chrome.tabs?.query !== 'function') return;
+    try {
+      const tabs = await new Promise<chrome.tabs.Tab[]>((resolve, reject) => {
+        chrome.tabs.query({}, result => {
+          if (chrome.runtime.lastError || !Array.isArray(result)) reject(new Error('Tab state unavailable'));
+          else resolve(result);
+        });
+      });
+      if (isStorageEpochStale(epoch) || tabs.some(t => t.incognito !== false)) return;
+      clearMemory();
+      await LocalStorage.deletePrivateRecords(epoch);
+      if (isStorageEpochStale(epoch)) return;
+      const marker = await area.get('privateCleanupPending');
+      if (marker['privateCleanupPending'] === true && !isStorageEpochStale(epoch)) await area.remove('privateCleanupPending');
+    } catch {
+      // No identifiers, timestamps, or error strings in the warning. Recovery does
+      // not depend on this best-effort write succeeding during an outage.
+      if (!isStorageEpochStale(epoch)) {
+        try { await area.set({ privateCleanupPending: true }); } catch { /* Retry on the next sweep. */ }
+      }
+    }
+  };
+  cleanupQueue = cleanupQueue.then(run, run);
+  return cleanupQueue;
 }

@@ -15,12 +15,14 @@
  * work is performed so the module is safe to import during SW startup.
  */
 
-import { tabStates, initLifecycle, hydrateFromSession, originAuthBaselines } from './lifecycle';
+import { PrivacyNotices } from './privacy-notices';
+import { ALERT_PREFIX, TRUST_PREFIX } from '../shared/privacy-alerts';
+import { DomPrivacyGate } from './dom-privacy';
+import { tabStates, initLifecycle, hydrateFromSession, originAuthBaselines, sweepPrivateRecords } from './lifecycle';
 import { registerCaptureListeners, captureMap, clearInFlightCaptures, inFlightRequests, incognitoTabIds, registerParamHarvester } from './capture';
 import {
   CapturePolicy,
   canCollectForTab,
-  canCollectMediaForTab,
   canCollectAnyDomForTab,
 } from './capture-policy';
 import { correlateCookies, resetInFlightCorrelationsForTesting } from './correlate';
@@ -34,10 +36,13 @@ import {
   getLeadsState,
   handleHunterProbe,
   handleVerifyLead,
+  handleAuthComparison,
   resolveScopeStatus,
   recordMediaResponseHint,
   clearMediaResponseHintsForTab,
   clearAllMediaResponseHints,
+  scopeOrClearMediaResponseHintsForRoute,
+  handleDetachMediaRelation,
 } from './leads-handler';
 import { globalMediaStore } from '../leads/store/media-store';
 import {
@@ -47,9 +52,21 @@ import {
 } from './credential-flow';
 import { detectHeaderLeads } from '../leads/detectors/f6-headers';
 import { detectParamLeads } from '../leads/detectors/f5-params';
-import { getReconMemory, clearReconMemory, globalLeadStore, clearHunterLedger } from '../leads';
+import { getReconMemory, clearReconMemory, globalLeadStore, getHunterLedger, clearHunterLedger } from '../leads';
+import { normalizeLeadFamily } from '../leads/types';
+import { planActiveProbe } from '../leads/verify/active';
 if (typeof self !== 'undefined') {
-  (self as unknown as { __globalLeadStore: typeof globalLeadStore }).__globalLeadStore = globalLeadStore;
+  const swSelf = self as unknown as {
+    __globalLeadStore?: typeof globalLeadStore;
+    __getHunterLedger?: typeof getHunterLedger;
+    __clearHunterLedger?: typeof clearHunterLedger;
+    __verifyLeadWithCurrentSettings?: (leadId: string, confirmedByUser?: boolean) => ReturnType<typeof handleVerifyLead>;
+  };
+  swSelf.__globalLeadStore = globalLeadStore;
+  swSelf.__getHunterLedger = getHunterLedger;
+  swSelf.__clearHunterLedger = clearHunterLedger;
+  swSelf.__verifyLeadWithCurrentSettings = (leadId: string, confirmedByUser = false) =>
+    handleVerifyLead(leadId, currentSettings, confirmedByUser, (() => { const l = globalLeadStore.getLead(leadId); const p = l ? planActiveProbe(l) : undefined; return p ? { capability: p.capability, targetUrl: p.targetUrl, maxRequests: p.maxRequests, method: p.method, ...(p.testOrigins !== undefined ? { testOrigins: p.testOrigins } : {}), ...(p.probePaths !== undefined ? { probePaths: p.probePaths } : {}), ...(p.requestBody !== undefined && p.requestBody.length > 0 ? { requestBody: p.requestBody } : {}), credentials: p.credentials, redirect: p.redirect } : undefined; })());
 }
 import { runRules, runApiRules } from '../rules/engine';
 import { ScopeEngine } from '../shared/scope/engine';
@@ -74,9 +91,16 @@ import {
 } from '../shared/storage';
 import { PortRegistry, portSend, type DomLeadsCollectedMessage, type MainWorldLeadsEventMessage, type LeadStateUpdateMessage } from '../shared/messaging';
 import { BroadcastCoalescer, WriteBatcher } from '../shared/coalescer';
+import { updateDispositions, purgeExpiredDispositionsOnStartup } from '../shared/reporting/disposition';
+import { globalEphemeralSnapshotBuffer } from '../shared/reporting/feature-snapshot';
 import { TriageStore } from '../shared/reporting/triage-store';
-import { maskSecret, maskLocation } from '../leads/sieve/mask';
+import { maskSecret, maskLocation, sha256Hex } from '../leads/sieve/mask';
 import { redactAllSecrets } from '../shared/reporting/report-builder';
+import { readExplanation } from '../leads/explanation';
+import { devToolsResourceScope } from '../shared/devtools-scope';
+import type { DevToolsPolicySnapshot } from '../shared/messaging';
+import { hasAllSitesCoverage, isBroadGrant, normalizePermissionOrigin } from './permissions';
+import { normalizeScopeTarget } from '../shared/scope/normalize';
 import {
   reconcilePermissionsOnRemoved,
   reconcilePermissionsOnStartup,
@@ -87,8 +111,10 @@ import {
   POPUP_PORT_NAME,
   SIDEPANEL_PORT_NAME,
   DEFAULT_SETTINGS,
+  REVIEW_DATA_KEY,
+  STORAGE_KEYS,
 } from '../shared/constants';
-import { SettingsService, settingsTransitionPipeline } from '../shared/settings';
+import { SettingsService, settingsTransitionPipeline, migrateSettings, withSettingsCommitLock } from '../shared/settings';
 import type {
   TabState,
   Grade,
@@ -117,6 +143,11 @@ export { tabGenerations, getTabGeneration, incrementTabGeneration, setTabGenerat
 import { tabGenerations, getTabGeneration, incrementTabGeneration, clearTabGenerations } from './generations';
 
 globalLeadStore.setTabGenerationResolver(getTabGeneration);
+globalLeadStore.setSourceResolver((tabId, generation) => {
+  const page = tabStates.get(tabId);
+  return page?.navigationGeneration === generation && page.isIncognito === false &&
+    !incognitoTabIds.has(tabId) ? page.origin : undefined;
+});
 
 // ---------------------------------------------------------------------------
 // Per-tab ordered reducer action queue
@@ -256,11 +287,12 @@ export function pruneTransientStructures(now: number = Date.now()): void {
 
 const portRegistry = new PortRegistry();
 const broadcastCoalescer = new BroadcastCoalescer<TabState>(
-  (tabId, state) => portRegistry.broadcast(tabId, { type: 'TAB_STATE_UPDATE', state }),
+  (tabId, state) => { if (state.isIncognito === false && !incognitoTabIds.has(tabId)) portRegistry.broadcast(tabId, { type: 'TAB_STATE_UPDATE', state }); },
   100,
 );
 export const writeBatcher = new WriteBatcher(2);
 export const badgeTrackedTabs = new Set<number>();
+const privacyNotices = new PrivacyNotices(tabId => setBadgeForTab(tabId, tabStates.get(tabId)?.grade ?? '?'));
 
 const pendingServiceWorkerReports = new Map<number, {
   status: 'controlled' | 'not-controlled';
@@ -280,6 +312,8 @@ export const settingsReady = SettingsService.whenReady().then(async (s) => {
 });
 SettingsService.onSettingsChanged((s) => {
   currentSettings = s;
+  if (s.monitoringMode === 'off') privacyNotices.stopAll();
+  else privacyNotices.recheck();
   if (s.mediaDetectionEnabled === false || s.monitoringMode === 'off') {
     globalMediaStore.clearAll();
   }
@@ -297,7 +331,7 @@ export const sessionHydrationReady = new Promise<void>((resolve) => {
 
 // Shared startup barrier: both settings and session hydration must resolve.
 // Fail-closed while pending. Never uses keepalive alarms.
-export const startupReady = Promise.all([settingsReady, sessionHydrationReady]).then(async () => {
+export const startupReady = Promise.all([settingsReady, sessionHydrationReady, globalLeadStore.init()]).then(async () => {
   try {
     const tabs = await new Promise<chrome.tabs.Tab[]>((resolve) => {
       chrome.tabs.query({}, (res) => resolve(res ?? []));
@@ -342,7 +376,7 @@ export async function resolveTabPrivacy(tabId: number): Promise<boolean | undefi
       if (typeof chrome !== 'undefined' && chrome.tabs !== undefined && typeof chrome.tabs.get === 'function') {
         const tab = await chrome.tabs.get(tabId);
         if (tab?.incognito === true) {
-          incognitoTabIds.add(tabId);
+          incognitoTabIds.add(tabId); clearMediaResponseHintsForTab(tabId); globalEphemeralSnapshotBuffer.clearTab(tabId); globalLeadStore.clearTabAssociations(tabId); globalMediaStore.clearTab(tabId); broadcastCoalescer.clear(tabId);
           return true;
         } else if (tab?.incognito === false) {
           return false;
@@ -523,7 +557,7 @@ function recomputeTabState(
   writeBatcher.schedule(tabId, () => {
     if (actionEpoch !== undefined && currentResetEpoch !== actionEpoch) return Promise.resolve();
     if (CapturePolicy.getSnapshot().mode === 'off') return Promise.resolve();
-    return SessionStorage.setTabState(state, actionEpoch);
+    return (state.isIncognito === false && !incognitoTabIds.has(tabId)) ? SessionStorage.setTabState(state, actionEpoch) : SessionStorage.removeTabState(tabId, actionEpoch).catch(() => undefined);
   });
 
   const isIncognito = state.isIncognito === true || incognitoTabIds.has(tabId);
@@ -595,7 +629,7 @@ function recomputeTabState(
   }
 
   setBadgeForTab(tabId, state.grade);
-  broadcastCoalescer.push(tabId, state);
+  if (isPositivelyRegular) { broadcastCoalescer.push(tabId, state); } else { broadcastCoalescer.clear(tabId); }
 }
 
 // ---------------------------------------------------------------------------
@@ -618,8 +652,9 @@ function setBadgeForTab(tabId: number, grade: Grade | '?'): void {
   if (!Number.isInteger(tabId) || tabId < 0) return;
 
   badgeTrackedTabs.add(tabId);
-  const color = BADGE_COLORS[grade];
-  const text = grade === '?' ? '?' : grade;
+  const attention = privacyNotices.attention.has(tabId);
+  const color = attention ? '#A54108' : BADGE_COLORS[grade];
+  const text = attention ? (grade === '?' ? '!' : grade + '!') : grade;
   chrome.action.setBadgeText({ text, tabId }).catch(() => undefined);
   chrome.action.setBadgeBackgroundColor({ color, tabId }).catch(() => undefined);
 }
@@ -673,8 +708,9 @@ settingsTransitionPipeline.registerHooks({
     const epoch = currentResetEpoch;
     for (const [tabId, state] of Array.from(tabStates.entries())) {
       recomputeTabState(tabId, state, epoch, next);
-      writeBatcher.schedule(tabId, () => SessionStorage.setTabState(state, epoch).catch(() => undefined));
-      broadcastCoalescer.push(tabId, state);
+      if (typeof next.activeScopeProfileId === 'string' && next.activeScopeProfileId.length > 0 && state.scopeStatus !== 'in-scope') { tabStates.delete(tabId); globalLeadStore.clearTabAssociations(tabId); globalMediaStore.clearTab(tabId); clearMediaResponseHintsForTab(tabId); globalEphemeralSnapshotBuffer.clearTab(tabId); void SessionStorage.removeTabState(tabId, epoch).catch(() => undefined); portRegistry.broadcast(tabId, { type: 'STATE_RESPONSE', state: null }); continue; }
+      writeBatcher.schedule(tabId, () => ((state.isIncognito === false && !incognitoTabIds.has(tabId)) ? SessionStorage.setTabState(state, epoch) : SessionStorage.removeTabState(tabId, epoch)).catch(() => undefined));
+      if (state.isIncognito === false && !incognitoTabIds.has(tabId)) { broadcastCoalescer.push(tabId, state); } else { broadcastCoalescer.clear(tabId); }
     }
   },
   onModeChange: async (_prevMode, newMode) => {
@@ -683,6 +719,8 @@ settingsTransitionPipeline.registerHooks({
       onCredentialLivenessDisabled();
       // 1. Immediately clear in-flight WebRequest captures (synchronous gate flip)
       clearInFlightCaptures();
+      clearAllMediaResponseHints(); globalEphemeralSnapshotBuffer.clearAll();
+      globalMediaStore.clearAll();
 
       // 2. Clear in-memory tab state and pending reports
       const activeTabIds = Array.from(tabStates.keys());
@@ -738,7 +776,7 @@ function pushLedgerEntry(state: TabState, entry: CoverageLedgerEntry): void {
 
 export function recordThirdPartyBlocked(tabId: number, url: string): void {
   const state = tabStates.get(tabId);
-  if (state === undefined || !state.monitoredByUser) return;
+  if (state === undefined || !state.monitoredByUser || state.isIncognito === true || incognitoTabIds.has(tabId)) return;
 
   const targetOrigin = originFromUrl(url);
   if (targetOrigin === null || targetOrigin === '' || targetOrigin === state.origin) return;
@@ -753,8 +791,8 @@ export function recordThirdPartyBlocked(tabId: number, url: string): void {
   state.coverage.blindSpots = computeBlindSpots(state.coverage);
   state.updatedAt = Date.now();
 
-  writeBatcher.schedule(tabId, () => SessionStorage.setTabState(state, currentResetEpoch));
-  portRegistry.broadcast(tabId, {
+  if (state.isIncognito === false && !incognitoTabIds.has(tabId)) { writeBatcher.schedule(tabId, () => SessionStorage.setTabState(state, currentResetEpoch)); } else { writeBatcher.schedule(tabId, () => SessionStorage.removeTabState(tabId, currentResetEpoch).catch(() => undefined)); }
+  if (state.isIncognito === false && !incognitoTabIds.has(tabId)) portRegistry.broadcast(tabId, {
     type: 'TAB_STATE_UPDATE',
     state,
   });
@@ -840,7 +878,7 @@ export async function onHopComplete(
     await startupReady;
 
     if (currentResetEpoch !== actionEpoch || CapturePolicy.getSnapshot().mode === 'off') return;
-    if (getTabGeneration(tabId) !== targetGen) return;
+    if (getTabGeneration(tabId) !== targetGen || !(await CapturePolicy.isAllowed(hop.url)) || currentResetEpoch !== actionEpoch || CapturePolicy.getSnapshot().mode === 'off') return;
 
     // 1. Retrieve or initialise tab state.
     const state = tabStates.get(tabId) ?? createDefaultTabState(tabId, hop.url);
@@ -876,7 +914,7 @@ export async function onHopComplete(
       }
       if (captureCheck.reason === 'restricted-url') {
         state.coverage.isRestricted = true;
-        tabStates.set(tabId, state);
+        if (state.isIncognito === false && !incognitoTabIds.has(tabId)) tabStates.set(tabId, state);
         setBadgeForTab(tabId, '?');
         return;
       }
@@ -936,8 +974,13 @@ export async function onHopComplete(
     );
     state.captureFindings = [...captureFindingMap.values()];
 
+    // Bind the first response to its page before indexing any rows. A navigation may
+    // have replaced the document while cookie correlation was pending.
+    if (getTabGeneration(tabId) !== targetGen || !(await CapturePolicy.isAllowed(hop.url)) || currentResetEpoch !== actionEpoch || CapturePolicy.getSnapshot().mode === 'off') return;
+    tabStates.set(tabId, state);
+
     // 5b. Lead Radar detection for response headers and query parameters
-    if (currentSettings.leadsEnabled === true && state.isIncognito !== true && !incognitoTabIds.has(tabId)) {
+    if (currentSettings.leadsEnabled === true && state.isIncognito === false && !incognitoTabIds.has(tabId)) {
       const scopeStatus = resolveScopeStatus(hop.url, currentSettings);
       const headerLeads = detectHeaderLeads(hop.headers, hop.url, state.origin, scopeStatus);
       for (const lead of headerLeads) {
@@ -974,13 +1017,17 @@ chrome.webNavigation.onBeforeNavigate.addListener(
     // Check tab incognito status
     void resolveTabPrivacy(tabId);
 
+    domPrivacy.invalidate(tabId);
+    privacyNotices.clear(tabId);
     incrementTabGeneration(tabId);
+    // Navigation already advances the affected tab's generation. Other tabs keep their policy.
+    for (const port of devToolsPorts) {
+      try { port.postMessage({ navigatingTab: tabId }); } catch { devToolsPorts.delete(port); }
+    }
     tabActionQueue.clearTab(tabId);
     globalLeadStore.clearTabAssociations(tabId);
-  globalMediaStore.clearTab(tabId);
-  clearMediaResponseHintsForTab(tabId);
     globalMediaStore.clearTab(tabId);
-    clearMediaResponseHintsForTab(tabId);
+    clearMediaResponseHintsForTab(tabId); globalEphemeralSnapshotBuffer.clearTab(tabId);
 
     broadcastCoalescer.clear(tabId);
     writeBatcher.clear(tabId);
@@ -1006,7 +1053,19 @@ chrome.webNavigation.onBeforeNavigate.addListener(
   },
 );
 
+// Recover existing notices after MV3 worker suspension without granting new access.
+void startupReady.then(async () => {
+  const session = await chrome.storage.session.get(null);
+  for (const key of Object.keys(session)) {
+    if (!key.startsWith(ALERT_PREFIX)) continue;
+    const id = Number(key.slice(ALERT_PREFIX.length));
+    if (Number.isSafeInteger(id) && id >= 0) privacyNotices.refresh(id);
+  }
+}).catch(() => undefined);
+
 registerPageSignalInjection((tabId, url) => {
+  if (!incognitoTabIds.has(tabId) && !isRestrictedUrl(url)) privacyNotices.refresh(tabId, true);
+  globalEphemeralSnapshotBuffer.clearTab(tabId);
   if (
     (currentSettings.leadsEnabled === true || currentSettings.mediaDetectionEnabled !== false) &&
     !incognitoTabIds.has(tabId) &&
@@ -1102,6 +1161,10 @@ if (typeof chrome.webNavigation?.onCompleted?.addListener === 'function') {
 
 if (typeof chrome.webNavigation?.onHistoryStateUpdated?.addListener === 'function') {
   chrome.webNavigation.onHistoryStateUpdated.addListener((details): void => {
+    domPrivacy.invalidate(details.tabId);
+    if (details.frameId === 0) globalEphemeralSnapshotBuffer.clearTab(details.tabId);
+    if (details.frameId === 0 && !incognitoTabIds.has(details.tabId)) privacyNotices.refresh(details.tabId, true);
+    scopeOrClearMediaResponseHintsForRoute(details.tabId, originFromUrl(details.url) ?? '');
     if (canCollectAnyDomForTab(details.tabId, details.url, { settings: currentSettings })) {
       injectLeadsCollectors(details.tabId, details.url);
     }
@@ -1180,14 +1243,16 @@ chrome.cookies.onChanged.addListener(
 // Tab cleanup
 // ---------------------------------------------------------------------------
 
-chrome.tabs.onRemoved.addListener((tabId: number): void => {
+chrome.tabs.onCreated?.addListener((tab: chrome.tabs.Tab): void => { if (tab.id !== undefined && tab.incognito) incognitoTabIds.add(tab.id); }); chrome.tabs.onRemoved.addListener((tabId: number): void => {
   broadcastCoalescer.flushNow(tabId);
   writeBatcher.flushNow(tabId);
+  domPrivacy.invalidate(tabId);
+  privacyNotices.clear(tabId, false, true);
   tabGenerations.delete(tabId);
   tabActionQueue.clearTab(tabId);
   globalLeadStore.clearTabAssociations(tabId);
   globalMediaStore.clearTab(tabId);
-  clearMediaResponseHintsForTab(tabId);
+  clearMediaResponseHintsForTab(tabId); globalEphemeralSnapshotBuffer.clearTab(tabId);
   const tabOrigin = tabStates.get(tabId)?.origin;
   tabStates.delete(tabId);
   pendingServiceWorkerReports.delete(tabId);
@@ -1220,39 +1285,124 @@ chrome.tabs.onRemoved.addListener((tabId: number): void => {
   const wasIncognito = incognitoTabIds.has(tabId);
   incognitoTabIds.delete(tabId);
 
-  if (wasIncognito) {
-    void new Promise<chrome.tabs.Tab[]>((resolve) => {
-      chrome.tabs.query({}, (res) => resolve(res ?? []));
-    }).then((tabs) => {
-      const incognitoTabs = tabs.filter(t => t.incognito);
-      if (incognitoTabs.length === 0) {
-        void clearIncognitoSessionRecords();
-      }
-    }).catch(() => undefined);
-  }
+  if (wasIncognito) retryPrivateCleanup();
 });
 
-async function clearIncognitoSessionRecords(): Promise<void> {
-  try {
+function retryPrivateCleanup(): void {
+  void sweepPrivateRecords(() => {
     globalMediaStore.clearIncognitoDismissals();
-    await TriageStore.clearAll({ isIncognitoOnly: true });
-    const all = await chrome.storage.session.get(null);
-    const toRemove = Object.entries(all)
-      .filter(([k, v]) => k.startsWith('tab:') && typeof v === 'object' && v !== null && (v as { isIncognito?: boolean }).isIncognito === true)
-      .map(([k]) => k);
-    if (toRemove.length > 0) {
-      await chrome.storage.session.remove(toRemove);
-    }
-  } catch {
-    // Ignore storage errors
-  }
+    void TriageStore.clearAll({ isIncognitoOnly: true }).catch(() => undefined);
+  });
 }
 
 // ---------------------------------------------------------------------------
 // Port connections (popup / sidepanel)
 // ---------------------------------------------------------------------------
 
+// The worker nonce prevents an old panel from using a snapshot after worker restart.
+const domPrivacy = new DomPrivacyGate(() => currentSettings);
+chrome.webNavigation.onReferenceFragmentUpdated?.addListener(details => {
+  domPrivacy.invalidate(details.tabId);
+  if (details.frameId === 0) globalEphemeralSnapshotBuffer.clearTab(details.tabId);
+});
+const devToolsWorkerId = crypto.randomUUID();
+let devToolsRevision = 0;
+const devToolsPorts = new Set<chrome.runtime.Port>();
+function invalidateDevToolsPolicy(): void {
+  domPrivacy.invalidate();
+  devToolsRevision++;
+  for (const port of devToolsPorts) {
+    try { port.postMessage('refresh'); } catch { devToolsPorts.delete(port); }
+  }
+}
+chrome.permissions?.onAdded?.addListener(invalidateDevToolsPolicy);
+chrome.permissions?.onRemoved?.addListener(invalidateDevToolsPolicy);
+chrome.permissions?.onAdded?.addListener(() => privacyNotices.recheck());
+chrome.permissions?.onRemoved?.addListener(() => privacyNotices.recheck());
+// Only a successful dataset read/write can grant consent. General settings
+// imports must never turn on collection. Replacing the token cancels pending reads.
+let featureConsent: symbol | undefined;
+function setFeatureConsent(enabled: boolean): void {
+  if (enabled) featureConsent ??= Symbol();
+  else {
+    featureConsent = undefined;
+    globalEphemeralSnapshotBuffer.clearAll();
+  }
+}
+
+chrome.storage?.onChanged?.addListener((changes, area) => {
+  if (area === 'session') {
+    for (const key of Object.keys(changes)) {
+      if (key.startsWith(TRUST_PREFIX)) privacyNotices.recheck(key.slice(TRUST_PREFIX.length));
+    }
+  }
+  if (area === 'local' && REVIEW_DATA_KEY in changes) {
+    const value = changes[REVIEW_DATA_KEY]?.newValue as { enabled?: boolean; featuresEnabled?: boolean } | undefined;
+    if (value?.enabled !== true || value.featuresEnabled !== true) setFeatureConsent(false);
+  }
+  if (area === 'local' && 'settings' in changes) invalidateDevToolsPolicy();
+});
+
+function isDevToolsPanel(sender?: chrome.runtime.MessageSender): boolean {
+  return isExtensionInternalSender(sender) && sender?.tab === undefined &&
+    typeof sender?.url === 'string' && sender.url === chrome.runtime.getURL('src/devtools/panel.html') &&
+    chrome.extension?.inIncognitoContext !== true;
+}
+
+async function currentDevToolsSnapshot(tabId: number): Promise<DevToolsPolicySnapshot | null> {
+  if (!Number.isInteger(tabId) || tabId < 0) return null;
+  const revision = devToolsRevision;
+  const generation = getTabGeneration(tabId);
+  const [tab, grants, stored] = await Promise.all([
+    chrome.tabs.get(tabId), chrome.permissions.getAll(), chrome.storage.local.get('settings'),
+  ]);
+  if (tab.id !== tabId || revision !== devToolsRevision || generation !== getTabGeneration(tabId) ||
+      typeof tab.url !== 'string' || tab.incognito !== false || incognitoTabIds.has(tabId) || isRestrictedUrl(tab.url)) return null;
+  const origin = originFromUrl(tab.url);
+  if (origin === null || typeof stored.settings !== 'object' || stored.settings === null) return null;
+  const settings = migrateSettings(stored.settings);
+  const profileId = settings.activeScopeProfileId;
+  const profile = settings.scopeProfiles?.find(item => item.id === profileId);
+  const raw = stored.settings as Partial<SettingsV2>;
+  if (raw.leadsEnabled !== true || raw.monitoringMode !== settings.monitoringMode ||
+      (raw.activeScopeProfileId != null && raw.activeScopeProfileId !== profileId)) return null;
+  const original = Array.isArray(raw.scopeProfiles) ? raw.scopeProfiles.find(item => item?.id === profileId) : undefined;
+  const rules = profile?.rules ?? [];
+  const valid = !!profile && rules.length > 0 && Array.isArray(original?.rules) &&
+    rules.length === original.rules.length && rules.every(rule => {
+      // ScopeEngine supports host, scheme and port patterns. Reject path rules rather than widening them.
+      const hostPattern = rule.pattern.replace(/^https?:\/\//i, '');
+      if (/[\s/?#@]/.test(hostPattern) || hostPattern.replace(/^\*\./, '').includes('*')) return false;
+      normalizeScopeTarget(rule.pattern);
+      return true;
+    });
+  const patterns = grants.origins ?? [];
+  const grantedOrigins = patterns.filter(pattern => !isBroadGrant(pattern) && pattern.endsWith('/*'))
+    .map(normalizePermissionOrigin).sort();
+  const broadGrantActive = settings.monitoringMode === 'all-sites' ? hasAllSitesCoverage(patterns) : patterns.some(isBroadGrant);
+  const snapshot: DevToolsPolicySnapshot = {
+    tabId, tabOrigin: origin, navigationGeneration: generation, policyRevision: revision, stamp: '',
+    settingsRevision: sha256Hex(JSON.stringify([settings.monitoringMode, settings.leadsEnabled])),
+    profileRevision: sha256Hex(JSON.stringify([profileId, rules.map(rule => [rule.type, rule.pattern])])),
+    permissionRevision: sha256Hex(JSON.stringify([broadGrantActive, grantedOrigins])),
+    monitoringMode: settings.monitoringMode, broadGrantActive, grantedOrigins,
+    profileStatus: typeof profileId === 'string' && profileId.length > 0 ? (valid ? 'profile-valid' : 'profile-unresolved') : 'profile-not-configured',
+    scopeRules: valid ? rules.map(({ pattern, type }) => ({ pattern, type })) : [],
+    isIncognito: false, isRestricted: false, pageCaptureAllowed: settings.leadsEnabled === true,
+  };
+  snapshot.pageCaptureAllowed = devToolsResourceScope(snapshot, tab.url) !== null;
+  snapshot.stamp = sha256Hex(JSON.stringify([devToolsWorkerId, snapshot]));
+  return snapshot;
+}
+
 chrome.runtime.onConnect.addListener((port: chrome.runtime.Port): void => {
+  if (port.name === 'aculyx-devtools-policy') {
+    if (!isDevToolsPanel(port.sender)) { port.disconnect(); return; }
+    devToolsPorts.add(port);
+    port.onDisconnect.addListener(() => devToolsPorts.delete(port));
+    port.postMessage('refresh');
+    return;
+  }
   const isPopup = port.name === POPUP_PORT_NAME;
   const isSidePanel = port.name === SIDEPANEL_PORT_NAME;
 
@@ -1336,10 +1486,15 @@ function isContentScriptSender(sender?: chrome.runtime.MessageSender): boolean {
 // ---------------------------------------------------------------------------
 
 export async function executeResetAllData(): Promise<void> {
+  // Capture synchronous prior resetGeneration and flip every fail-closed gate BEFORE any await.
+  const priorResetGen = currentSettings.resetGeneration ?? 0;
+  let nextResetGen = priorResetGen + 1;
   // Invalidate any in-flight queued actions immediately:
+  domPrivacy.invalidate();
+  setFeatureConsent(false);
   currentResetEpoch = incrementStorageResetEpoch();
   // Synchronously switch CapturePolicy snapshot to 'off' FIRST before any async deletion:
-  (CapturePolicy as CapturePolicyWithUpdate).updateSnapshot({ ...DEFAULT_SETTINGS, monitoringMode: 'off' }, []);
+  (CapturePolicy as CapturePolicyWithUpdate).updateSnapshot({ ...DEFAULT_SETTINGS, monitoringMode: 'off', resetGeneration: nextResetGen }, []);
   clearGraphDebounceTimers();
   writeBatcher.clearAll();
   broadcastCoalescer.clearAll();
@@ -1351,23 +1506,37 @@ export async function executeResetAllData(): Promise<void> {
   inFlightRequests.clear();
   incognitoTabIds.clear();
   resetInFlightCorrelationsForTesting();
+  privacyNotices.stopAll();
   clearTabGenerations();
 
   // Clear Lead Radar in-memory caches and persistent session/local stores
   globalLeadStore.clearAll();
   globalMediaStore.clearAll();
-  await globalMediaStore.clearAllDismissals();
-  clearAllMediaResponseHints();
+
+  // Read persisted resetGeneration after synchronous invalidation so restarts stay monotonic.
+  try {
+    const raw = await chrome.storage.local.get(STORAGE_KEYS.SETTINGS);
+    const storedGen = (raw[STORAGE_KEYS.SETTINGS] as { resetGeneration?: unknown } | undefined)?.resetGeneration;
+    if (typeof storedGen === 'number' && Number.isSafeInteger(storedGen) && storedGen >= nextResetGen) {
+      nextResetGen = storedGen + 1;
+      (CapturePolicy as CapturePolicyWithUpdate).updateSnapshot({ ...DEFAULT_SETTINGS, monitoringMode: 'off', resetGeneration: nextResetGen }, []);
+    }
+  } catch {}
+  await Promise.all([globalLeadStore.flushSession(), globalMediaStore.clearAllDismissals()]);
+  clearAllMediaResponseHints(); globalEphemeralSnapshotBuffer.clearAll();
   await clearReconMemory();
   clearHunterLedger();
+  await updateDispositions({ type: 'REVIEW_DATA', action: 'disable' });
   await TriageStore.clearAll();
 
   await clearBadgesOnAllTabs();
-  await LocalStorage.resetAllData({ skipEpochIncrement: true });
-  currentSettings = { ...DEFAULT_SETTINGS, monitoringMode: 'off' };
-  currentResetEpoch = getStorageResetEpoch();
-  await SettingsService.updateSettings(currentSettings, currentResetEpoch);
-  currentResetEpoch = getStorageResetEpoch();
+  await withSettingsCommitLock(async () => {
+    await LocalStorage.resetAllData({ skipEpochIncrement: true });
+    currentSettings = { ...DEFAULT_SETTINGS, monitoringMode: 'off', resetGeneration: nextResetGen };
+    currentResetEpoch = getStorageResetEpoch();
+    await SettingsService.updateSettings(currentSettings, currentResetEpoch);
+    currentResetEpoch = getStorageResetEpoch();
+  });
 
   portRegistry.broadcastAll({
     type: 'SETTINGS_CHANGED',
@@ -1387,6 +1556,77 @@ chrome.runtime.onMessage.addListener(
     _sender: chrome.runtime.MessageSender,
     sendResponse: (response: ExtensionMessage) => void,
   ): boolean => {
+    if (message.type === 'SESSION_HISTORY') {
+      const deny = () => sendResponse({ type: 'SESSION_HISTORY_RESULT', ok: false });
+      const { tabId, origin } = message;
+      if (!isExtensionInternalSender(_sender) ||
+          _sender.url?.split(/[?#]/, 1)[0] !== chrome.runtime.getURL('src/sidepanel/sidepanel.html') ||
+          _sender.tab?.incognito === true || chrome.extension?.inIncognitoContext === true ||
+          !Number.isSafeInteger(tabId) || tabId < 0 || typeof origin !== 'string' ||
+          (message.action !== 'summary' && message.action !== 'clear')) {
+        deny();
+        return false;
+      }
+      const generation = getTabGeneration(tabId);
+      const epoch = currentResetEpoch;
+      const current = () => generation === getTabGeneration(tabId) && epoch === currentResetEpoch &&
+        !incognitoTabIds.has(tabId);
+      void startupReady.then(async () => {
+        const tab = await chrome.tabs.get(tabId);
+        if (!current() || tab.id !== tabId || tab.incognito !== false || typeof tab.url !== 'string' ||
+            isRestrictedUrl(tab.url) || originFromUrl(tab.url) !== origin) return deny();
+        if (message.action === 'clear' && !(await globalLeadStore.clearSessionHistory(origin, message.revision))) return deny();
+        if (!current()) return deny();
+        sendResponse({ type: 'SESSION_HISTORY_RESULT', ok: true, summary: globalLeadStore.sessionHistory(origin) });
+      }).catch(deny);
+      return true;
+    }
+
+    if (message.type === 'REVIEW_DATA') {
+      const denied = (): void => sendResponse({ type: 'REVIEW_DATA_RESULT', ok: false, enabled: false, featuresEnabled: false, count: 0 });
+      const url = _sender.url?.split(/[?#]/, 1)[0];
+      const forLead = message.action === 'record' || message.action === 'remove';
+      const allowedUrls = forLead ? [chrome.runtime.getURL('src/sidepanel/sidepanel.html')] : [chrome.runtime.getURL('src/options/options.html'), chrome.runtime.getURL('src/sidepanel/sidepanel.html')];
+      if (!isExtensionInternalSender(_sender) || url === undefined || !allowedUrls.includes(url) || _sender.tab?.incognito === true || chrome.extension?.inIncognitoContext === true) {
+        denied();
+        return false;
+      }
+      const forget = message.action === 'disable' || message.action === 'clear' || message.action === 'disable_features';
+      if (forget) setFeatureConsent(false);
+      const resetEpoch = currentResetEpoch;
+      // Verified internal extension sender and non-incognito context.
+      void updateDispositions(message, async () => {
+        if (!forLead) return undefined;
+        const gen = getTabGeneration(message.tabId);
+        const tab = await chrome.tabs.get(message.tabId);
+        if (tab.incognito !== false || typeof tab.url !== 'string' || gen !== getTabGeneration(message.tabId) || incognitoTabIds.has(message.tabId)) return undefined;
+        const origin = originFromUrl(tab.url);
+        if (origin === null) return undefined;
+        const lead = globalLeadStore.getLeadsForTab(message.tabId, origin).find(item => item.id === message.leadId) ??
+          globalMediaStore.getTabInventory(message.tabId, origin, currentSettings.mediaDetectionEnabled !== false)
+            .mediaLeads.find(item => item.id === message.leadId);
+        if (lead?.origin !== origin) return undefined;
+        return lead;
+      }, () => (message.action === 'record' && featureConsent !== undefined
+        ? globalEphemeralSnapshotBuffer.getPreReview(message.tabId, message.leadId) : undefined))
+        .then(reply => {
+          if (resetEpoch !== currentResetEpoch) return denied();
+          if (reply.ok) {
+            if (forget) setFeatureConsent(false);
+            setFeatureConsent(reply.featuresEnabled);
+            if (message.action === 'remove' || message.action === 'record') globalEphemeralSnapshotBuffer.remove(message.tabId, message.leadId);
+          }
+          sendResponse(reply);
+          // Stored changes already trigger storage.onChanged. In-memory study changes
+          // only need an invalidation, never a broadcast of private replies or exports.
+          if (reply.ok && message.action.startsWith('study_') && message.action !== 'study_status') {
+            chrome.runtime?.sendMessage?.({
+              type: 'REVIEW_DATA_SYNC', sessionRevision: reply.studyView?.sessionRevision,
+            })?.catch?.(() => undefined);
+          }
+        }).catch(denied);
+      return true;
+    }
     if (message.type === 'REQUEST_STATE') {
       if (!isExtensionInternalSender(_sender)) {
         sendResponse({ type: 'STATE_RESPONSE', state: null });
@@ -1401,8 +1641,8 @@ chrome.runtime.onMessage.addListener(
           type: 'STATE_RESPONSE',
           state: stateForTab,
         };
-        sendResponse(response);
-      });
+        sendResponse(message.protocol === 1 ? { ...response, protocol: 1 as const } : response);
+      }).catch(() => sendResponse({ type: 'STATE_RESPONSE', protocol: 1, unavailable: true, state: null }));
       return true; // Response sent asynchronously after startupReady.
     }
 
@@ -1478,6 +1718,13 @@ chrome.runtime.onMessage.addListener(
       })();
 
       return true;
+    }
+
+    if (message.type === 'PRIVACY_CHANGED') {
+      const id = _sender.tab?.id;
+      if (id !== undefined && isContentScriptSender(_sender) && _sender.frameId === 0 &&
+          _sender.tab?.incognito === false && !incognitoTabIds.has(id)) privacyNotices.refresh(id);
+      return false;
     }
 
     if (message.type === 'SERVICE_WORKER_STATUS') {
@@ -1822,58 +2069,68 @@ chrome.runtime.onMessage.addListener(
       stats: { total: 0, critical: 0, high: 0, medium: 0, low: 0, info: 0 },
     });
 
+    if (message.type === 'GET_DEVTOOLS_POLICY_SNAPSHOT') {
+      const deny = (): void => sendResponse({ type: 'GET_DEVTOOLS_POLICY_SNAPSHOT_RESPONSE', denied: true });
+      if (!isDevToolsPanel(_sender)) { deny(); return false; }
+      void currentDevToolsSnapshot(message.tabId).then(snapshot => {
+        if (snapshot === null) deny();
+        else sendResponse({ type: 'GET_DEVTOOLS_POLICY_SNAPSHOT_RESPONSE', denied: false, snapshot });
+      }).catch(deny);
+      return true;
+    }
+
     if (message.type === 'GET_COLLECTOR_GATE') {
-      if (!isContentScriptSender(_sender) || _sender.tab === undefined || typeof _sender.tab.id !== 'number') {
-        sendResponse({ type: 'GET_COLLECTOR_GATE_RESPONSE', leadsAllowed: false, mediaAllowed: false });
+      const deny = () => sendResponse({ type: 'GET_COLLECTOR_GATE_RESPONSE', leadsAllowed: false, mediaAllowed: false });
+      if (!isContentScriptSender(_sender)) {
+        deny();
         return false;
       }
-      const tabId = _sender.tab.id;
-      const tabUrl =
-        typeof _sender.tab.url === 'string' && _sender.tab.url.length > 0
-          ? _sender.tab.url
-          : (typeof message.url === 'string' ? message.url : '');
-      const opts = { settings: currentSettings, isIncognito: _sender.tab.incognito };
-      sendResponse({
-        type: 'GET_COLLECTOR_GATE_RESPONSE',
-        leadsAllowed: canCollectForTab(tabId, tabUrl, opts),
-        mediaAllowed: canCollectMediaForTab(tabId, tabUrl, opts),
+      void domPrivacy.issue(message, _sender).then(sendResponse).catch(deny);
+      return true;
+    }
+
+    if (message.type === 'RECHECK_COLLECTOR_GATE') {
+      const respond = (allowed: boolean) => sendResponse({
+        type: 'RECHECK_COLLECTOR_GATE_RESPONSE', allowed, stage: message.stage,
+        requestId: message.approval?.requestId ?? '',
       });
+      if (!isContentScriptSender(_sender)) {
+        respond(false);
+        return false;
+      }
+      void domPrivacy.recheck(message, _sender).then(respond).catch(() => respond(false));
+      return true;
+    }
+
+    if (message.type === 'GET_DEVTOOLS_CAPTURE_GATE') {
+      // Panels predating the revision-bound protocol must reload before capturing.
+      sendResponse({ type: 'GET_DEVTOOLS_CAPTURE_GATE_RESPONSE', allowed: false });
       return false;
     }
 
     if (message.type === 'DOM_LEADS_COLLECTED') {
-      // 1. Sender validation: MUST come from a web page tab content script
-      if (!isContentScriptSender(_sender) || _sender.tab === undefined || typeof _sender.tab.id !== 'number') {
-        sendResponse(emptyDenialLeadsState());
+      const deny = () => sendResponse(emptyDenialLeadsState());
+      if (!isContentScriptSender(_sender)) {
+        deny();
         return false;
       }
-      const tabId = _sender.tab.id;
-      const tabUrl = typeof _sender.tab.url === 'string' && _sender.tab.url.length > 0 ? _sender.tab.url : message.url;
-
-      // 2. Authoritative monitoring & capture policy gate: Fail closed if Off, not permitted, out of scope, or stale
-      if (!canCollectAnyDomForTab(tabId, tabUrl, {
-        settings: currentSettings,
-        generation: message.generation,
-        isIncognito: _sender.tab.incognito,
-      })) {
-        sendResponse(emptyDenialLeadsState(tabId, message.origin));
-        return false;
-      }
-
-      // 3. Derive trusted tab context from browser sender state
-      const safeOrigin = originFromUrl(tabUrl) ?? message.origin;
-      const validatedMessage: DomLeadsCollectedMessage = {
-        ...message,
-        tabId,
-        isIncognito: _sender.tab.incognito === true || incognitoTabIds.has(tabId),
-        url: tabUrl,
-        origin: safeOrigin,
-      };
-      void handleDomLeadsCollected(validatedMessage, currentSettings).then((leadState) => {
-        portRegistry.broadcast(tabId, leadState);
-        portRegistry.broadcastAll(leadState);
-        sendResponse(leadState);
-      });
+      void domPrivacy.consume(message, _sender).then(async permit => {
+        if (!permit || typeof _sender.tab?.url !== 'string') { deny(); return; }
+        const { grant, valid, finish } = permit;
+        try {
+          if (!valid()) { deny(); return; }
+          const validatedMessage: DomLeadsCollectedMessage = {
+            ...message, tabId: grant.tabId, isIncognito: false, url: _sender.tab.url, origin: grant.origin,
+          };
+          const state = await handleDomLeadsCollected(validatedMessage, grant.settings, valid);
+          if (!valid()) { deny(); return; }
+          portRegistry.broadcast(grant.tabId, state);
+          // The collector only needs an acknowledgement, never the tab's saved evidence.
+          sendResponse({ type: 'COLLECTION_RECEIVED' });
+        } finally {
+          finish();
+        }
+      }).catch(deny);
       return true;
     }
 
@@ -1910,24 +2167,18 @@ chrome.runtime.onMessage.addListener(
       };
       const leadState = handleMainWorldEvent(validatedMessage, currentSettings);
       portRegistry.broadcast(tabId, leadState);
-      portRegistry.broadcastAll(leadState);
-      sendResponse(leadState);
+      sendResponse({ type: 'COLLECTION_RECEIVED' });
       return false;
     }
 
-    if (message.type === 'DEVTOOLS_LEADS_COLLECTED') {
-      // 1. Feature toggle check
-      if (currentSettings.leadsEnabled !== true) {
-        sendResponse(emptyDenialLeadsState(message.tabId));
-        return false;
-      }
-      // 2. Sender validation: must come from internal extension page (DevTools panel), not content scripts
-      if (!isExtensionInternalSender(_sender) || _sender.tab !== undefined) {
+    if (message.type === 'DEVTOOLS_LEADS_COLLECTED' || message.type === 'VALIDATE_DEVTOOLS_SUBMISSION') {
+      // Only the network panel may submit S4 evidence.
+      if (!isDevToolsPanel(_sender)) {
         sendResponse(emptyDenialLeadsState(message.tabId));
         return false;
       }
       // 3. Payload validation
-      if (!Array.isArray(message.leads)) {
+      if (message.type === 'DEVTOOLS_LEADS_COLLECTED' && !Array.isArray(message.leads)) {
         sendResponse(emptyDenialLeadsState(message.tabId));
         return false;
       }
@@ -1937,27 +2188,26 @@ chrome.runtime.onMessage.addListener(
         return false;
       }
       const targetTabId: number = message.tabId;
-      // 5. Incognito fast-path check
-      if (incognitoTabIds.has(targetTabId)) {
+      if (typeof message.requestOrigin !== 'string') {
         sendResponse(emptyDenialLeadsState(targetTabId));
         return false;
       }
 
       void (async () => {
         try {
-          if (typeof chrome !== 'undefined' && chrome.tabs !== undefined && typeof chrome.tabs.get === 'function') {
-            try {
-              const tab = (await chrome.tabs.get(targetTabId)) as chrome.tabs.Tab | undefined;
-              if (!tab || tab.incognito === true) {
-                if (tab?.incognito === true) incognitoTabIds.add(targetTabId);
-                sendResponse(emptyDenialLeadsState(targetTabId));
-                return;
-              }
-            } catch {
-              // Tab not found or inaccessible
-              sendResponse(emptyDenialLeadsState(targetTabId));
-              return;
-            }
+          const snapshot = await currentDevToolsSnapshot(targetTabId);
+          const scope = snapshot && typeof message.resource === 'string' && message.resource.length <= 8192
+            ? devToolsResourceScope(snapshot, message.resource) : null;
+          if (!snapshot || !scope || snapshot.stamp !== message.stamp ||
+              snapshot.policyRevision !== devToolsRevision || snapshot.navigationGeneration !== getTabGeneration(targetTabId) ||
+              originFromUrl(message.resource) !== message.requestOrigin) {
+            sendResponse(emptyDenialLeadsState(targetTabId));
+            return;
+          }
+
+          if (message.type === 'VALIDATE_DEVTOOLS_SUBMISSION') {
+            sendResponse({ type: 'DEVTOOLS_SUBMISSION_READY', stamp: snapshot.stamp });
+            return;
           }
 
           const rawLeads = (message.leads as unknown[]).slice(0, 50);
@@ -1983,8 +2233,11 @@ chrome.runtime.onMessage.addListener(
             const rawEv = l.evidence as Record<string, unknown>;
             const rawLeadUrl = typeof l.url === 'string' && l.url.length > 0 ? l.url : (typeof l.origin === 'string' ? l.origin : '');
             const leadUrl = redactAllSecrets(rawLeadUrl.slice(0, 2048));
-            const recomputedScope = resolveScopeStatus(leadUrl, currentSettings);
-            if (recomputedScope === 'out-of-scope') {
+            const recomputedScope = devToolsResourceScope(snapshot, leadUrl);
+            if (
+              recomputedScope !== scope ||
+              originFromUrl(leadUrl) !== message.requestOrigin
+            ) {
               continue;
             }
             const sanitizedId = redactAllSecrets(l.id.slice(0, 128));
@@ -1999,8 +2252,9 @@ chrome.runtime.onMessage.addListener(
 
             validLeads.push({
               id: sanitizedId,
+              explain: readExplanation(l.explain, sanitizedRuleId),
               ruleId: sanitizedRuleId,
-              family: typeof l.family === 'string' ? (l.family as import('../leads/types').LeadFamily) : 'F7',
+              family: normalizeLeadFamily(l.family).family,
               tier: l.tier as import('../leads/types').EvidenceTier,
               potential: l.potential as import('../leads/types').LeadPotential,
               confidence: typeof l.confidence === 'number' && l.confidence >= 0 && l.confidence <= 1 ? l.confidence : 0.8,
@@ -2016,19 +2270,18 @@ chrome.runtime.onMessage.addListener(
               tags: Array.isArray(l.tags) ? l.tags.filter((x): x is string => typeof x === 'string').slice(0, 20).map((x) => redactAllSecrets(x.slice(0, 64))) : [],
               scopeStatus: recomputedScope,
               timestamp: typeof l.timestamp === 'number' ? l.timestamp : Date.now(),
-              origin: typeof l.origin === 'string' ? redactAllSecrets(l.origin.slice(0, 512)) : (originFromUrl(leadUrl) ?? ''),
+              origin: message.requestOrigin,
               url: leadUrl,
               sourceSensor: 'S4',
               ...(Array.isArray(l.chainIds) ? { chainIds: l.chainIds.filter((x): x is string => typeof x === 'string').slice(0, 10).map((x) => redactAllSecrets(x.slice(0, 64))) } : {}),
               ...(typeof l.remediation === 'string' ? { remediation: redactAllSecrets(l.remediation.slice(0, 1024)) } : {}),
             });
           }
-          const leadState = handleDevToolsLeads(validLeads, targetTabId);
-          if (targetTabId !== undefined) {
+          if (validLeads.length > 0) {
+            const leadState = handleDevToolsLeads(validLeads, targetTabId);
             portRegistry.broadcast(targetTabId, leadState);
           }
-          portRegistry.broadcastAll(leadState);
-          sendResponse(leadState);
+          sendResponse({ type: 'DEVTOOLS_ACCEPTED', stamp: snapshot.stamp, leads: validLeads });
         } catch {
           sendResponse(emptyDenialLeadsState(targetTabId));
         }
@@ -2037,33 +2290,40 @@ chrome.runtime.onMessage.addListener(
     }
 
     if (message.type === 'GET_LEADS_STATE') {
-      const isInternal = isExtensionInternalSender(_sender);
-      const isContent = isContentScriptSender(_sender) && _sender.tab !== undefined && typeof _sender.tab.id === 'number';
-
-      if (!isInternal && !isContent) {
+      if (!isExtensionInternalSender(_sender) || _sender.tab?.incognito === true ||
+          chrome.extension?.inIncognitoContext === true || (message.tabId === undefined && (message.origin ?? '').length === 0)) {
         sendResponse(emptyDenialLeadsState());
-        return false;
-      }
-
-      if (isContent && _sender.tab !== undefined && typeof _sender.tab.id === 'number') {
-        const senderTab = _sender.tab;
-        const senderTabId = senderTab.id ?? -1;
-        if (senderTab.incognito === true || incognitoTabIds.has(senderTabId)) {
-          sendResponse(emptyDenialLeadsState(senderTabId));
-          return false;
-        }
-        const senderOrigin = originFromUrl(senderTab.url ?? '') ?? '';
-        const leadState = getLeadsState(senderTabId, senderOrigin);
-        sendResponse(leadState);
         return false;
       }
 
       // Internal sender (popup, devtools, sidepanel, options)
       void (async () => {
-        await globalMediaStore.ensureDismissalsLoaded();
-        const leadState = getLeadsState(message.tabId, message.origin, currentSettings);
-        sendResponse(leadState);
-      })();
+        const tabId = message.tabId;
+        const generation = tabId === undefined ? undefined : getTabGeneration(tabId);
+        await Promise.all([startupReady, globalMediaStore.ensureDismissalsLoaded()]);
+        if (tabId !== undefined && (!Number.isSafeInteger(tabId) || tabId < 0 ||
+            generation !== getTabGeneration(tabId) || incognitoTabIds.has(tabId))) {
+          sendResponse(emptyDenialLeadsState());
+          return;
+        }
+        const consent = featureConsent;
+        let canRecord = false;
+        if (tabId !== undefined && consent !== undefined &&
+            _sender.url?.split(/[?#]/, 1)[0] === chrome.runtime.getURL('src/sidepanel/sidepanel.html')) {
+          const liveTab = await chrome.tabs.get(tabId).catch(() => undefined);
+          if (liveTab?.id !== tabId || liveTab.incognito !== false || incognitoTabIds.has(tabId) ||
+              typeof liveTab.url !== 'string' || generation !== getTabGeneration(tabId) || originFromUrl(liveTab.url) !== message.origin) {
+            sendResponse(emptyDenialLeadsState());
+            return;
+          }
+          canRecord = consent === featureConsent && CapturePolicy.getSnapshot().mode !== 'off';
+        }
+        const leadState = getLeadsState(tabId, message.origin, currentSettings);
+        if (tabId !== undefined && canRecord && leadState.origin === message.origin) {
+          globalEphemeralSnapshotBuffer.recordDisplay({ tabId, leads: leadState.leads, optedIn: true, isIncognito: false });
+        }
+        sendResponse(message.protocol === 1 ? { ...leadState, protocol: 1 as const } : leadState);
+      })().catch(() => sendResponse({ ...emptyDenialLeadsState(), protocol: 1 as const, unavailable: true as const }));
       return true;
     }
 
@@ -2072,11 +2332,26 @@ chrome.runtime.onMessage.addListener(
         sendResponse({ type: 'LEAD_ACTION_RESPONSE', success: false, leadId: message.leadId, error: 'Unauthorized sender' });
         return false;
       }
-      const success = handleLeadAction(message.leadId, message.action, message.triageState, message.pinned);
-      const updated = getLeadsState(undefined, message.origin, currentSettings);
-      portRegistry.broadcastAll(updated);
-      sendResponse({ type: 'LEAD_ACTION_RESPONSE', success, leadId: message.leadId });
-      return false;
+      const { tabId, leadId } = message;
+      const generation = getTabGeneration(tabId);
+      const deny = () => sendResponse({ type: 'LEAD_ACTION_RESPONSE', success: false, leadId });
+      if (!Number.isInteger(tabId) || tabId < 0) {
+        deny();
+        return false;
+      }
+      void chrome.tabs.get(tabId).then(tab => {
+        const origin = originFromUrl(tab.url ?? '');
+        if (tab.id !== tabId || tab.incognito !== false || incognitoTabIds.has(tabId) ||
+            origin === null || origin !== message.origin || generation !== getTabGeneration(tabId) ||
+            !globalLeadStore.getLeadsForTab(tabId, origin).some(row => row.id === leadId) ||
+            !handleLeadAction(leadId, message.action, message.triageState, message.pinned, message.triageReason, { tabId, generation, origin })) {
+          deny();
+          return;
+        }
+        portRegistry.broadcast(tabId, getLeadsState(tabId, origin, currentSettings));
+        sendResponse({ type: 'LEAD_ACTION_RESPONSE', success: true, leadId });
+      }).catch(deny);
+      return true;
     }
 
     if (message.type === 'MEDIA_DISMISS_ACTION') {
@@ -2084,51 +2359,9 @@ chrome.runtime.onMessage.addListener(
         sendResponse({ type: 'MEDIA_DISMISS_ACTION_RESPONSE', success: false, error: 'Unauthorized sender' });
         return false;
       }
-      void (async () => {
-        try {
-          if (message.action === 'clear_all') {
-            await globalMediaStore.clearAllDismissals();
-          } else if (
-            message.action === 'dismiss' &&
-            typeof message.topOrigin === 'string' &&
-            message.topOrigin.length > 0 &&
-            typeof message.resourceClass === 'string' &&
-            message.resourceClass.length > 0 &&
-            typeof message.identity === 'string' &&
-            message.identity.length > 0 &&
-            typeof message.sanitizedUrl === 'string' &&
-            message.sanitizedUrl.length > 0
-          ) {
-            const dismissTabId = message.tabId;
-            const dismissIncognito = dismissTabId !== undefined
-              ? (incognitoTabIds.has(dismissTabId) || tabStates.get(dismissTabId)?.isIncognito === true)
-              : false;
-            await globalMediaStore.dismissMedia({
-              topOrigin: message.topOrigin,
-              resourceClass: message.resourceClass,
-              identity: message.identity,
-              sanitizedUrl: message.sanitizedUrl,
-              tabId: dismissTabId,
-              isIncognito: dismissIncognito,
-            });
-          } else if (
-            message.action === 'restore' &&
-            typeof message.topOrigin === 'string' &&
-            message.topOrigin.length > 0 &&
-            typeof message.resourceClass === 'string' &&
-            message.resourceClass.length > 0 &&
-            typeof message.identity === 'string' &&
-            message.identity.length > 0
-          ) {
-            await globalMediaStore.restoreMedia(message.topOrigin, message.resourceClass, message.identity, message.tabId);
-          }
-          const updated = getLeadsState(message.tabId, message.topOrigin, currentSettings);
-          portRegistry.broadcastAll(updated);
-          sendResponse({ type: 'MEDIA_DISMISS_ACTION_RESPONSE', success: true });
-        } catch (err) {
-          sendResponse({ type: 'MEDIA_DISMISS_ACTION_RESPONSE', success: false, error: String(err) });
-        }
-      })();
+      void handleMediaDismissActionMessage(message).then((response) => {
+        sendResponse(response);
+      });
       return true;
     }
 
@@ -2194,7 +2427,13 @@ chrome.runtime.onMessage.addListener(
       const targetUrl = probe !== undefined ? probe.targetUrl : '';
       const recomputedScope = resolveScopeStatus(targetUrl, currentSettings);
       const confirmedByUser = message.confirmedByUser === true;
-      void handleHunterProbe(probe, recomputedScope, currentSettings.hunterConfig, confirmedByUser).then((entry) => {
+      void handleHunterProbe(
+        probe,
+        recomputedScope,
+        currentSettings.hunterConfig,
+        confirmedByUser,
+        currentSettings.operatingMode ?? 'normal',
+      ).then((entry) => {
         sendResponse({ type: 'HUNTER_RUN_PROBE_RESPONSE', entry });
       });
       return true;
@@ -2206,8 +2445,28 @@ chrome.runtime.onMessage.addListener(
         return false;
       }
       const leadId = typeof message.leadId === 'string' ? message.leadId : '';
+      if (message.approvedPlan === undefined || typeof message.approvedPlan !== 'object' || message.approvedPlan === null) { sendResponse({ type: 'HUNTER_VERIFY_LEAD_RESPONSE', leadId, verdict: undefined }); return false; }
       void handleVerifyLead(leadId, currentSettings, message.confirmedByUser === true, message.approvedPlan).then((verdict) => {
         sendResponse({ type: 'HUNTER_VERIFY_LEAD_RESPONSE', leadId, verdict });
+      });
+      return true;
+    }
+
+    if (message.type === 'HUNTER_AUTH_COMPARE') {
+      if (!isExtensionInternalSender(_sender) || _sender.tab !== undefined) {
+        sendResponse({ type: 'HUNTER_AUTH_COMPARE_RESPONSE', result: { status: 'blocked', note: 'Unauthorized extension message sender.' } });
+        return false;
+      }
+      const input = {
+        targetUrl: typeof message.targetUrl === 'string' ? message.targetUrl : '',
+        authorizationA: typeof message.authorizationA === 'string' ? message.authorizationA : '',
+        authorizationB: typeof message.authorizationB === 'string' ? message.authorizationB : '',
+        confirmedByUser: message.confirmedByUser === true,
+      };
+      void handleAuthComparison(input, currentSettings).then((result) => {
+        sendResponse({ type: 'HUNTER_AUTH_COMPARE_RESPONSE', result });
+      }).catch(() => {
+        sendResponse({ type: 'HUNTER_AUTH_COMPARE_RESPONSE', result: { status: 'inconclusive', note: 'Comparison failed; no response contents or credentials were retained.' } });
       });
       return true;
     }
@@ -2231,12 +2490,104 @@ chrome.runtime.onMessage.addListener(
   },
 );
 
-// ---------------------------------------------------------------------------
-// Startup sequence
-// ---------------------------------------------------------------------------
+export async function resolveMediaTabPrivacy(tabId: number | undefined): Promise<boolean | undefined> {
+  if (typeof tabId !== 'number' || !Number.isInteger(tabId) || tabId < 0) {
+    return undefined;
+  }
+  if (incognitoTabIds.has(tabId) || tabStates.get(tabId)?.isIncognito === true) {
+    incognitoTabIds.add(tabId);
+    return true;
+  }
+  if (tabStates.get(tabId)?.isIncognito === false) {
+    return false;
+  }
+  const resolved = await resolveTabPrivacy(tabId);
+  if (resolved === true || incognitoTabIds.has(tabId)) {
+    incognitoTabIds.add(tabId);
+    const st = tabStates.get(tabId);
+    if (st !== undefined) {
+      st.isIncognito = true;
+    }
+    return true;
+  }
+  if (resolved === false && !incognitoTabIds.has(tabId)) {
+    return false;
+  }
+  return undefined;
+}
+
+export async function handleMediaDismissActionMessage(
+  message: {
+    action: 'dismiss' | 'restore' | 'clear_all' | 'detach_relation';
+    tabId?: number | undefined;
+    topOrigin?: string | undefined;
+    resourceClass?: string | undefined;
+    identity?: string | undefined;
+    sanitizedUrl?: string | undefined;
+  },
+): Promise<{ type: 'MEDIA_DISMISS_ACTION_RESPONSE'; success: boolean; error?: string }> {
+  try {
+    if (message.action === 'clear_all') {
+      await globalMediaStore.clearAllDismissals();
+    } else if (
+      message.action === 'dismiss' &&
+      typeof message.topOrigin === 'string' &&
+      message.topOrigin.length > 0 &&
+      typeof message.resourceClass === 'string' &&
+      message.resourceClass.length > 0 &&
+      typeof message.identity === 'string' &&
+      message.identity.length > 0 &&
+      typeof message.sanitizedUrl === 'string' &&
+      message.sanitizedUrl.length > 0
+    ) {
+      const dismissIncognito = await resolveMediaTabPrivacy(message.tabId);
+      const effectiveTabId = typeof message.tabId === 'number' && Number.isInteger(message.tabId) ? message.tabId : -1;
+      await globalMediaStore.dismissMedia({
+        topOrigin: message.topOrigin,
+        resourceClass: message.resourceClass,
+        identity: message.identity,
+        sanitizedUrl: message.sanitizedUrl,
+        tabId: effectiveTabId,
+        isIncognito: dismissIncognito,
+      });
+    } else if (
+      message.action === 'restore' &&
+      typeof message.topOrigin === 'string' &&
+      message.topOrigin.length > 0 &&
+      typeof message.resourceClass === 'string' &&
+      message.resourceClass.length > 0 &&
+      typeof message.identity === 'string' &&
+      message.identity.length > 0
+    ) {
+      const restoreIncognito = await resolveMediaTabPrivacy(message.tabId);
+      const effectiveTabId = typeof message.tabId === 'number' && Number.isInteger(message.tabId) ? message.tabId : -1;
+      await globalMediaStore.restoreMedia(
+        message.topOrigin,
+        message.resourceClass,
+        message.identity,
+        effectiveTabId,
+        restoreIncognito,
+      );
+    }
+    if (
+      message.action === 'detach_relation' &&
+      typeof message.topOrigin === 'string' &&
+      message.topOrigin.length > 0 &&
+      typeof message.identity === 'string' &&
+      message.identity.length > 0
+    ) {
+      handleDetachMediaRelation(message.tabId, message.topOrigin, message.identity);
+    }
+    const updated = getLeadsState(message.tabId, message.topOrigin, currentSettings);
+    portRegistry.broadcastAll(updated);
+    return { type: 'MEDIA_DISMISS_ACTION_RESPONSE', success: true };
+  } catch (err) {
+    return { type: 'MEDIA_DISMISS_ACTION_RESPONSE', success: false, error: String(err) };
+  }
+}
 
 // 1. Arm the periodic maintenance alarm immediately on SW startup.
-initLifecycle();
+initLifecycle(retryPrivateCleanup);
 
 // 2. Begin capturing WebRequest events synchronously to avoid missing early navigations.
 registerCaptureListeners(
@@ -2271,7 +2622,7 @@ registerCaptureListeners(
 
       if (privacyResult === true || isIncognito === true || state.isIncognito === true) {
         state.isIncognito = true;
-        incognitoTabIds.add(tabId);
+        incognitoTabIds.add(tabId); clearMediaResponseHintsForTab(tabId); globalEphemeralSnapshotBuffer.clearTab(tabId); globalLeadStore.clearTabAssociations(tabId); globalMediaStore.clearTab(tabId); broadcastCoalescer.clear(tabId);
       } else if (privacyResult === false) {
         state.isIncognito = false;
       } else {
@@ -2334,7 +2685,7 @@ registerCaptureListeners(
         notes: `${apiHop.method} ${apiHop.isThirdParty === true ? '(third-party)' : '(first-party)'}`,
       });
 
-      if (currentSettings.leadsEnabled === true && state.isIncognito !== true && !incognitoTabIds.has(tabId)) {
+      if (currentSettings.leadsEnabled === true && state.isIncognito === false && !incognitoTabIds.has(tabId)) {
         const scopeStatus = resolveScopeStatus(apiHop.url, currentSettings);
         const headerLeads = detectHeaderLeads(apiHop.headers, apiHop.url, state.origin, scopeStatus);
         for (const lead of headerLeads) {
@@ -2349,13 +2700,13 @@ registerCaptureListeners(
       state.updatedAt = Date.now();
       state.navigationGeneration = gen;
       if (currentResetEpoch !== actionEpoch || CapturePolicy.getSnapshot().mode === 'off') return;
-      void SessionStorage.setTabState(state, actionEpoch);
+      if (state.isIncognito === false && !incognitoTabIds.has(tabId)) { void SessionStorage.setTabState(state, actionEpoch); } else { void SessionStorage.removeTabState(tabId, actionEpoch).catch(() => undefined); }
 
       // Accumulate attack surface graph for API host and CORS endpoints atomically
       const isTabIncognito = state.isIncognito === true || incognitoTabIds.has(tabId);
       if (isTabIncognito) {
         state.isIncognito = true;
-        incognitoTabIds.add(tabId);
+        incognitoTabIds.add(tabId); clearMediaResponseHintsForTab(tabId); globalEphemeralSnapshotBuffer.clearTab(tabId); globalLeadStore.clearTabAssociations(tabId); globalMediaStore.clearTab(tabId); broadcastCoalescer.clear(tabId);
       }
       const isPositivelyRegular = state.isIncognito === false && !incognitoTabIds.has(tabId);
       if (isPositivelyRegular) {
@@ -2387,7 +2738,7 @@ registerCaptureListeners(
         })();
       }
 
-      portRegistry.broadcast(apiHop.tabId, {
+      if (isPositivelyRegular) portRegistry.broadcast(apiHop.tabId, {
         type: 'TAB_STATE_UPDATE',
         state,
       });
@@ -2397,7 +2748,7 @@ registerCaptureListeners(
     recordThirdPartyBlocked(tabId, url);
   },
   (tabId: number, hint): void => {
-    recordMediaResponseHint(tabId, hint);
+    recordMediaResponseHint(tabId, hint, { topOrigin: tabStates.get(tabId)?.origin, documentGeneration: getTabGeneration(tabId) + 1 });
   },
 );
 
@@ -2420,6 +2771,11 @@ void hydrateFromSession()
   })
   .finally(() => {
     resolveSessionHydration();
+    retryPrivateCleanup();
+    const epoch = currentResetEpoch;
+    void purgeExpiredDispositionsOnStartup().then(enabled => {
+      if (epoch === currentResetEpoch) setFeatureConsent(enabled);
+    });
   });
 
 if (

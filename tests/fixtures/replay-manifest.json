@@ -1,0 +1,129 @@
+{
+  "revision": "v4-header-replay-4",
+  "rulesHash": "2a07916c2f62b0ebb4c855cc8e53b4dddc6031ed40c763642840180f86b322ab",
+  "scope": "offline synthetic navigation responses",
+  "sensor": "CLI header and cookie rules",
+  "cases": [
+    {
+      "id": "hardened-navigation",
+      "source": "synthetic",
+      "fixture": "cli-sample.har",
+      "app": "header-fixtures",
+      "version": "1",
+      "url": "https://example.test/",
+      "benign": true,
+      "expected": [],
+      "sha256": "cf0d9cfd8f7c3562f838a789e02ba3faee09c1c979025078a1004436e81b2531"
+    },
+    {
+      "id": "missing-hsts",
+      "source": "synthetic",
+      "fixture": "header-hsts-missing.har",
+      "app": "header-fixtures",
+      "version": "1",
+      "url": "https://example.test/",
+      "benign": false,
+      "expected": [
+        {
+          "rule": "HSTS-001",
+          "priority": "P1",
+          "severity": "high"
+        }
+      ],
+      "sha256": "bd40585a87a39e60c1e4c918d5adbc6f822f85b4011f1b67f98b29600b6e9217"
+    },
+    {
+      "id": "missing-csp",
+      "source": "synthetic",
+      "fixture": "cli-sample.har",
+      "app": "header-fixtures",
+      "version": "1",
+      "url": "https://example.test/",
+      "benign": false,
+      "expected": [
+        {
+          "rule": "CSP-001",
+          "priority": "P1",
+          "severity": "high"
+        }
+      ],
+      "omitHeader": "content-security-policy",
+      "sha256": "cf0d9cfd8f7c3562f838a789e02ba3faee09c1c979025078a1004436e81b2531"
+    },
+    {
+      "id": "missing-referrer-policy",
+      "source": "synthetic",
+      "fixture": "cli-sample.har",
+      "app": "header-fixtures",
+      "version": "1",
+      "url": "https://example.test/",
+      "benign": false,
+      "expected": [
+        {
+          "rule": "REF-001",
+          "priority": "P2",
+          "severity": "low"
+        }
+      ],
+      "omitHeader": "referrer-policy",
+      "sha256": "cf0d9cfd8f7c3562f838a789e02ba3faee09c1c979025078a1004436e81b2531"
+    },
+    {
+      "id": "missing-nosniff",
+      "source": "synthetic",
+      "fixture": "cli-sample.har",
+      "app": "header-fixtures",
+      "version": "1",
+      "url": "https://example.test/",
+      "benign": false,
+      "expected": [
+        {
+          "rule": "XCTO-001",
+          "priority": "P2",
+          "severity": "medium"
+        }
+      ],
+      "omitHeader": "x-content-type-options",
+      "sha256": "cf0d9cfd8f7c3562f838a789e02ba3faee09c1c979025078a1004436e81b2531"
+    },
+    {
+      "id": "missing-opener-policy",
+      "source": "synthetic",
+      "fixture": "cli-sample.har",
+      "app": "header-fixtures",
+      "version": "1",
+      "url": "https://example.test/",
+      "benign": false,
+      "expected": [
+        {
+          "rule": "SUB-006",
+          "priority": "P2",
+          "severity": "medium"
+        }
+      ],
+      "omitHeader": "cross-origin-opener-policy",
+      "sha256": "cf0d9cfd8f7c3562f838a789e02ba3faee09c1c979025078a1004436e81b2531"
+    },
+    {
+      "id": "informational-resource-policy",
+      "source": "synthetic",
+      "fixture": "cli-sample.har",
+      "app": "header-fixtures",
+      "version": "1",
+      "url": "https://example.test/",
+      "benign": true,
+      "expected": [],
+      "omitHeader": "cross-origin-resource-policy",
+      "expectedInfo": [
+        "CORP-001"
+      ],
+      "sha256": "cf0d9cfd8f7c3562f838a789e02ba3faee09c1c979025078a1004436e81b2531"
+    }
+  ],
+  "mode": "passive",
+  "preparedOn": "2026-12-13",
+  "extensionVersion": "2.0.6",
+  "build": "CLI",
+  "mediaSpecVersion": "1.0",
+  "mlFeatureSchema": "1.0.0"
+}

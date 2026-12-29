@@ -12,7 +12,7 @@ import { PermissionsService, normalizePermissionOrigin } from './permissions';
 import { incognitoTabIds } from './capture';
 import { getTabGeneration } from './generations';
 import { ScopeEngine } from '../shared/scope/engine';
-import type { SettingsV2 } from '../shared/types';
+import type { ScopeProfile, SettingsV2 } from '../shared/types';
 
 export interface CapturePolicySnapshot {
   readonly ready: boolean;
@@ -20,6 +20,8 @@ export interface CapturePolicySnapshot {
   readonly mode: SettingsV2['monitoringMode'];
   readonly broadGrantActive: boolean;
   readonly grantedOrigins: Set<string>;
+  readonly activeScopeProfile?: ScopeProfile | null | undefined;
+  readonly activeScopeUnresolved?: boolean | undefined;
 }
 
 export interface CapturePolicyResult {
@@ -28,6 +30,7 @@ export interface CapturePolicyResult {
     | 'off'
     | 'broad-access-conflict'
     | 'restricted-url'
+    | 'out-of-scope'
     | 'not-permitted'
     | 'invalid-url'
     | 'settings-error'
@@ -47,6 +50,38 @@ let currentRevision = 0;
 let latestCompletedRevision = 0;
 
 /**
+ * Evaluates whether a URL satisfies the active scope profile when one is configured.
+ * When an active profile is configured, only explicitly `in-scope` targets pass
+ * (unmatched `unknown` targets and `out-of-scope` exclusions are both denied fail-closed).
+ * If `activeScopeProfileId` is configured but missing, capture fails closed.
+ */
+export function isUrlAllowedByActiveScope(
+  url: string,
+  profile: ScopeProfile | null | undefined,
+  unresolved: boolean = false,
+): boolean {
+  if (unresolved) return false;
+  if (!profile) return true;
+  const evalResult = new ScopeEngine(profile).evaluate(url);
+  return evalResult.status === 'in-scope';
+}
+
+function resolveActiveScopeFromSettings(settings: Pick<SettingsV2, 'activeScopeProfileId' | 'scopeProfiles'>): {
+  profile: ScopeProfile | null;
+  unresolved: boolean;
+} {
+  const activeId = settings.activeScopeProfileId;
+  if (typeof activeId !== 'string' || activeId.length === 0) {
+    return { profile: null, unresolved: false };
+  }
+  const profile = settings.scopeProfiles?.find((p) => p.id === activeId);
+  if (!profile) {
+    return { profile: null, unresolved: true };
+  }
+  return { profile, unresolved: false };
+}
+
+/**
  * Pure synchronous evaluation of whether traffic for a URL qualifies for capture
  * at the earliest listener boundary, using an immutable policy snapshot.
  */
@@ -57,6 +92,9 @@ export function isCaptureAllowedAtBoundary(
   if (!snapshot.ready) return false;
   if (!url || isRestrictedUrl(url)) return false;
   if (snapshot.mode === 'off') return false;
+  if (!isUrlAllowedByActiveScope(url, snapshot.activeScopeProfile, snapshot.activeScopeUnresolved === true)) {
+    return false;
+  }
 
   if (snapshot.mode === 'per-site') {
     if (snapshot.broadGrantActive) return false; // Broad conflict
@@ -117,22 +155,15 @@ function evaluateTabCollectionGate(
     if (feature === 'media' && !mediaOn) return false;
     if (feature === 'any' && !leadsOn && !mediaOn) return false;
 
-    // 4. Scope policy check
-    if (
-      typeof options.settings.activeScopeProfileId === 'string' &&
-      options.settings.activeScopeProfileId.length > 0 &&
-      options.settings.scopeProfiles !== undefined &&
-      options.settings.scopeProfiles.length > 0
-    ) {
-      const activeId = options.settings.activeScopeProfileId;
-      const profile = options.settings.scopeProfiles.find((p) => p.id === activeId);
-      if (profile) {
-        const engine = new ScopeEngine(profile);
-        const evalResult = engine.evaluate(url);
-        if (evalResult.status === 'out-of-scope') {
-          return false;
-        }
-      }
+    // 4. Scope policy check: require explicit `in-scope` whenever an active profile is selected
+    const scopeInfo = resolveActiveScopeFromSettings(options.settings);
+    if (!isUrlAllowedByActiveScope(url, scopeInfo.profile, scopeInfo.unresolved)) {
+      return false;
+    }
+  } else {
+    const snapshot = options.snapshot ?? currentSnapshot;
+    if (!isUrlAllowedByActiveScope(url, snapshot.activeScopeProfile, snapshot.activeScopeUnresolved === true)) {
+      return false;
     }
   }
 
@@ -208,12 +239,15 @@ export async function refreshCapturePolicySnapshot(): Promise<CapturePolicySnaps
             ? broadActive
             : false;
 
+      const scopeInfo = resolveActiveScopeFromSettings(settings);
       currentSnapshot = {
         ready: true,
         revision,
         mode: settings.monitoringMode,
         broadGrantActive,
         grantedOrigins: new Set(grantedOriginsList.map(normalizePermissionOrigin)),
+        activeScopeProfile: scopeInfo.profile,
+        activeScopeUnresolved: scopeInfo.unresolved,
       };
     }
   } catch {
@@ -352,6 +386,11 @@ export const CapturePolicy = {
 
     if (settings.monitoringMode === 'off') {
       return { allowed: false, reason: 'off' };
+    }
+
+    const scopeInfo = resolveActiveScopeFromSettings(settings);
+    if (!isUrlAllowedByActiveScope(url, scopeInfo.profile, scopeInfo.unresolved)) {
+      return { allowed: false, reason: 'out-of-scope' };
     }
 
     if (settings.monitoringMode === 'all-sites') {

@@ -121,9 +121,10 @@ describe('Phase 2 Defect Remediation Regression Suite', () => {
       expect(css).not.toContain('.pro-banner');
 
       const ts = fs.readFileSync(tsPath, 'utf-8');
+      const fullSettingsTs = fs.readFileSync(path.resolve(__dirname, '../src/sidepanel/settings-full.ts'), 'utf-8');
       expect(ts).toContain("getEl<HTMLDivElement>('eval-banner')");
-      expect(ts).toContain("'tier-badge evaluation'");
-      expect(ts).toContain("'tier-badge standard'");
+      expect(fullSettingsTs).toContain("tierBadge.classList.toggle('evaluation'");
+      expect(fullSettingsTs).toContain("tierBadge.classList.toggle('standard'");
       expect(ts).not.toContain("getEl<HTMLDivElement>('pro-banner')");
     });
 

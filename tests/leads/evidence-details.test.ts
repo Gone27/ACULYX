@@ -10,6 +10,7 @@ import {
   SECRET_NOT_RETAINED_NOTICE,
   NO_EXCERPT_RETAINED_NOTICE,
 } from '../../src/leads/sieve/evidence-details';
+import { readExplanation } from '../../src/leads/explanation';
 import { detectEndpoints } from '../../src/leads/detectors/f2-endpoints';
 import { detectSourceMaps } from '../../src/leads/detectors/f3-sourcemaps';
 import { detectAuthLeads } from '../../src/leads/detectors/f4-auth';
@@ -510,4 +511,91 @@ describe('Evidence Details & Sanitized Excerpt Contracts', () => {
       expect(exported).not.toContain('ML shadow review hint');
     }
   });
+
+  it('preserves valid future families (F9+) without coercing to F8 and rejects/isolates missing or malformed families', () => {
+    const store = new LeadStore();
+
+    const futureF9 = makeBaseLead({
+      id: 'LD-F9-1',
+      family: 'F9' as unknown as Lead['family'],
+      ruleId: 'FUT-001',
+    });
+    const missingFam = {
+      ...makeBaseLead({ id: 'LD-MISSING-FAM', ruleId: 'BAD-001' }),
+      family: undefined as unknown as Lead['family'],
+    };
+    const malformedFam = {
+      ...makeBaseLead({ id: 'LD-BAD-FAM', ruleId: 'BAD-002' }),
+      family: 'not-a-family' as unknown as Lead['family'],
+    };
+
+    // LeadStore accepts known F1-F8 & forward-compatible F9+, while rejecting missing/malformed fail-closed
+    expect(store.addLead(futureF9, 1)).toBe('LD-F9-1');
+    expect(store.addLead(missingFam, 1)).toBeUndefined();
+    expect(store.addLead(malformedFam, 1)).toBeUndefined();
+    expect(store.getLead('LD-F9-1')?.family).toBe('F9');
+
+    // Exports preserve F9 without coercing to F8 and report missing/malformed as 'unknown'
+    const exportedJson = JSON.parse(formatLeadsReportJson([futureF9, missingFam, malformedFam])) as Array<{
+      id: string;
+      family: string;
+    }>;
+    expect(exportedJson.find((l) => l.id === 'LD-F9-1')?.family).toBe('F9');
+    expect(exportedJson.find((l) => l.id === 'LD-MISSING-FAM')?.family).toBe('unknown');
+    expect(exportedJson.find((l) => l.id === 'LD-BAD-FAM')?.family).toBe('unknown');
+
+    expect(buildEvidenceDetailsViewModel(missingFam).provenance).not.toContain('F8');
+  });
+});
+
+
+it('carries reviewed endpoint explanations through storage, UI and report formats', () => {
+  const lead = detectEndpoints('fetch("/api/v2/status")', 'https://app.example.com/app.js', 'in-scope')
+    .find(item => item.explain !== undefined);
+  if (!lead?.explain) throw new Error('Fixture did not produce an explained endpoint');
+  const text = lead.explain.observed;
+  // Stored data can contain text outside the compile-time literal type.
+  const untrusted: unknown = { ...lead, explain: { ...lead.explain, observed: 'UNREVIEWED_TEXT' } };
+  const injected = untrusted as Lead;
+  const store = new LeadStore();
+  store.addLead(injected);
+  expect(store.getLeadsForOrigin(lead.origin)[0]?.explain?.observed).toBe(text);
+  expect(JSON.stringify(buildEvidenceDetailsViewModel(injected))).toContain(text);
+  for (const formatter of [formatLeadsReportJson, formatLeadsReportMarkdown, formatLeadsReportSarif]) {
+    expect(formatter([injected])).toContain(text);
+    expect(formatter([injected])).not.toContain('UNREVIEWED_TEXT');
+    const legacy = { ...lead };
+    delete legacy.explain;
+    expect(formatter([legacy])).not.toContain(text);
+  }
+});
+
+it('requires an explicit reason for new false positives and keeps it out of evidence and exports', () => {
+  const store = new LeadStore();
+  const lead = makeBaseLead();
+  store.addLead(lead);
+  const original = store.getLead(lead.id)?.evidence;
+  expect(store.updateLeadTriage(lead.id, 'false_positive')).toBe(false);
+  expect(store.getLead(lead.id)?.triageState).toBeUndefined();
+  expect(store.updateLeadTriage(lead.id, 'false_positive', undefined, 'wrong-context')).toBe(true);
+  expect(store.getLead(lead.id)?.triageReason).toBe('wrong-context');
+  expect(store.getLead(lead.id)?.evidence).toEqual(original);
+  expect(formatLeadsReportJson(store.getLeadsForOrigin(lead.origin))).not.toContain('wrong-context');
+  store.updateLeadTriage(lead.id, 'resolved');
+  expect(store.getLead(lead.id)?.triageReason).toBeUndefined();
+  const legacy = new LeadStore();
+  legacy.addLead({ ...lead, triageState: 'false_positive' });
+  expect(legacy.getLead(lead.id)?.triageState).toBe('false_positive');
+});
+
+it('limits structured explanations to a known rule, version and kind', () => {
+  const lead = detectSecrets('DB_PASSWORD=t7YwN4jH9sD2fG6kL', 'https://app.example.com', 'in-scope')
+    .find(item => item.ruleId === 'SEC-003');
+  if (!lead?.explain) throw new Error('Expected an explained assignment');
+  expect(readExplanation(lead.explain, 'ERR-001')).toBeUndefined();
+  expect(readExplanation({ ...lead.explain, version: 2 }, lead.ruleId)).toBeUndefined();
+  expect(readExplanation({ ...lead.explain, kind: 'unknown' }, lead.ruleId)).toBeUndefined();
+  expect(formatLeadsReportMarkdown([lead])).toContain(lead.explain.notVerified);
+  const trace = detectBodyLeads('Fatal error: test in app.php on line 45', 'text/html', 'https://app.example.com', 'in-scope');
+  expect(trace.find(item => item.ruleId === 'ERR-001')?.explain?.kind).toBe('debug-signature');
 });

@@ -1,3 +1,4 @@
+import { endpointCallExplanation } from '../explanation';
 import type { Lead } from '../types';
 import { maskSecret, maskLocation, extractSanitizedExcerptWindow, toExcerptEvidenceFields } from '../sieve/mask';
 
@@ -18,6 +19,38 @@ const SEMANTIC_TAGS: Record<string, string> = {
   graphql: 'graphql',
 };
 
+/** Replace comments with spaces so detector offsets still point into the original source. */
+function removeComments(source: string): string {
+  const chars = source.split('');
+  let quote: string | null = null;
+  let escaped = false;
+  for (let i = 0; i < source.length; i++) {
+    const char = source[i] ?? '';
+    const next = source[i + 1] ?? '';
+    if (quote !== null) {
+      if (escaped) escaped = false;
+      else if (char === '\\') escaped = true;
+      else if (char === quote) quote = null;
+      continue;
+    }
+    if (char === "'" || char === '"' || char === '`') { quote = char; continue; }
+    if (char !== '/' || (next !== '/' && next !== '*')) continue;
+    const line = next === '/';
+    const start = i;
+    i += 2;
+    while (i < source.length) {
+      if (line && (source[i] === '\n' || source[i] === '\r')) break;
+      if (!line && source.startsWith('*/', i)) { i += 2; break; }
+      i++;
+    }
+    for (let j = start; j < i; j++) {
+      if (chars[j] !== '\n' && chars[j] !== '\r') chars[j] = ' ';
+    }
+    i--;
+  }
+  return chars.join('');
+}
+
 function nextLeadId(prefix: string): string {
   const uid = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
     ? crypto.randomUUID().replace(/-/g, '').slice(0, 12)
@@ -32,6 +65,7 @@ export function detectEndpoints(
 ): Lead[] {
   const leads: Lead[] = [];
   if (!code || typeof code !== 'string') return leads;
+  const scanCode = removeComments(code);
 
   const origin = (() => {
     try {
@@ -46,15 +80,13 @@ export function detectEndpoints(
   // 1. END-001: Fetch / Axios / XHR / Beacon / URL Paths
   const fetchPatterns = [
     /(?:fetch|axios(?:\.[a-z]+)?|\$\.ajax|\.open|\.sendBeacon)\s*\(\s*["'`](\/[a-zA-Z0-9_\-./]+)["'`]/g,
-    /["'`](\/(?:api|rest|v[0-9]|graphql|admin|internal)\/[a-zA-Z0-9_\-./]*)["'`]/g,
     /new\s+(?:WebSocket|EventSource)\s*\(\s*["'`](\/[a-zA-Z0-9_\-./]+)["'`]/g,
     /(?:fetch|axios(?:\.[a-z]+)?|\$\.ajax|\.open|\.sendBeacon)\s*\(\s*`(\/[a-zA-Z0-9_\-./]*(?:\${[^`\r\n]+}[a-zA-Z0-9_\-./]*)+)`/g,
-    /`(\/(?:api|rest|v[0-9]|graphql|admin|internal)\/[a-zA-Z0-9_\-./]*(?:\${[^`\r\n]+}[a-zA-Z0-9_\-./]*)+)`/g,
   ];
 
   for (const regex of fetchPatterns) {
     let match: RegExpExecArray | null;
-    while ((match = regex.exec(code)) !== null) {
+    while ((match = regex.exec(scanCode)) !== null) {
       const rawPath = match[1];
       if (rawPath === undefined) continue;
       const path = rawPath.replace(/\${[^}]+}/g, '{param}');
@@ -86,6 +118,7 @@ export function detectEndpoints(
 
         leads.push({
           id: nextLeadId('END-HTTP'),
+          explain: endpointCallExplanation,
           ruleId: hasInterestingSemantic ? 'END-004' : 'END-001',
           family: 'F2',
           tier: 'observed',
@@ -114,7 +147,7 @@ export function detectEndpoints(
 
   const routerPathRegex = /(?:<Route\s+[^>]*path=["']([^"']+)["']|path:\s*["'](\/[a-zA-Z0-9_\-./]+)["'])/g;
   let routeMatch: RegExpExecArray | null;
-  while ((routeMatch = routerPathRegex.exec(code)) !== null) {
+  while ((routeMatch = routerPathRegex.exec(scanCode)) !== null) {
     const r1 = routeMatch[1];
     const r2 = routeMatch[2];
     const route = r1 !== undefined && r1.length > 0 ? r1 : (r2 !== undefined && r2.length > 0 ? r2 : undefined);
@@ -179,15 +212,15 @@ export function detectEndpoints(
   const gqlQueryRegex = /(?:query|mutation|subscription)\s+([A-Za-z0-9_]+)\s*[{]/g;
   let gqlMatch: RegExpExecArray | null;
   const gqlOps: string[] = [];
-  while ((gqlMatch = gqlQueryRegex.exec(code)) !== null) {
+  while ((gqlMatch = gqlQueryRegex.exec(scanCode)) !== null) {
     const op = gqlMatch[1];
     if (op !== undefined && op.length > 0) {
       gqlOps.push(op);
     }
   }
 
-  if (code.includes('/graphql') || gqlOps.length > 0 || code.includes('__schema') || code.includes('__typename')) {
-    const gqlExcerptIdx = code.search(/(?:query|mutation|subscription)\s+[A-Za-z0-9_]+\s*[{]|\/graphql|__schema|__typename/);
+  if (discoveredPaths.has('/graphql') || gqlOps.length > 0 || scanCode.includes('__schema') || scanCode.includes('__typename')) {
+    const gqlExcerptIdx = scanCode.search(/(?:query|mutation|subscription)\s+[A-Za-z0-9_]+\s*[{]|\/graphql|__schema|__typename/);
     leads.push({
       id: nextLeadId('END-GQL'),
       ruleId: 'END-003',

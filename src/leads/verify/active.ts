@@ -20,6 +20,7 @@ import type {
 } from '../types';
 import type { HunterCorsProbeResult, HunterProbeOutcome } from '../hunter/hunter';
 import { verifyLeadPassive } from './passive';
+import { GRAPHQL_INTROSPECTION_BODY, GRAPHQL_INTROSPECTION_OPERATION } from '../hunter/graphql-contract';
 
 const BODY_SAMPLE_BYTES = 16 * 1024;
 
@@ -348,11 +349,11 @@ export function interpretCorsProbes(results: HunterCorsProbeResult[]): ActiveRes
       ran: false,
     };
   }
-  const hit = results.find((r) => r.confirmedVulnerable);
+  const hit = results.find((r) => r.originReflectedWithAcac);
   if (hit !== undefined) {
     return {
       status: 'likely',
-      summary: `Reproduced: server reflects Origin "${hit.testedOrigin}" with Access-Control-Allow-Credentials: true.`,
+      summary: `Likely CORS configuration issue: server reflects Origin "${hit.testedOrigin}" with Access-Control-Allow-Credentials: true (authenticated impact not verified).`,
       checks: [check('cors-reflect', 'pass', hit.details)],
       missing: ['Show that the endpoint returns user-specific or sensitive data to a credentialed cross-origin request.'],
       ran: true,
@@ -370,17 +371,64 @@ export function interpretCorsProbes(results: HunterCorsProbeResult[]): ActiveRes
   };
 }
 
+function interpretGraphqlProbe(outcome: HunterProbeOutcome): ActiveResult {
+  const response = outcome.entry.response;
+  if (!response) return { status: 'uncertain', summary: 'GraphQL introspection did not complete.', checks: [check('graphql-introspection', 'inconclusive', outcome.entry.resultNotes ?? 'Probe did not reach target.')], missing: ['Review the fixed request manually or check GraphQL endpoint policy.'], ran: false };
+  const text = outcome.body ?? '';
+  let schema: Record<string, unknown> | undefined;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+      const data = (parsed as Record<string, unknown>).data;
+      if (typeof data === 'object' && data !== null && !Array.isArray(data)) {
+        const candidate = (data as Record<string, unknown>).__schema;
+        if (typeof candidate === 'object' && candidate !== null && !Array.isArray(candidate)) schema = candidate as Record<string, unknown>;
+      }
+    }
+  } catch { /* bounded / non-JSON response remains inconclusive */ }
+  if (schema) {
+    const types = Array.isArray(schema.types) ? schema.types : [];
+    const typeNames = types.flatMap((entry) => typeof entry === 'object' && entry !== null && typeof (entry as { name?: unknown }).name === 'string' ? [(entry as { name: string }).name] : []).slice(0, 12);
+    const mutationType = typeof schema.mutationType === 'object' && schema.mutationType !== null ? (schema.mutationType as { name?: unknown }).name : undefined;
+    return { status: 'likely', summary: `GraphQL introspection is enabled; schema metadata returned (${types.length} types${typeNames.length ? `, e.g. ${typeNames.join(', ')}` : ''}${typeof mutationType === 'string' ? `; mutation root: ${mutationType}` : ''}). This does not prove authorization or data exposure.`, checks: [check('graphql-introspection', 'pass', 'Fixed query returned a parseable data.__schema object; no mutation was sent.')], missing: ['Review query and field authorization with explicitly authorized accounts; schema visibility alone is not proof of exploitable access.'], ran: true };
+  }
+  const status = response.status;
+  return { status: 'uncertain', summary: `GraphQL introspection did not establish a parseable schema (HTTP ${status}); errors, disabled introspection, truncation, or transport behavior may explain the response.`, checks: [check('graphql-introspection', 'inconclusive', `No complete data.__schema object was present in the bounded response sample (${text.length} characters).`)], missing: ['Inspect the endpoint response manually; a negative result is not proof introspection or schema details are unavailable.'], ran: true };
+}
+
+function endpointExposureMatch(path: string, status: number, body: string, contentType: string): string | undefined {
+  if (status !== 200 && status !== 206) return undefined;
+  const text = body.trim();
+  if (path === '/.git/config' && /^\s*\[core\][\s\S]{0,3000}repositoryformatversion\s*=\s*\d+/i.test(text)) return 'Git repository config signature';
+  if (path === '/.git/HEAD' && /^(?:ref:\s+refs\/[\w./-]+|[a-f0-9]{40})\s*$/i.test(text)) return 'Git HEAD reference signature';
+  if (path === '/.env' && (text.match(/^[A-Za-z_][A-Za-z0-9_]*\s*=\s*.+$/gm) ?? []).length >= 2) return 'environment key/value structure (values withheld)';
+  if (path.startsWith('/actuator/')) {
+    try {
+      const parsed: unknown = JSON.parse(text);
+      if (path === '/actuator/env' && typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed) &&
+          'propertySources' in parsed && Array.isArray((parsed as { propertySources?: unknown }).propertySources)) return 'Spring Actuator environment JSON structure (values withheld)';
+      if (path === '/actuator/metrics' && typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed) &&
+          Array.isArray((parsed as { names?: unknown }).names)) return 'Spring Actuator metrics JSON structure';
+    } catch { /* not a structural actuator response */ }
+  }
+  // HTML SPA fallbacks and generic error pages are not signatures.
+  if (contentType.toLowerCase().includes('text/html') || /^<!doctype html|^<html/i.test(text)) return undefined;
+  return undefined;
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Planning + orchestration
 // ---------------------------------------------------------------------------------------------------------------
 
-export type ActiveCapability = 'sourcemap' | 'bucket' | 'cors' | 'none';
+export type ActiveCapability = 'sourcemap' | 'bucket' | 'cors' | 'endpoint-catalog' | 'graphql' | 'none';
 
 export interface ProbePlan {
   capability: ActiveCapability;
   targetUrl: string;
   maxRequests: number;
   testOrigins?: string[] | undefined;
+  probePaths?: string[] | undefined;
+  requestBody?: string | undefined;
   method: string;
   credentials: 'omit';
   redirect: 'manual';
@@ -393,6 +441,8 @@ export interface ApprovedProbePlan {
   maxRequests: number;
   method: string;
   testOrigins?: string[] | undefined;
+  probePaths?: string[] | undefined;
+  requestBody?: string | undefined;
   credentials: 'omit';
   redirect: 'manual';
 }
@@ -414,6 +464,10 @@ export function matchProbePlan(
   for (let i = 0; i < curOrigins.length; i++) {
     if (curOrigins[i] !== appOrigins[i]) return false;
   }
+  const curPaths = current.probePaths ?? [];
+  const appPaths = approved.probePaths ?? [];
+  if (curPaths.length !== appPaths.length || curPaths.some((path, i) => path !== appPaths[i])) return false;
+  if (current.requestBody !== approved.requestBody) return false;
   return true;
 }
 
@@ -421,8 +475,15 @@ export function activeCapabilityOf(lead: Lead): ActiveCapability {
   if (lead.ruleId === 'MAP-001') return 'sourcemap';
   if (lead.ruleId === 'CLD-001' && (lead.tags.includes('aws') || lead.tags.includes('gcp'))) return 'bucket';
   if (lead.ruleId === 'COR-001' && lead.tags.includes('cors-reflection')) return 'cors';
+  if (lead.ruleId === 'END-003' && lead.tags.includes('graphql')) return 'graphql';
+  if ((lead.ruleId === 'END-001' || lead.ruleId === 'END-004') && lead.tags.includes('endpoint')) return 'endpoint-catalog';
   return 'none';
 }
+
+const ENDPOINT_EXPOSURE_PATHS = [
+  '/.git/config', '/.git/HEAD', '/.env', '/.dockerenv',
+  '/actuator/env', '/actuator/metrics',
+] as const;
 
 export function planActiveProbe(lead: Lead): ProbePlan | undefined {
   const cap = activeCapabilityOf(lead);
@@ -450,6 +511,30 @@ export function planActiveProbe(lead: Lead): ProbePlan | undefined {
       credentials: 'omit',
       redirect: 'manual',
       description: `Send 1 read-only GET request with max-keys=0 (no cookies, redirects not followed) to test anonymous ListBucket permission without reading object contents.\nTarget: ${plan.url}`,
+    };
+  }
+  if (cap === 'graphql') {
+    let origin: string;
+    try { origin = new URL(lead.url).origin; } catch { return undefined; }
+    const targetUrl = new URL('/graphql', origin).toString();
+    return { capability: cap, targetUrl, maxRequests: 1, method: 'POST', credentials: 'omit', redirect: 'manual', requestBody: GRAPHQL_INTROSPECTION_BODY,
+      description: `Send exactly 1 fixed read-only GraphQL introspection POST with no cookies, no user data, and no redirects. The operation and body are fixed by ACULYX; no mutations are sent.\nTarget: ${targetUrl}\nContent-Type: application/json\nBody: ${GRAPHQL_INTROSPECTION_BODY}` };
+  }
+  if (cap === 'endpoint-catalog') {
+    let origin;
+    try {
+      const parsed = new URL(lead.url);
+      if (!['http:', 'https:'].includes(parsed.protocol)) return undefined;
+      origin = parsed.origin;
+    } catch { return undefined; }
+    const paths = [...ENDPOINT_EXPOSURE_PATHS];
+    return {
+      capability: cap,
+      targetUrl: origin,
+      maxRequests: paths.length,
+      probePaths: paths,
+      method: 'GET', credentials: 'omit', redirect: 'manual',
+      description: `Send ${paths.length} read-only GET requests (no cookies; redirects not followed), one per exact path below, on the observed endpoint origin. Samples are capped at 4 KiB and never shown or retained. Heap dumps are intentionally excluded.\nTarget origin: ${origin}\nPaths:\n${paths.map(path => ` - ${path}`).join('\n')}`,
     };
   }
   if (cap === 'cors') {
@@ -565,7 +650,25 @@ export async function verifyLeadActive(lead: Lead, deps: ActiveVerifyDeps): Prom
   const base = verifyLeadPassive(lead, now);
   if (base.status === 'false_positive') return base;
 
-  if (deps.approvedPlan !== undefined) {
+  const cap = activeCapabilityOf(lead);
+  if (cap !== 'none') {
+    if (deps.approvedPlan === undefined) {
+      return {
+        status: 'uncertain',
+        evidenceStatus: 'inconclusive',
+        scopeStatus: base.scopeStatus,
+        securityAssessment: 'unreviewed',
+        method: 'passive',
+        summary: 'Rejected: missing approved probe plan (explicit confirmation plan binding is required).',
+        checks: [
+          ...base.checks,
+          check('plan-binding', 'fail', 'No approved probe plan was supplied for active verification.'),
+        ],
+        missing: ['Re-open the lead verification dialog and confirm the target probe plan.'],
+        verifiedAt: now,
+      };
+    }
+
     const planned = planActiveProbe(lead);
     if (!matchProbePlan(planned, deps.approvedPlan)) {
       return {
@@ -584,8 +687,6 @@ export async function verifyLeadActive(lead: Lead, deps: ActiveVerifyDeps): Prom
       };
     }
   }
-
-  const cap = activeCapabilityOf(lead);
   let result: ActiveResult;
 
   if (cap === 'sourcemap') {
@@ -635,6 +736,43 @@ export async function verifyLeadActive(lead: Lead, deps: ActiveVerifyDeps): Prom
   } else if (cap === 'cors') {
     const scope = deps.resolveScope(lead.url);
     result = interpretCorsProbes(await deps.corsProbe(lead.url, scope));
+  } else if (cap === 'graphql') {
+    const plan = planActiveProbe(lead);
+    if (!plan || plan.method !== 'POST' || plan.requestBody !== GRAPHQL_INTROSPECTION_BODY) {
+      result = { status: 'uncertain', summary: 'Fixed GraphQL introspection plan could not be constructed.', checks: [check('graphql-plan', 'inconclusive', 'No approved fixed-query plan.')], missing: base.missing, ran: false };
+    } else {
+      const targetScope = deps.resolveScope(plan.targetUrl);
+      const outcome = await deps.probe({ targetUrl: plan.targetUrl, method: 'POST', operation: GRAPHQL_INTROSPECTION_OPERATION, body: GRAPHQL_INTROSPECTION_BODY, headers: { 'Content-Type': 'application/json' }, reason: 'Send one fixed, read-only GraphQL introspection query; no user data or mutation', leadId: lead.id }, targetScope, 8192);
+      result = interpretGraphqlProbe(outcome);
+    }
+  } else if (cap === 'endpoint-catalog') {
+    const plan = planActiveProbe(lead);
+    if (!plan?.probePaths) {
+      result = { status: 'uncertain', summary: 'Endpoint catalog plan could not be constructed safely.', checks: [check('endpoint-catalog', 'inconclusive', 'No safe same-origin HTTP(S) target.')], missing: base.missing, ran: false };
+    } else {
+      const checks: VerdictCheck[] = [];
+      const hits: string[] = [];
+      let ran = false;
+      for (const path of plan.probePaths) {
+        const target = new URL(path, plan.targetUrl).toString();
+        const scope = deps.resolveScope(target);
+        const outcome = await deps.probe({ targetUrl: target, method: 'GET', reason: 'Check a bounded common exposure path; body inspected in memory only', leadId: lead.id }, scope, 4096);
+        const response = outcome.entry.response;
+        if (!response) {
+          checks.push(check(`endpoint:${path}`, 'inconclusive', outcome.entry.resultNotes ?? 'Probe did not reach target.'));
+          continue;
+        }
+        ran = true;
+        const signature = endpointExposureMatch(path, response.status, outcome.body ?? '', response.headers['content-type'] ?? '');
+        if (signature !== undefined) hits.push(`${path}: ${signature}`);
+        checks.push(check(`endpoint:${path}`, signature !== undefined ? 'pass' : 'inconclusive', signature ?? `HTTP ${response.status}; no recognized exposure signature (body not retained).`));
+      }
+      result = {
+        status: hits.length > 0 ? 'likely' : 'uncertain',
+        summary: hits.length ? `Potential public endpoint exposure signature(s): ${hits.join('; ')}. Validate access and impact manually; values were not retained.` : 'No recognized exposure signatures found in the bounded endpoint catalog. This is not proof the paths are absent or protected.',
+        checks, missing: hits.length ? ['Manually verify the exposure in the authorized program context; inspect only the minimum necessary data.'] : ['Catalog is limited to six common paths and unauthenticated browser requests.'], ran,
+      };
+    }
   } else {
     result = {
       status: base.status,

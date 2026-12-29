@@ -145,6 +145,8 @@ test.describe('Sidepanel Evidence Details Disclosure E2E', () => {
           potential: 'critical',
           confidence: 0.99,
           title: 'Exposed GitHub Token',
+          credentialCheck: { provider: 'github', tokenFamily: 'piakim@example.test', status: 'unknown',
+            checkedAt: 0, details: 'Unsupported piakim@example.test', extra: 'UNKNOWN_PROPERTY' },
           needs: [],
           doesNotProve: [],
           evidence: {
@@ -176,6 +178,60 @@ test.describe('Sidepanel Evidence Details Disclosure E2E', () => {
       await expect(bareCard).toBeVisible({ timeout: 5000 });
       await expect(bodyCard).toBeVisible();
       await expect(f1Card).toBeVisible();
+
+      await f1Card.getByRole('button', { name: 'Preview report' }).click();
+      const preview = sidepanelPage.locator('#finding-preview-text');
+      await expect(preview).toBeVisible();
+      await expect(sidepanelPage.locator('#finding-preview-mode')).toHaveValue('envelope-md');
+      await expect(preview).not.toContainText('app.example.com');
+      await sidepanelPage.locator('#finding-preview-mode').selectOption('detailed-md');
+      await expect(sidepanelPage.locator('#finding-privacy')).toContainText('Contains site and evidence data');
+      await expect(preview).toContainText('Credential Liveness Check');
+      await sidepanelPage.evaluate(() => {
+        Object.defineProperty(navigator, 'clipboard', { value: {
+          writeText: (text: string) => { sessionStorage.setItem('mock-copy', text); return Promise.resolve(); },
+        } });
+      });
+      await sidepanelPage.locator('#finding-copy').click();
+      const copied = await sidepanelPage.evaluate(() => sessionStorage.getItem('mock-copy'));
+      expect(copied).toBe(await preview.textContent());
+      expect(copied).not.toMatch(/piakim|UNKNOWN_PROPERTY/);
+      await expect(preview).not.toContainText(rawCanary);
+      await sidepanelPage.keyboard.press('Escape');
+      await expect(preview).toHaveText('');
+
+      const files: string[] = [];
+      sidepanelPage.on('download', file => files.push(file.suggestedFilename()));
+      for (const format of ['md', 'json', 'sarif', 'csv']) {
+        await sidepanelPage.locator('#export-leads-' + format + '-btn').click();
+        const output = sidepanelPage.locator('#output-content');
+        await expect(output).toBeVisible();
+        await expect(output).not.toHaveText('');
+        await expect(output).not.toContainText(/piakim|UNKNOWN_PROPERTY/);
+        expect(files).toEqual([]);
+        if (format !== 'csv') {
+          await sidepanelPage.keyboard.press('Escape');
+          await expect(output).toHaveText('');
+        } else {
+          const text = await output.textContent();
+          const download = sidepanelPage.waitForEvent('download');
+          await sidepanelPage.locator('#output-confirm').click();
+          expect(fs.readFileSync(await (await download).path(), 'utf8')).toBe(text);
+        }
+      }
+      const review = f1Card.locator('.review-label-select');
+      await review.selectOption('not-a-finding');
+      const reason = sidepanelPage.locator('#triage-reason');
+      await expect(reason).toBeVisible();
+      await reason.getByRole('button', { name: 'Save reason' }).click();
+      await expect(reason).toBeVisible();
+      await sidepanelPage.keyboard.press('Escape');
+      await expect(review).toHaveValue('unreviewed');
+      await review.selectOption('not-a-finding');
+      await reason.locator('select').selectOption('wrong-context');
+      await reason.getByRole('button', { name: 'Save reason' }).click();
+      await expect(reason).toBeHidden();
+      await expect(review).toHaveValue('not-a-finding');
 
       // 1. Bare lead suppresses the button
       await expect(bareCard.locator('.lead-evidence-toggle')).toHaveCount(0);

@@ -11,10 +11,16 @@ export const MEDIA_DISMISSAL_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** V1 CSS url() support decision: omitted in V1 and surfaced explicitly as a coverage limitation. */
 export const MEDIA_CSS_URL_SUPPORTED = false as const;
+export const MEDIA_UNSUPPORTED_SOURCES = [
+  ...(!MEDIA_CSS_URL_SUPPORTED ? ['CSS url() styles omitted in V1'] : []),
+  'Cross-origin iframe DOM & external stylesheets omitted',
+  'Service Worker cache & IndexedDB contents omitted',
+] as const;
 
 export const MEDIA_LIMITS = {
   maxUrlCodeUnits: 4096,
   maxRawPerDocument: 2000,
+  rawImageWorkCapPerDocument: 400,
   maxRetainedPerDocument: 500,
   maxSourceNameLen: 64,
   maxMimeLen: 128,
@@ -43,6 +49,7 @@ export type MediaResourceClass =
   | 'office'
   | 'sidecar'
   | 'archive'
+  | 'config'
   | 'unknown';
 
 export type MediaObservedVia =
@@ -110,6 +117,7 @@ export const VALID_MEDIA_CLASSES: ReadonlySet<string> = new Set<MediaResourceCla
   'office',
   'sidecar',
   'archive',
+  'config',
   'unknown',
 ]);
 
@@ -211,6 +219,7 @@ export const MEDIA_ALLOWED_META_NAMES: ReadonlySet<string> = new Set([
 
 /** Allowed JSON-LD fields (§14). */
 export const MEDIA_ALLOWED_JSONLD_KEYS: ReadonlySet<string> = new Set([
+  '@graph',
   'contenturl',
   'embedurl',
   'thumbnailurl',
@@ -287,16 +296,38 @@ export interface RawDomResourceCandidate {
   descriptor?: string | undefined;
   declaredMime?: string | undefined;
   contextHint?: string | undefined;
+  /** Coarse expiry duration bucket computed locally before masking raw query parameters. */
+  expiryBucketHint?: 'none' | 'short' | 'medium' | 'long' | 'unknown' | undefined;
   /** True when the candidate came from an opaque blob: element. Token is stripped before storage. */
   isOpaqueBlob?: boolean | undefined;
 }
 
+export interface MediaSourceLedgerEntry {
+  visited: number;
+  invalid: number;
+  unsupported: number;
+  exactRepeat: number;
+  budgetDrop: number;
+  admitted: number;
+}
+
+export type MediaSourceLedger = Partial<Record<MediaObservedVia, MediaSourceLedgerEntry>>;
+
 export interface DomResourceCollectionPayload {
+  sourceLedger?: MediaSourceLedger | undefined;
+  collectorDropsBySource?: Partial<Record<MediaObservedVia, number>> | undefined;
   mediaSpecVersion: typeof MEDIA_SPEC_VERSION;
   documentGeneration: number;
   routeGeneration: number;
   rawCandidateCount: number;
   droppedAtCollector: number;
+  /** Exact minimized repeats collapsed before consuming admission capacity. */
+  exactRepeatCount?: number | undefined;
+  /** Nonempty references rejected during safe URL minimization. */
+  invalidCandidateCount?: number | undefined;
+  /** Resource timing entries omitted by bounded sampling; entries are not otherwise inspected. */
+  timingUnsampledCount?: number | undefined;
+  imageDrops?: number | undefined;
   timingBufferFull?: boolean | undefined;
   candidates: RawDomResourceCandidate[];
 }
@@ -372,6 +403,13 @@ export interface MediaObservationMetadata {
 }
 
 export interface MediaOverflowSummary {
+  sourceLedger?: MediaSourceLedger | undefined;
+  workerRejected?: number | undefined;
+  duplicateMerged?: number | undefined;
+  newAdmitted?: number | undefined;
+  evictedByQuota?: number | undefined;
+  collectorDropsBySource?: Partial<Record<MediaObservedVia, number>> | undefined;
+  rawAttempted?: number | undefined;
   rawObserved: number;
   retainedTotal: number;
   droppedTotal: number;
@@ -388,6 +426,7 @@ export interface MediaCoverageSummary {
   countsByClass: Record<MediaQuotaBucket, number>;
   bareImageCount: number;
   actionableCount: number;
+  conflictingImageCount?: number | undefined;
   unsupportedSources: string[];
   blindSpots: string[];
 }

@@ -14,6 +14,7 @@ import type {
   CoverageInfo,
   SettingsV2,
 } from '../shared/types';
+import { createPrivacyView } from '../shared/privacy-notice-view';
 import { sendToBackground } from '../shared/messaging';
 import type { LeadStateUpdateMessage } from '../shared/messaging';
 import type { Lead } from '../leads/types';
@@ -69,6 +70,7 @@ const seenFindingKeys = new Set<string>();
 
 /** The tab ID currently being inspected by the popup. */
 let currentTabId: number | null = null;
+let popupWindowId: number | undefined;
 /** The active tab full URL. */
 let currentTabUrl: string = '';
 /** The normalised origin (scheme + host + port) of the active tab. */
@@ -77,6 +79,9 @@ let currentOrigin: string = '';
 let currentSettings: SettingsV2 | null = null;
 /** Current leads list. */
 let currentLeads: Lead[] = [];
+let viewRevision = 0;
+let livePort: chrome.runtime.Port | undefined;
+let showPrivacy: ReturnType<typeof createPrivacyView> | undefined;
 
 type PopupDisplayState =
   | 'not-monitored'
@@ -131,9 +136,12 @@ document.addEventListener('DOMContentLoaded', () => {
   wireStopMonitoringButton();
   wireOpenWorkspaceButton();
 
-  SettingsService.onSettingsChanged((newSettings) => {
-    currentSettings = newSettings;
-    applyAppearance(newSettings.theme, newSettings.density, newSettings.reducedMotion);
+  if (chrome.extension?.inIncognitoContext !== true) showPrivacy = createPrivacyView();
+  SettingsService.onSettingsChanged(applyPopupSettings);
+  chrome.permissions?.onRemoved?.addListener(removed => {
+    if (!currentOrigin || removed.origins === undefined || removed.origins.length === 0) return;
+    if (removed.origins.includes(patternFromOrigin(currentOrigin))) stopDisplayingSite();
+    else if (currentSettings?.monitoringMode === 'all-sites') void initPopup();
   });
 
   void initPopup();
@@ -143,7 +151,53 @@ document.addEventListener('DOMContentLoaded', () => {
    Initialisation — query current tab, check permissions, fetch state
    ================================================================ */
 
+function retireSnapshot(): void {
+  ++viewRevision;
+  livePort?.disconnect();
+  livePort = undefined;
+  showPrivacy?.();
+  cancelGradeReveal?.();
+  cancelGradeReveal = null;
+  lastAnimatedGradeKey = lastFindingsSig = seenFindingOrigin = '';
+  seenFindingKeys.clear();
+  specialNotice.hidden = findingsSection.hidden = coverageBar.hidden = true;
+  specialNotice.replaceChildren();
+  findingsList.replaceChildren();
+  findingsCountBadge.textContent = coverageBar.textContent = '';
+  scoreText.textContent = scoreText.title = qualityScoreText.textContent = '';
+  currentLeads = [];
+  renderLeadsTeaser(currentLeads);
+  stopMonitoringBtn.hidden = monitorSection.hidden = true;
+  setGradeClass(gradeBadge, 'unknown');
+  setBadgeState('locked', undefined, 'Site access locked');
+}
+
+function stopDisplayingSite(): void {
+  retireSnapshot();
+  setPopupState('not-monitored');
+  if (currentSettings?.monitoringMode === 'off') {
+    showStateMessage('Monitoring is turned off in Settings.', 'paused');
+  } else {
+    showMonitorSection();
+    clearStateMessage();
+  }
+}
+
+function applyPopupSettings(settings: SettingsV2): void {
+  const previous = currentSettings?.monitoringMode;
+  currentSettings = settings;
+  applyAppearance(settings.theme, settings.density, settings.reducedMotion);
+  if (previous !== undefined && previous !== settings.monitoringMode && settings.monitoringMode === 'off') {
+    stopDisplayingSite();
+  }
+}
+
 async function initPopup(): Promise<void> {
+  retireSnapshot();
+  const revision = viewRevision;
+  currentOrigin = '';
+  originText.textContent = '';
+  delete document.body.dataset['state'];
   showStateMessage('Loading…', 'loading');
 
   const urlParams = new URLSearchParams(window.location.search);
@@ -177,38 +231,46 @@ async function initPopup(): Promise<void> {
     return;
   }
 
+  if (revision !== viewRevision) return;
   currentTabId = tab.id;
+  popupWindowId = tab.windowId;
   currentTabUrl = tab.url;
 
   const settings = await SettingsService.getSettings();
+  if (revision !== viewRevision) return;
   currentSettings = settings;
   applyAppearance(settings.theme, settings.density, settings.reducedMotion);
   const broadActive = await PermissionsService.isBroadGrantPresent();
   const completeBroad = await PermissionsService.hasCompleteBroadGrant();
+  if (revision !== viewRevision) return;
   const gate = isModeCaptureAllowed(tab.url, settings, broadActive, undefined, completeBroad);
   if (!gate.allowed) {
+    // Avoid exposing local paths, search parameters or fragments in locked views.
+    if (gate.reason === 'restricted-url') {
+      originText.textContent = 'Restricted page';
+      showStateMessage('Restricted page — browser pages cannot be inspected.', 'restricted');
+      setPopupState('restricted');
+      return;
+    }
+    try {
+      const url = new URL(tab.url);
+      if (url.protocol === 'http:' || url.protocol === 'https:') originText.textContent = url.origin;
+    } catch {
+      // Leave the origin blank when the active tab descriptor is invalid.
+    }
     if (gate.reason === 'off') {
-      originText.textContent = tab.url;
-      showStateMessage('Monitoring is turned off in Settings.');
+      showStateMessage('Monitoring is turned off in Settings.', 'paused');
       setPopupState('not-monitored');
       return;
     }
     if (gate.reason === 'broad-access-conflict') {
-      originText.textContent = tab.url;
       showBroadAccessConflictNotice();
       setPopupState('paused-conflict');
       return;
     }
     if (gate.reason === 'all-sites-missing-grant') {
-      originText.textContent = tab.url;
       showAllSitesMissingNotice();
       setPopupState('all-sites-missing');
-      return;
-    }
-    if (gate.reason === 'restricted-url') {
-      originText.textContent = tab.url;
-      showStateMessage('Restricted page — browser pages cannot be inspected.', 'restricted');
-      setPopupState('restricted');
       return;
     }
   }
@@ -232,6 +294,7 @@ async function initPopup(): Promise<void> {
   originText.textContent = origin;
 
   const hasPermission = broadActive || (await checkPermission(origin));
+  if (revision !== viewRevision) return;
 
   if (!hasPermission) {
     showMonitorSection();
@@ -243,8 +306,9 @@ async function initPopup(): Promise<void> {
   showStateMessage('Analysing…', 'loading');
   try {
     const response = await sendToBackground({ type: 'REQUEST_STATE', tabId: currentTabId });
+    if (revision !== viewRevision) return;
     if (response.type === 'STATE_RESPONSE') {
-      if (response.state) {
+      if (response.state?.tabId === currentTabId && response.state.origin === currentOrigin) {
         renderState(response.state);
       } else {
         showStateMessage('Waiting for the first response on this page…', 'waiting');
@@ -252,9 +316,12 @@ async function initPopup(): Promise<void> {
       }
     }
   } catch {
+    if (revision !== viewRevision) return;
     showStateMessage('Could not reach the service worker. Try reloading.', 'error');
   }
 
+  if (revision !== viewRevision) return;
+  showPrivacy?.(tab);
   openLivePort();
   if (currentSettings?.leadsEnabled === true) {
     void sendToBackground({ type: 'TRIGGER_LEADS_SCAN', tabId: currentTabId, url: currentTabUrl }).catch(() => undefined);
@@ -269,31 +336,35 @@ async function initPopup(): Promise<void> {
 function openLivePort(): void {
   if (currentTabId === null) return;
 
+  livePort?.disconnect();
   const port = chrome.runtime.connect({ name: POPUP_PORT_NAME });
+  livePort = port;
 
   port.onMessage.addListener((msg: unknown) => {
+    if (livePort !== port) return;
     if (typeof msg === 'object' && msg !== null && (msg as { type?: string }).type === 'SETTINGS_CHANGED') {
       const newSettings = (msg as { settings?: SettingsV2 }).settings;
       if (newSettings !== undefined) {
-        currentSettings = newSettings;
-        applyAppearance(newSettings.theme, newSettings.density, newSettings.reducedMotion);
+        applyPopupSettings(newSettings);
       }
       return;
     }
     if (typeof msg === 'object' && msg !== null && (msg as { type?: string }).type === 'LEAD_STATE_UPDATE') {
       const leadMsg = msg as LeadStateUpdateMessage;
-      if (!currentOrigin || leadMsg.origin === currentOrigin || (leadMsg.tabId !== undefined && leadMsg.tabId === currentTabId)) {
+      if ((leadMsg.tabId === undefined || leadMsg.tabId === currentTabId) &&
+          (leadMsg.origin === undefined || leadMsg.origin === currentOrigin) &&
+          (leadMsg.tabId === currentTabId || leadMsg.origin === currentOrigin)) {
         currentLeads = leadMsg.leads ?? [];
         renderLeadsTeaser(currentLeads);
       }
       return;
     }
-    if (isStateResponse(msg) && msg.state?.tabId === currentTabId) {
+    if (isStateResponse(msg) && msg.state?.tabId === currentTabId && msg.state.origin === currentOrigin) {
       renderState(msg.state);
       return;
     }
     if (!isTabStateUpdate(msg)) return;
-    if (msg.state.tabId === currentTabId) {
+    if (msg.state.tabId === currentTabId && msg.state.origin === currentOrigin) {
       renderState(msg.state);
     }
   });
@@ -301,7 +372,7 @@ function openLivePort(): void {
   port.postMessage({ type: 'REQUEST_STATE', tabId: currentTabId });
 
   port.onDisconnect.addListener(() => {
-    // SW restarted — next interaction reconnects.
+    if (livePort === port) livePort = undefined;
   });
 }
 
@@ -547,6 +618,7 @@ function renderLeadsTeaser(leads: Lead[]): void {
 }
 
 async function refreshLeads(): Promise<void> {
+  const revision = viewRevision;
   if (currentTabId === null && (currentOrigin === null || currentOrigin.length === 0)) return;
   try {
     const res = await sendToBackground({
@@ -554,7 +626,7 @@ async function refreshLeads(): Promise<void> {
       tabId: currentTabId ?? undefined,
       origin: currentOrigin !== null && currentOrigin.length > 0 ? currentOrigin : undefined,
     });
-    if (res.type === 'LEAD_STATE_UPDATE') {
+    if (revision === viewRevision && res.type === 'LEAD_STATE_UPDATE') {
       currentLeads = res.leads ?? [];
       renderLeadsTeaser(currentLeads);
     }
@@ -606,11 +678,13 @@ function renderSpecialNotices(state: TabState): void {
 
 function showStateMessage(
   msg: string,
-  mode: 'loading' | 'waiting' | 'permission' | 'restricted' | 'error' = 'waiting',
+  mode: 'loading' | 'waiting' | 'permission' | 'restricted' | 'error' | 'paused',
 ): void {
   const isScanning = mode === 'loading' || mode === 'waiting';
   if (isScanning) {
     setBadgeState('scanning', undefined, 'Checking this page');
+  } else if (mode === 'paused') {
+    setBadgeState('locked', undefined, 'Monitoring inactive');
   } else if (mode === 'permission' || mode === 'restricted' || mode === 'error') {
     setBadgeState('locked', undefined, mode === 'permission' ? 'Site access locked' : 'Page not available for analysis');
   }
@@ -659,26 +733,58 @@ function showMonitorSection(): void {
    ================================================================ */
 
 function wireSegmentedControl(): void {
-  tabBtnHygiene.addEventListener('click', () => {
-    tabBtnHygiene.classList.add('active');
-    tabBtnHygiene.setAttribute('aria-selected', 'true');
-    tabBtnLeads.classList.remove('active');
-    tabBtnLeads.setAttribute('aria-selected', 'false');
-    hygieneView.hidden = false;
-    hygieneView.classList.add('active');
-    leadsView.hidden = true;
-    leadsView.classList.remove('active');
-  });
+  const tabs = [tabBtnHygiene, tabBtnLeads];
+  const select = (selected: HTMLButtonElement): void => {
+    const hygiene = selected === tabBtnHygiene;
+    for (const tab of tabs) {
+      const active = tab === selected;
+      tab.tabIndex = active ? 0 : -1;
+      tab.classList.toggle('active', active);
+      tab.setAttribute('aria-selected', String(active));
+    }
+    hygieneView.hidden = !hygiene;
+    hygieneView.classList.toggle('active', hygiene);
+    leadsView.hidden = hygiene;
+    leadsView.classList.toggle('active', !hygiene);
+  };
 
+  // Manual activation keeps movement between tabs separate from button actions.
+  for (const tab of tabs) {
+    tab.addEventListener('keydown', event => {
+      if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      const other = tab === tabBtnHygiene ? tabBtnLeads : tabBtnHygiene;
+      const next = event.key === 'Home' ? tabBtnHygiene : event.key === 'End' ? tabBtnLeads :
+        event.key === 'ArrowLeft' || event.key === 'ArrowRight' ? other : null;
+      if (!next) return;
+      event.preventDefault();
+      tab.tabIndex = -1;
+      next.tabIndex = 0;
+      next.focus();
+    });
+    tab.addEventListener('blur', event => {
+      if (event.relatedTarget === tabBtnHygiene || event.relatedTarget === tabBtnLeads) return;
+      for (const item of tabs) item.tabIndex = item.getAttribute('aria-selected') === 'true' ? 0 : -1;
+    });
+  }
+  // Firefox can build the popup before its window receives focus. Wait until
+  // it is actually visible. Never move focus away from a user's chosen control.
+  let focusPending = true;
+  const focusInitialTab = (): void => {
+    if (!focusPending || !document.hasFocus() || document.hidden) return;
+    focusPending = false;
+    if (document.activeElement === document.body) tabBtnHygiene.focus({ preventScroll: true });
+  };
+  window.addEventListener('focus', () => requestAnimationFrame(focusInitialTab), { once: true });
+  window.addEventListener('pageshow', () => requestAnimationFrame(focusInitialTab), { once: true });
+  document.addEventListener('visibilitychange', focusInitialTab);
+  requestAnimationFrame(focusInitialTab);
+  tabBtnHygiene.addEventListener('click', () => select(tabBtnHygiene));
   tabBtnLeads.addEventListener('click', () => {
-    tabBtnLeads.classList.add('active');
-    tabBtnLeads.setAttribute('aria-selected', 'true');
-    tabBtnHygiene.classList.remove('active');
-    tabBtnHygiene.setAttribute('aria-selected', 'false');
-    leadsView.hidden = false;
-    leadsView.classList.add('active');
-    hygieneView.hidden = true;
-    hygieneView.classList.remove('active');
+    select(tabBtnLeads);
+    // Tab navigation remains available without requesting data for a locked page.
+    const state = document.body.dataset['state'];
+    if (currentSettings?.monitoringMode === 'off' ||
+        (state !== 'results' && state !== 'capturing' && state !== 'access-granted-reload')) return;
     if (currentSettings?.leadsEnabled === true && currentTabId !== null && currentTabUrl.length > 0) {
       void sendToBackground({ type: 'TRIGGER_LEADS_SCAN', tabId: currentTabId, url: currentTabUrl }).catch(() => undefined);
     }
@@ -689,13 +795,35 @@ function wireSegmentedControl(): void {
 function wireSettingsLink(): void {
   settingsLink.addEventListener('click', (e) => {
     e.preventDefault();
-    void chrome.runtime.openOptionsPage();
+    const fallback = () => {
+      const query = currentTabId === null ? '' : '&tabId=' + currentTabId;
+      location.replace(chrome.runtime.getURL('src/sidepanel/sidepanel.html?settings=1' + query));
+    };
+    const windowId = popupWindowId;
+    const panel = (chrome as unknown as { sidePanel?: SidePanelApi }).sidePanel;
+    if (windowId === undefined || typeof panel?.open !== 'function' || chrome.storage.session === undefined) {
+      fallback();
+      return;
+    }
+    // Keep open() in the user gesture. The window-scoped intent also reaches an already open panel.
+    const key = 'aculyx.openSettings.' + windowId;
+    const intent = chrome.storage.session.set({ [key]: Date.now() });
+    try {
+      void Promise.all([intent, panel.open({ windowId })]).then(() => window.close()).catch(() => {
+        void chrome.storage.session.remove(key);
+        fallback();
+      });
+    } catch {
+      void chrome.storage.session.remove(key);
+      fallback();
+    }
   });
 }
 
 function wireMonitorButton(): void {
   monitorBtn.addEventListener('click', () => {
     if (!currentOrigin) return;
+    const revision = viewRevision;
     const reqTabId = currentTabId;
     const reqOrigin = currentOrigin;
 
@@ -706,7 +834,7 @@ function wireMonitorButton(): void {
       { origins: [pattern] },
       (granted) => {
         const apiError = chrome.runtime.lastError;
-        if (currentTabId !== reqTabId || currentOrigin !== reqOrigin) {
+        if (revision !== viewRevision || currentTabId !== reqTabId || currentOrigin !== reqOrigin) {
           return;
         }
         if (apiError == null && granted === true) {
@@ -723,7 +851,7 @@ function wireMonitorButton(): void {
 
             openLivePort();
             chrome.tabs.reload(reqTabId, {}, () => {
-              if (chrome.runtime.lastError != null) {
+              if (chrome.runtime.lastError != null && revision === viewRevision) {
                 showStateMessage('Host access was granted, but this page could not be refreshed. Reload it to begin monitoring.', 'error');
               }
             });
@@ -740,27 +868,23 @@ function wireStopMonitoringButton(): void {
   stopMonitoringBtn.addEventListener('click', () => {
     if (!currentOrigin) return;
 
+    const revision = viewRevision;
     const pattern = patternFromOrigin(currentOrigin);
     chrome.permissions.remove(
       { origins: [pattern] },
       (removed) => {
-        if (removed) {
-          void sendToBackground({
-            type: 'PERMISSIONS_CHANGED',
-            granted: false,
-            origins: [pattern],
-          }).catch(() => undefined);
-
-          stopMonitoringBtn.hidden = true;
-          specialNotice.hidden = true;
-          findingsSection.hidden = true;
-          setBadgeState('locked', undefined, 'Site access locked');
-          scoreText.textContent = '';
-          qualityScoreText.textContent = '';
-          showMonitorSection();
-          clearStateMessage();
-          setPopupState('not-monitored');
+        const error = chrome.runtime.lastError;
+        if (error || !removed) {
+          if (revision !== viewRevision) return;
+          showStateMessage('Could not confirm removal. Check site access in your browser.', 'error');
+          return;
         }
+        void sendToBackground({
+          type: 'PERMISSIONS_CHANGED',
+          granted: false,
+          origins: [pattern],
+        }).catch(() => undefined);
+        if (revision === viewRevision) stopDisplayingSite();
       },
     );
   });
@@ -872,7 +996,7 @@ function showBroadAccessConflictNotice(): void {
   specialNotice.appendChild(actions);
   specialNotice.className = 'special-notice conflict-notice';
   specialNotice.hidden = false;
-  showStateMessage('Capture paused due to broad access conflict.', 'waiting');
+  showStateMessage('Capture paused due to broad access conflict.', 'paused');
 }
 
 function showAllSitesMissingNotice(): void {
@@ -911,7 +1035,7 @@ function showAllSitesMissingNotice(): void {
   specialNotice.appendChild(actions);
   specialNotice.className = 'special-notice conflict-notice';
   specialNotice.hidden = false;
-  showStateMessage('Capture paused due to missing broad permissions.', 'waiting');
+  showStateMessage('Capture paused due to missing broad permissions.', 'paused');
 }
 
 function checkPermission(origin: string): Promise<boolean> {
