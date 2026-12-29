@@ -1,6 +1,6 @@
 {
-  "revision": "v4-header-replay-4",
-  "rulesHash": "2a07916c2f62b0ebb4c855cc8e53b4dddc6031ed40c763642840180f86b322ab",
+  "revision": "v4-header-replay-5",
+  "rulesHash": "22a2c1f8fe2b6e5183c8d43eee7fa95ec964c3683ceb220cb83ad543c5a0a90c",
   "scope": "offline synthetic navigation responses",
   "sensor": "CLI header and cookie rules",
   "cases": [

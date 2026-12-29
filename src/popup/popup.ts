@@ -187,9 +187,11 @@ function applyPopupSettings(settings: SettingsV2): void {
   const previous = currentSettings?.monitoringMode;
   currentSettings = settings;
   applyAppearance(settings.theme, settings.density, settings.reducedMotion);
-  if (previous !== undefined && previous !== settings.monitoringMode && settings.monitoringMode === 'off') {
-    stopDisplayingSite();
-  }
+  if (previous === undefined || previous === settings.monitoringMode) return;
+  // A settings page can change the policy while this popup is still open.
+  // Retire the old snapshot immediately and recheck grants before showing data.
+  if (settings.monitoringMode === 'off') stopDisplayingSite();
+  else void initPopup();
 }
 
 async function initPopup(): Promise<void> {
@@ -985,8 +987,8 @@ function showBroadAccessConflictNotice(): void {
   switchBtn.className = 'btn-primary';
   switchBtn.textContent = 'Switch to All sites';
   switchBtn.addEventListener('click', () => {
-    void SettingsService.updateSettings({ monitoringMode: 'all-sites' }).then(() => {
-      void initPopup();
+    void SettingsService.updateSettings({ monitoringMode: 'all-sites' }).catch(() => {
+      showStateMessage('Could not update monitoring settings.', 'error');
     });
   });
 
@@ -1024,8 +1026,8 @@ function showAllSitesMissingNotice(): void {
   switchBtn.className = 'btn-secondary';
   switchBtn.textContent = 'Switch to per-site';
   switchBtn.addEventListener('click', () => {
-    void SettingsService.updateSettings({ monitoringMode: 'per-site' }).then(() => {
-      void initPopup();
+    void SettingsService.updateSettings({ monitoringMode: 'per-site' }).catch(() => {
+      showStateMessage('Could not update monitoring settings.', 'error');
     });
   });
 

@@ -1,6 +1,6 @@
 # ACULYX browser regression inventory
 
-Playwright registers **80 cases across 27 files**. This pass adds **12 workflows tested separately in Normal and Hunter modes** for 24 new cases. The original 56 cases have different scopes. Their presence does not imply that each one runs in both modes. Each link opens the test definition, so paired cases often share a line.
+Playwright registers **82 cases across 28 files**. Cases 57–82 cover **13 workflows in both Normal and Hunter modes**. Earlier cases have different scopes. Each link opens the test definition, so paired cases often share a line.
 
 ## Findings addressed
 
@@ -25,9 +25,21 @@ Playwright registers **80 cases across 27 files**. This pass adds **12 workflows
 - The popup tests supply simulated tab descriptors. The reset failure tests supply a negative worker response. The DevTools test exercises the built panel with its host missing and with a simulated denied network event. These checks do not require loading an external target.
 - The HAR case uses a temporary extension copy with loopback permission and verifies downloaded bytes. The review tests seed a disposable uncertain example and exercise the actual review UI. No test results were added to the human training dataset.
 - Cases 57–80 use disposable Chromium profiles. History uses real loopback tab navigation and simulated summary and deletion responses. Popup tests use a synthetic tab, browser permission events, and worker replies. The settings tests exercise extension storage and the actual editors. Neither mode performs a live site assessment in these cases.
-- Remaining manual coverage includes browser-native permission prompts, removal through browser settings while the popup stays open, and a full keyboard pass with a person using a screen reader. The simulated events cover the extension's response only.
+- Cases 81–82 exercise a real loopback tab, extension storage and Chromium permission checks in unmodified builds. Both modes failed when an open popup stayed paused after switching from Off to Per-site. The popup now rechecks grants on policy changes and stays locked when access is missing.
 - Firefox has a dedicated installation and fixture smoke test. Most UI journeys run in Chromium. Browser coverage does not establish parity for Brave, every browser version, a native screen reader, or all third-party integrations.
 - This inventory covers the automated suite. It does not cover live targets, real credentials or external provider actions. It is separate from the deferred human usability trial and ML accuracy evaluation.
+
+## Native checks in Normal and Hunter modes
+
+| Surface | Result and limits |
+| --- | --- |
+| Chromium 153 native side panel | With the test browser in front, NVDA 2026.3.3 announced Activity once after ArrowLeft and Overview once after Home. Both had the selected state. Opening history settings announced Close settings. Escape returned to Manage history. Runs without foreground speech were inconclusive and repeated. |
+| Chromium popup document | NVDA announced Leads and Hygiene once per arrow movement. Enter and Space activated the focused tab. On initial page load, NVDA generated two Hygiene announcements. Delaying initial focus did not remove the duplication. This is a document test, separate from the Firefox toolbar popup. |
+| Site permission | The [local host check](../scripts/check-host-consent.mjs) requested access for the loopback host in two fresh Chromium profiles. Neither acquired a grant during the observation interval. The popup remained locked. Visual prompt contents, actual Deny and Allow decisions and live revocation through browser settings still require a tester. |
+
+Speech checks used a portable NVDA profile and counted expected phrases for uniquely titled test windows only. Counts measure generated speech. Listening, comprehension, Firefox toolbar speech and the deferred five-person trial remain separate. The native panel run used the built extension with monitoring off. No changes to the shipping manifests were required.
+
+To finish interactive host checks, build both packages and run `node scripts/check-host-consent.mjs`. Keep its test window in front. In each disposable profile, deny the first request, then allow the second only for 127.0.0.1. Remove that host in Chromium's extension settings while keeping the test tab open. The runner verifies each state, isolation from localhost and popup cleanup. Use `--observe` to leave both requests untouched. Grant scope is the scheme and host across all ports.
 
 ## Performance follow-up
 
@@ -40,7 +52,19 @@ The full run overlapped other tests. The 5,000-element W2 page triggered a warni
 | No extension | 32/75 | 43.6 ms | 79.6 ms |
 | ACULYX installed | 32/75 | 56.9 ms | 83.5 ms |
 
-The median difference of 13.3 ms remains unexplained. The warning also occurs on the plain page. A browser trace distinguishing page layout from extension work would be needed to assign a cause. The 50 ms warning remains enabled.
+### Isolated trace comparison
+
+The earlier **13.3 ms** median difference did not reproduce. Six fresh Chromium pairs alternated which build ran first. Each profile used the seeded W2 page, five warmups and 18 timed navigations. The diagnostic collected page navigation timing and Playwright wall time independently. It waited two animation frames per load to collect long tasks. No origins were granted and no content scripts were registered.
+
+| 108 measured loads per group | No extension | ACULYX installed |
+| --- | ---: | ---: |
+| Playwright median to DOMContentLoaded | 31.24 ms | 32.00 ms |
+| Playwright p95 | 36.30 ms | 37.17 ms |
+| Browser median to DOMContentLoaded | 27.30 ms | 28.30 ms |
+| Browser median to first byte | 1.85 ms | 2.30 ms |
+| Loads with a task above 50 ms | 0 | 0 |
+
+For the first two pairs, five additional loads per profile were traced outside the timing sample with Chromium DevTools timeline, V8, loading and user timing categories. Layout accounted for 233.5 ms across ten control loads and 229.4 ms across ten extension loads. No timed events with an extension script URL appeared in those traces. These results show a small timing difference under these conditions. They cannot exclude background worker overhead or establish the cause of the earlier gap. The 50 ms warning remains enabled. No runtime optimization was applied based on these timings.
 
 ## Reproduce
 
@@ -138,7 +162,7 @@ npx --no-install playwright test --config tests/perf/playwright.perf.config.ts
 55. [Unknown rule stays uncertain](../tests/e2e/sidepanel-verdict.spec.ts#L37)
 56. [Pinch zoom preserves layout](../tests/e2e/sidepanel-zoom.spec.ts#L39)
 
-### New paired cases in Normal and Hunter modes
+### Paired cases in Normal and Hunter modes
 
 57. [Normal · History rejects a failed clear and ignores a late reply after tab closure](../tests/e2e/mode-history.spec.ts#L76)
 58. [Normal · Navigation cancels an open history deletion prompt](../tests/e2e/mode-history.spec.ts#L107)
@@ -164,3 +188,5 @@ npx --no-install playwright test --config tests/perf/playwright.perf.config.ts
 78. [Hunter · Popup clears cached content and rejects late events after Stop](../tests/e2e/mode-safety.spec.ts#L154)
 79. [Hunter · Popup clears the view on browser permission removal](../tests/e2e/mode-safety.spec.ts#L161)
 80. [Hunter · Popup ignores a pending read after Settings turns monitoring off](../tests/e2e/mode-safety.spec.ts#L168)
+81. [Normal · Switching monitoring policy rechecks actual browser permissions](../tests/e2e/mode-permission.spec.ts#L8)
+82. [Hunter · Switching monitoring policy rechecks actual browser permissions](../tests/e2e/mode-permission.spec.ts#L8)
