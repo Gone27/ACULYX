@@ -9,7 +9,7 @@ import http from 'node:http';
 import https from 'node:https';
 import dns from 'node:dns';
 import packageInfo from '../package.json';
-import fixesData from '../fixes.json';
+import fixesData from './cli/fixes.json';
 import { SCORE_VERSION } from './shared/constants';
 import { maskLocation } from './leads/sieve/mask';
 import { redactAllSecrets } from './shared/reporting/report-builder';

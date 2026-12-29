@@ -13,6 +13,7 @@
   <a href="#cli-usage">CLI</a> &bull;
   <a href="#development--testing">Development</a> &bull;
   <a href="#license--trademark">License</a> &bull;
+  <a href="docs/README.md">Documentation</a> &bull;
   <a href="docs/PROVENANCE.md">Provenance</a>
 </p>
 

@@ -17,7 +17,7 @@ import {
   safeFetchTarget,
   type DnsLookupFn,
 } from '../src/cli';
-import fixes from '../fixes.json';
+import fixes from '../src/cli/fixes.json';
 import packageInfo from '../package.json';
 import weights from '../src/rules/weights.json';
 

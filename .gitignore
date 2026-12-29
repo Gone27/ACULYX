@@ -4,6 +4,11 @@ dist-firefox/
 dist-hunter/
 *.zip
 *.local
+*.log
+*.tsbuildinfo
+.eslintcache
+blob-report/
+playwright/.auth/
 .env
 .DS_Store
 Thumbs.db

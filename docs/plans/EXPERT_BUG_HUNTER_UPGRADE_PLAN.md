@@ -8,7 +8,7 @@ The checkout now includes DevTools authorization before body access and worker r
 
 New false-positive triage and negative review annotations require a reason. The sidepanel saves it separately from the detector evidence. The optional review dataset also accepts media findings. For ML, only an explicit researcher disposition can enter the local dataset. Reviewing the model requires at least 500 adjudications, including at least 100 confirmed positives and 100 confirmed negatives across multiple families. Options shows the eligible counts. Uncertain reviews and test fixtures are excluded. A triage-state change does not supply a label. The current model stays in shadow mode.
 
-Named-app and dated benign-site captures, a Burp import test, and target session isolation have no verification in this checkout. The response comparison and relationship index remain conditional on benchmark results and analyst feedback. See the [capability matrix](CAPABILITY_MATRIX.md) and [benchmark coverage](benchmark-gaps.md).
+Named-app and dated benign-site captures, a Burp import test, and target session isolation have no verification in this checkout. The response comparison and relationship index remain conditional on benchmark results and analyst feedback. See the [capability matrix](../CAPABILITY_MATRIX.md) and [benchmark coverage](../benchmark-gaps.md).
 
 ## Executive summary
 
@@ -246,14 +246,14 @@ The week ranges are sequencing estimates, not commitments; prioritize P0 items b
 
 ## Project touchpoints
 
-- Known detector regressions: [detectors.test.ts](../tests/leads/detectors.test.ts), [media-detection.test.ts](../tests/leads/media-detection.test.ts), [cookies.test.ts](../tests/rules/cookies.test.ts), [engine.test.ts](../tests/rules/engine.test.ts)
-- Existing labeled corpus: [precision-corpus.test.ts](../tests/rules/precision-corpus.test.ts)
-- Lead triage and annotations: [lead-store.ts](../src/leads/store/lead-store.ts), [triage-store.ts](../src/shared/reporting/triage-store.ts), [sidepanel.ts](../src/sidepanel/sidepanel.ts)
-- Active verification: [active.ts](../src/leads/verify/active.ts), [hunter.ts](../src/leads/hunter/hunter.ts)
-- Existing exports and HAR input: [export.ts](../src/leads/export/export.ts), [cli.ts](../src/cli.ts)
-- Media: [dom-collector.ts](../src/content/dom-collector.ts), [media-classifier.ts](../src/leads/detectors/media-classifier.ts), [media-correlation.ts](../src/leads/detectors/media-correlation.ts), [media-store.ts](../src/leads/store/media-store.ts)
-- ML: [features.ts](../src/leads/ml/features.ts), [inference.ts](../src/leads/ml/inference.ts), [corpus.mjs](../scripts/ml/corpus.mjs), [train-review-priority.mjs](../scripts/ml/train-review-priority.mjs)
-- Hunter safety tests: [hunter-gate.test.ts](../tests/leads/hunter-gate.test.ts), [verify.test.ts](../tests/leads/verify.test.ts)
+- Known detector regressions: [detectors.test.ts](../../tests/leads/detectors.test.ts), [media-detection.test.ts](../../tests/leads/media-detection.test.ts), [cookies.test.ts](../../tests/rules/cookies.test.ts), [engine.test.ts](../../tests/rules/engine.test.ts)
+- Existing labeled corpus: [precision-corpus.test.ts](../../tests/rules/precision-corpus.test.ts)
+- Lead triage and annotations: [lead-store.ts](../../src/leads/store/lead-store.ts), [triage-store.ts](../../src/shared/reporting/triage-store.ts), [sidepanel.ts](../../src/sidepanel/sidepanel.ts)
+- Active verification: [active.ts](../../src/leads/verify/active.ts), [hunter.ts](../../src/leads/hunter/hunter.ts)
+- Existing exports and HAR input: [export.ts](../../src/leads/export/export.ts), [cli.ts](../../src/cli.ts)
+- Media: [dom-collector.ts](../../src/content/dom-collector.ts), [media-classifier.ts](../../src/leads/detectors/media-classifier.ts), [media-correlation.ts](../../src/leads/detectors/media-correlation.ts), [media-store.ts](../../src/leads/store/media-store.ts)
+- ML: [features.ts](../../src/leads/ml/features.ts), [inference.ts](../../src/leads/ml/inference.ts), [corpus.mjs](../../scripts/ml/corpus.mjs), [train-review-priority.mjs](../../scripts/ml/train-review-priority.mjs)
+- Hunter safety tests: [hunter-gate.test.ts](../../tests/leads/hunter-gate.test.ts), [verify.test.ts](../../tests/leads/verify.test.ts)
 
 ## References
 

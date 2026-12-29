@@ -69,13 +69,11 @@ export const ALLOWED_ROOT_DIRS = new Set([
 ]);
 
 export const ALLOWED_ROOT_FILES = new Set([
-  '.eslintrc.cjs',
   '.gitattributes',
   '.gitignore',
   'CHANGELOG.md',
   'CONTRIBUTING.md',
   'eslint.config.mjs',
-  'fixes.json',
   'LICENSE',
   'manifest.firefox.json',
   'manifest.json',
@@ -83,7 +81,6 @@ export const ALLOWED_ROOT_FILES = new Set([
   'package-lock.json',
   'package.json',
   'playwright.config.ts',
-  'PROJECT.md',
   'README.md',
   'SECURITY.md',
   'tsconfig.json',

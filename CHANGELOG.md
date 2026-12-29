@@ -4,7 +4,7 @@
 - Added fixed, byte-exact GraphQL introspection with a narrowly allowlisted read-only POST exception and bounded schema summaries; mutation requests remain unsupported.
 - Added local CORS proof-harness, GraphQL cURL draft and credential-free Postman collection generation, plus a bounded privacy-minimized structural comparison utility.
 - Added an explicit Account A/B read-only comparison UI using two researcher-provided Authorization headers only, with in-scope revalidation, no ambient cookies, manual redirects, bounded response sampling and a per-origin cooldown. It does not replay a captured request or prove separate browser session isolation.
-- Added adversarial tests for comparison scope, consent, header validation, sequencing, scope revocation, truncation and response-value exclusion. Updated `docs/ACTIVE_VERIFICATION_ROADMAP.md` to separate completed increments from session-isolation, DOM-taint, proxy-compatibility and S4/benchmark work that remains unverified.
+- Added adversarial tests for comparison scope, consent, header validation, sequencing, scope revocation, truncation and response-value exclusion. Updated `docs/plans/ACTIVE_VERIFICATION_ROADMAP.md` to separate completed increments from session-isolation, DOM-taint, proxy-compatibility and S4/benchmark work that remains unverified.
 
 # Changelog
 

@@ -29,7 +29,7 @@ npm run seccheck -- --url https://example.com
 ### Output Formats
 
 - **SARIF (Static Analysis Results Interchange Format)**: Outputs SARIF 2.1.0 with driver name `ACULYX`, rule definitions, CWE/OWASP metadata, exact URI locations, confidence metrics, and finding properties. Fully compatible with GitHub Code Scanning.
-- **Markdown**: Executive summary, configuration quality score, and actionable remediation snippets from [`fixes.json`](../fixes.json).
+- **Markdown**: Executive summary, configuration quality score, and actionable remediation snippets from [`fixes.json`](../src/cli/fixes.json).
 - **JSON**: Sanitized machine-readable TabState or CliReport.
 
 ### Baseline Regression Diff Mode

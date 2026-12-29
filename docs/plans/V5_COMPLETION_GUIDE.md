@@ -23,17 +23,17 @@ These are planning estimates for one maintainer. Collect the baseline before cha
 
 | Existing file | What to preserve | What to add |
 |---|---|---|
-| [Permission reconciliation tests](../tests/background/permissions.test.ts) | Grant changes and startup cleanup | Verify the effective permission after a real browser settings change |
-| [Worker privacy tests](../tests/background/dom-privacy.test.ts) | Invalid, expired and stale approvals | Record the last completed step and assert the next step never runs after cancellation |
-| [Collector browser test](../tests/e2e/dom-collector.spec.ts) | A real document with a simulated worker | A separate run with the installed extension and a real permission change |
-| [Navigation tests](../tests/e2e/navigation-reset.spec.ts) | History isolation and confirmed deletion | Back, forward, same-site reload and tab closure during a pending action |
-| [Private-mode tests](../tests/shared/incognito-isolation.test.ts) | Local storage cleanup | Separate regular and private windows across restart |
-| [Firefox test](../tests/e2e/firefox.spec.ts) | Installation and startup | Check the actual test result for a skip. Record Firefox lifecycle results separately |
+| [Permission reconciliation tests](../../tests/background/permissions.test.ts) | Grant changes and startup cleanup | Verify the effective permission after a real browser settings change |
+| [Worker privacy tests](../../tests/background/dom-privacy.test.ts) | Invalid, expired and stale approvals | Record the last completed step and assert the next step never runs after cancellation |
+| [Collector browser test](../../tests/e2e/dom-collector.spec.ts) | A real document with a simulated worker | A separate run with the installed extension and a real permission change |
+| [Navigation tests](../../tests/e2e/navigation-reset.spec.ts) | History isolation and confirmed deletion | Back, forward, same-site reload and tab closure during a pending action |
+| [Private-mode tests](../../tests/shared/incognito-isolation.test.ts) | Local storage cleanup | Separate regular and private windows across restart |
+| [Firefox test](../../tests/e2e/firefox.spec.ts) | Installation and startup | Check the actual test result for a skip. Record Firefox lifecycle results separately |
 
 ### Build a repeatable test setup
 
 1. Copy the baseline release and its checksums to a separate results directory outside the project and release paths. Record the Git revision, dirty working tree status, build hash, browser version, operating system and test date. A commit ID alone cannot identify uncommitted changes.
-2. Use a fresh test profile for each browser. Serve two plain pages on loopback using the existing [local server](../tests/server/index.ts). Give each page a different inert text marker. Two ports work for testing distinct origins. For permission tests, verify that the browser can actually grant and revoke each test site independently. Do not assume a port change creates a separate permission.
+2. Use a fresh test profile for each browser. Serve two plain pages on loopback using the existing [local server](../../tests/server/index.ts). Give each page a different inert text marker. Two ports work for testing distinct origins. For permission tests, verify that the browser can actually grant and revoke each test site independently. Do not assume a port change creates a separate permission.
 3. Start with monitoring off. Open a regular tab for each page. Record the expected tab, currently visible page and permission state. Verify that the markers are absent from saved reviews, previews and history. Use a separate positive control to establish that the counters actually work.
 4. In a test-only build, pause a pending operation at a named boundary using a promise controlled by the test. Send only the boundary name and numeric counters to the harness. Do not log page contents or add a production message endpoint. Keep a second, unmodified build for a manual confirmation.
 5. Once the test reaches the boundary, revoke access through the browser UI, turn off the setting, navigate or reset. Wait for the corresponding browser event and read back the new state. Release the pending operation. Wait for the operation to settle and any queued writes to finish. Reopen the panel and check persisted state after restart.
@@ -60,13 +60,13 @@ When private browsing is unavailable, record the browser policy and the missing 
 
 **Pass rule.** Require zero wrong-document writes, unauthorized post-cancellation operations, private records in persistent storage and resurrected deletions. Count permission requests separately from data messages. A read completed before revocation cannot be undone. Fail the test on an absent positive control, a missing event or an unconfirmed restart.
 
-**Failure diagnosis.** Check the earliest incorrect boundary in [worker coordination](../src/background/index.ts), [approval handling](../src/background/dom-privacy.ts), [content lifecycle](../src/content/dom-collector.ts) or [session persistence](../src/leads/store/lead-store.ts). Add a failing regression for that boundary first. Preserve the original timeout and trace when a run flakes. Retest the case alone, then repeat the complete suite.
+**Failure diagnosis.** Check the earliest incorrect boundary in [worker coordination](../../src/background/index.ts), [approval handling](../../src/background/dom-privacy.ts), [content lifecycle](../../src/content/dom-collector.ts) or [session persistence](../../src/leads/store/lead-store.ts). Add a failing regression for that boundary first. Preserve the original timeout and trace when a run flakes. Retest the case alone, then repeat the complete suite.
 
 ## 2. Project groups, blinded sessions and usefulness
 
 ### Preserve the existing data contract
 
-The [review store](../src/shared/reporting/disposition.ts) already supports explicit reviews, optional numeric snapshots, a 2,000-row cap and 180-day expiry. The [snapshot buffer](../src/shared/reporting/feature-snapshot.ts) holds unreviewed entries in memory. The [shared settings controls](../src/shared/reporting/review-controls.ts) serve Options and the side panel.
+The [review store](../../src/shared/reporting/disposition.ts) already supports explicit reviews, optional numeric snapshots, a 2,000-row cap and 180-day expiry. The [snapshot buffer](../../src/shared/reporting/feature-snapshot.ts) holds unreviewed entries in memory. The [shared settings controls](../../src/shared/reporting/review-controls.ts) serve Options and the side panel.
 
 Three distinctions matter here.
 
@@ -102,7 +102,7 @@ A proposed session record needs only a schema version, random local session ID, 
 
 ### Usefulness control
 
-The [side-panel review form](../src/sidepanel/sidepanel.ts) currently saves a reason. The existing rating type already allows `useful`, `not-useful` and `unrated`.
+The [side-panel review form](../../src/sidepanel/sidepanel.ts) currently saves a reason. The existing rating type already allows `useful`, `not-useful` and `unrated`.
 
 - Add a labelled radio group asking “Did this explanation help you complete the task?” Provide **Useful**, **Not useful** and **Not rated**. Default to **Not rated** and support keyboard navigation.
 - Introduce a single **Save review** action so changing the first selector cannot save before the second field is chosen. Send the reason and rating together. Preserve the current tab and item checks. Reject unknown enum values and duplicate submissions.
@@ -112,7 +112,7 @@ The [side-panel review form](../src/sidepanel/sidepanel.ts) currently saves a re
 
 ### Acceptance tests for the new controls
 
-Extend [review lifecycle tests](../tests/reporting/v5i-feature-lifecycle.test.ts), [disposition tests](../tests/reporting/disposition.test.ts) and the [cross-window browser test](../tests/e2e/sidepanel-settings-mode.spec.ts).
+Extend [review lifecycle tests](../../tests/reporting/v5i-feature-lifecycle.test.ts), [disposition tests](../../tests/reporting/disposition.test.ts) and the [cross-window browser test](../../tests/e2e/sidepanel-settings-mode.spec.ts).
 
 - [ ] Label-only mode persists no vector. A legacy review never gains a fabricated snapshot.
 - [ ] Changing the group in Options closes an old side-panel preview. Two exports use different aliases.
@@ -171,7 +171,7 @@ The median change is zero. One pair improved, one tied and one regressed. A tota
 
 ### Baseline and test environment
 
-The current [performance bounds tests](../tests/performance-bounds.test.ts) check limits. They do not supply browser timings, memory curves or paired measurements. Add a dedicated performance suite outside the default unit-test path. Suggested new files are listed below. None is an existing command.
+The current [performance bounds tests](../../tests/performance-bounds.test.ts) check limits. They do not supply browser timings, memory curves or paired measurements. Add a dedicated performance suite outside the default unit-test path. Suggested new files are listed below. None is an existing command.
 
 | Proposed file | Responsibility |
 |---|---|
